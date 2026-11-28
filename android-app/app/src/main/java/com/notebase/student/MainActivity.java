@@ -14,6 +14,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -961,6 +962,36 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void openYouTubeVideo(String url) {
             runOnUiThread(() -> launchYouTubeApp(url));
+        }
+
+        @JavascriptInterface
+        public void fetchDirectDriveBase64(String requestId, String rawUrl) {
+            if (pdfCacheManager == null || requestId == null || rawUrl == null) return;
+            pdfCacheManager.fetchDirectAssetAsync(rawUrl, 10 * 1024 * 1024, new PdfCacheManager.DirectAssetCallback() {
+                @Override
+                public void onSuccess(byte[] data, String contentType) {
+                    if (isFinishing() || isDestroyed() || webView == null) return;
+                    String encoded = Base64.encodeToString(data, Base64.NO_WRAP);
+                    webView.evaluateJavascript(
+                            "if (window.onDirectDriveFileReady) { window.onDirectDriveFileReady("
+                                    + JSONObject.quote(requestId) + ", "
+                                    + JSONObject.quote(encoded) + ", "
+                                    + JSONObject.quote(contentType) + "); }",
+                            null
+                    );
+                }
+
+                @Override
+                public void onError(String reason) {
+                    if (isFinishing() || isDestroyed() || webView == null) return;
+                    webView.evaluateJavascript(
+                            "if (window.onDirectDriveFileError) { window.onDirectDriveFileError("
+                                    + JSONObject.quote(requestId) + ", "
+                                    + JSONObject.quote(reason) + "); }",
+                            null
+                    );
+                }
+            });
         }
 
         @JavascriptInterface

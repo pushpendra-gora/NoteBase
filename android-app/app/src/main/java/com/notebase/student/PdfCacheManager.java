@@ -44,6 +44,11 @@ public class PdfCacheManager {
         void onFallbackToWeb(String reason);
     }
 
+    public interface DirectAssetCallback {
+        void onSuccess(byte[] data, String contentType);
+        void onError(String reason);
+    }
+
     private static final long MAX_CACHE_BYTES = 350L * 1024L * 1024L; // 350 MB cap
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
@@ -539,6 +544,115 @@ public class PdfCacheManager {
             name = name + ".pdf";
         }
         return name;
+    }
+
+    /**
+     * Fetches an image/HTML asset directly from Google Drive (never via Vercel) for in-app rendering & offline cache.
+     */
+    public void fetchDirectAssetAsync(String rawUrl, int maxBytes, DirectAssetCallback callback) {
+        if (callback == null) return;
+        String resolvedUrl = resolveDirectDownloadUrl(rawUrl);
+        if (resolvedUrl == null || resolvedUrl.isEmpty()) {
+            mainHandler.post(() -> callback.onError("Invalid source URL"));
+            return;
+        }
+        String driveId = extractGoogleDriveFileId(rawUrl);
+
+        downloadExecutor.execute(() -> {
+            String[] candidates = driveId != null
+                    ? new String[]{
+                            resolvedUrl,
+                            "https://drive.google.com/uc?export=download&id=" + driveId + "&confirm=t"
+                    }
+                    : new String[]{resolvedUrl};
+
+            for (String candidateUrl : candidates) {
+                HttpURLConnection conn = null;
+                try {
+                    String currentUrl = candidateUrl;
+                    for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
+                        URL url = new URL(currentUrl);
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                        conn.setReadTimeout(READ_TIMEOUT_MS);
+                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
+
+                        int status = conn.getResponseCode();
+                        if (status == HttpURLConnection.HTTP_MOVED_PERM
+                                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                                || status == 303
+                                || status == 307
+                                || status == 308) {
+                            String location = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (location == null || location.isEmpty()) break;
+                            currentUrl = new URL(url, location).toString();
+                            continue;
+                        }
+
+                        if (status < 200 || status >= 300) {
+                            conn.disconnect();
+                            conn = null;
+                            break;
+                        }
+
+                        long contentLen = conn.getContentLengthLong();
+                        if (contentLen > maxBytes) {
+                            conn.disconnect();
+                            conn = null;
+                            mainHandler.post(() -> callback.onError("Asset exceeds direct cache size limit"));
+                            return;
+                        }
+
+                        String contentType = conn.getContentType();
+                        try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                            byte[] buf = new byte[16 * 1024];
+                            int n;
+                            int total = 0;
+                            boolean tooLarge = false;
+                            while ((n = in.read(buf)) != -1) {
+                                total += n;
+                                if (total > maxBytes) {
+                                    tooLarge = true;
+                                    break;
+                                }
+                                out.write(buf, 0, n);
+                            }
+                            if (tooLarge) {
+                                mainHandler.post(() -> callback.onError("Asset exceeds direct cache size limit"));
+                                return;
+                            }
+                            byte[] bytes = out.toByteArray();
+                            if (driveId != null && bytes.length > 0 && contentType != null && contentType.contains("html")) {
+                                String htmlPreview = new String(bytes, StandardCharsets.UTF_8);
+                                if (htmlPreview.contains("drive.google.com/uc") || htmlPreview.contains("confirm=")) {
+                                    String confirmUrl = extractDriveConfirmUrl(htmlPreview, driveId);
+                                    if (confirmUrl != null && !confirmUrl.equals(currentUrl)) {
+                                        conn.disconnect();
+                                        conn = null;
+                                        currentUrl = confirmUrl;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if (bytes.length > 0) {
+                                final String finalMime = contentType != null ? contentType.split(";")[0].trim() : "application/octet-stream";
+                                mainHandler.post(() -> callback.onSuccess(bytes, finalMime));
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }
+            mainHandler.post(() -> callback.onError("Direct Google Drive asset fetch failed"));
+        });
     }
 
     public void shutdown() {

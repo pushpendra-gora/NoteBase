@@ -102,12 +102,12 @@ export default function PdfPreviewModal({
     if (driveFileId) {
       return [
         `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w2400`,
+        `https://lh3.googleusercontent.com/d/${driveFileId}=w2400`,
         `https://drive.google.com/uc?export=view&id=${driveFileId}`,
-        `/api/preview-file?mode=image&url=${encodeURIComponent(rawSourceUrl || doc?.file_url || doc?.file_path || '')}`,
       ];
     }
     return rawSourceUrl ? [rawSourceUrl] : [];
-  }, [fileCategory, driveFileId, rawSourceUrl, doc?.file_url, doc?.file_path]);
+  }, [fileCategory, driveFileId, rawSourceUrl]);
 
   const pdfContainerRef = useRef<HTMLDivElement>(null);
   const isPinchingRef = useRef(false);
@@ -265,6 +265,59 @@ export default function PdfPreviewModal({
       }
     };
 
+    const fetchViaAndroidDirectDrive = (
+      targetUrl: string
+    ): Promise<{ blob: Blob; mimeType: string } | null> => {
+      return new Promise((resolve) => {
+        if (!bridge?.fetchDirectDriveBase64 || !targetUrl) {
+          resolve(null);
+          return;
+        }
+        const requestId = `drv_${doc.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const readyMap = ((window as any).__directDriveReady ||= {});
+        const errMap = ((window as any).__directDriveError ||= {});
+
+        readyMap[requestId] = (b64: string, mime: string) => {
+          delete readyMap[requestId];
+          delete errMap[requestId];
+          try {
+            const binary = atob(b64);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) {
+              bytes[i] = binary.charCodeAt(i);
+            }
+            const cleanMime = mime || 'application/octet-stream';
+            resolve({ blob: new Blob([bytes], { type: cleanMime }), mimeType: cleanMime });
+          } catch {
+            resolve(null);
+          }
+        };
+        errMap[requestId] = () => {
+          delete readyMap[requestId];
+          delete errMap[requestId];
+          resolve(null);
+        };
+
+        if (!(window as any).__onDirectDriveHookInstalled) {
+          (window as any).__onDirectDriveHookInstalled = true;
+          (window as any).onDirectDriveFileReady = (id: string, b64: string, mime: string) => {
+            (window as any).__directDriveReady?.[id]?.(b64, mime);
+          };
+          (window as any).onDirectDriveFileError = (id: string) => {
+            (window as any).__directDriveError?.[id]?.();
+          };
+        }
+
+        try {
+          bridge.fetchDirectDriveBase64(requestId, targetUrl);
+        } catch {
+          delete readyMap[requestId];
+          delete errMap[requestId];
+          resolve(null);
+        }
+      });
+    };
+
     if (fileCategory === 'image') {
       setUseWebPdfFallback(true);
       setIsIframeLoading(Boolean(rawUrl));
@@ -294,28 +347,21 @@ export default function PdfPreviewModal({
           );
           return;
         }
-        // Online inside Android App: silently cache image blob in app storage for future offline access
-        const cacheFetchUrl = driveFileId
-          ? `/api/preview-file?mode=image&url=${encodeURIComponent(rawUrl)}`
-          : rawUrl;
-        if (cacheFetchUrl) {
-          fetch(cacheFetchUrl, { signal: bgController.signal })
-            .then(async (r) => {
-              if (!r.ok) return;
-              const blob = await r.blob();
-              if (cancelled || blob.size <= 0) return;
-              const saved = await saveOfflineFileBlob(
-                doc.id,
-                blob,
-                blob.type || 'image/png',
-                doc.title
-              );
-              if (saved && !cancelled) {
-                markDocAsCachedOffline(doc.id);
-                onWebLoaded?.(doc.id);
-              }
-            })
-            .catch(() => {});
+        // Online inside Android App: fetch directly from Google Drive via native bridge (zero Vercel traffic)
+        if (rawUrl && bridge?.fetchDirectDriveBase64) {
+          const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          if (direct && !cancelled && direct.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(
+              doc.id,
+              direct.blob,
+              direct.mimeType || 'image/png',
+              doc.title
+            );
+            if (saved && !cancelled) {
+              markDocAsCachedOffline(doc.id);
+              onWebLoaded?.(doc.id);
+            }
+          }
         }
       })();
 
@@ -354,36 +400,27 @@ export default function PdfPreviewModal({
           );
           return;
         }
-        if (!driveFileId) {
-          setIsIframeLoading(true);
-          return;
-        }
 
-        try {
-          const res = await fetch(
-            `/api/preview-file?mode=html&url=${encodeURIComponent(rawUrl)}`,
-            { signal: bgController.signal, cache: 'no-store' }
-          );
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok || !data?.success || typeof data?.html !== 'string') {
-            throw new Error(data?.error || 'Could not load HTML preview.');
-          }
-          if (cancelled) return;
-          setHtmlContent(data.html);
-          setIsIframeLoading(false);
-          if (isApp) {
-            const htmlBlob = new Blob([data.html], { type: 'text/html' });
-            const saved = await saveOfflineFileBlob(doc.id, htmlBlob, 'text/html', doc.title);
-            if (saved && !cancelled) {
-              markDocAsCachedOffline(doc.id);
+        // Inside Android App: download HTML directly from Google Drive via native bridge (zero Vercel traffic)
+        if (isApp && bridge?.fetchDirectDriveBase64) {
+          const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          if (direct && !cancelled) {
+            const htmlText = await direct.blob.text().catch(() => '');
+            if (htmlText && !cancelled) {
+              setHtmlContent(htmlText);
+              setIsIframeLoading(false);
+              const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
+              if (saved && !cancelled) {
+                markDocAsCachedOffline(doc.id);
+              }
+              onWebLoaded?.(doc.id);
+              return;
             }
           }
-          onWebLoaded?.(doc.id);
-        } catch (err: any) {
-          if (cancelled || err?.name === 'AbortError') return;
-          setPreviewError(err?.message || 'Could not load HTML preview.');
-          setIsIframeLoading(false);
         }
+
+        // Browser / Direct Google Drive embed: renders directly from Google Drive iframe (zero Vercel traffic)
+        setIsIframeLoading(true);
       })();
 
       return cleanupEffect;
@@ -419,21 +456,16 @@ export default function PdfPreviewModal({
           );
           return;
         }
-        if (driveFileId && rawUrl) {
-          fetch(`/api/preview-file?mode=pdf&url=${encodeURIComponent(rawUrl)}`, {
-            signal: bgController.signal,
-          })
-            .then(async (r) => {
-              if (!r.ok) return;
-              const blob = await r.blob();
-              if (cancelled || blob.size <= 0) return;
-              const saved = await saveOfflineFileBlob(doc.id, blob, 'application/pdf', doc.title);
-              if (saved && !cancelled) {
-                markDocAsCachedOffline(doc.id);
-                onWebLoaded?.(doc.id);
-              }
-            })
-            .catch(() => {});
+        // Fallback offline PDF cache inside app via direct Google Drive download (zero Vercel traffic)
+        if (rawUrl && bridge?.fetchDirectDriveBase64) {
+          const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          if (direct && !cancelled && direct.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
+            if (saved && !cancelled) {
+              markDocAsCachedOffline(doc.id);
+              onWebLoaded?.(doc.id);
+            }
+          }
         }
       })();
 
@@ -772,16 +804,16 @@ export default function PdfPreviewModal({
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
-                  ) : !driveFileId && rawSourceUrl ? (
+                  ) : (safeEmbedUrl || rawSourceUrl) ? (
                     <iframe
                       title={doc.title}
-                      src={rawSourceUrl}
-                      sandbox="allow-scripts"
+                      src={safeEmbedUrl || rawSourceUrl}
                       onLoad={() => {
                         setIsIframeLoading(false);
                         onWebLoaded?.(doc.id);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
+                      allow="autoplay; fullscreen"
                     />
                   ) : null}
                 </div>

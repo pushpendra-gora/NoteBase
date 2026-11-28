@@ -8,7 +8,6 @@
 import { MAX_UPLOAD_BYTES, validateUploadFileClient } from './fileValidation';
 
 export const MAX_PDF_UPLOAD_BYTES = MAX_UPLOAD_BYTES; // 500 MB
-const LEGACY_SERVER_BASE64_LIMIT_BYTES = 3 * 1024 * 1024; // 3 MB safe fallback for un-updated scripts
 const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB (32 * 256 KB, required multiple of 256 KB)
 
 export interface GoogleDriveConfig {
@@ -198,21 +197,6 @@ export function isGoogleDriveConfigured(): boolean {
   }
 }
 
-export function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = () => {
-      const result = reader.result as string;
-      const base64 = result.split(',')[1] || result;
-      resolve(base64);
-    };
-    reader.onerror = (error) => reject(error);
-  });
-}
-
-async function fileHeaderPlaceholderNote() { /* validation handled by validateUploadFileClient */ }
-
 function uploadChunkWithProgress(
   uploadUrl: string,
   chunk: Blob,
@@ -246,50 +230,13 @@ function uploadChunkWithProgress(
   });
 }
 
-function postJsonWithUploadProgress(
-  url: string,
-  payload: unknown,
-  onUploadFraction: (fraction: number) => void
-): Promise<{ ok: boolean; status: number; data: any }> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', url, true);
-    xhr.setRequestHeader('Content-Type', 'application/json');
-
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && evt.total > 0) {
-        onUploadFraction(Math.min(1, evt.loaded / evt.total));
-      }
-    };
-
-    xhr.onload = () => {
-      let parsed: any = {};
-      try {
-        parsed = JSON.parse(xhr.responseText || '{}');
-      } catch {}
-      resolve({
-        ok: xhr.status >= 200 && xhr.status < 300,
-        status: xhr.status,
-        data: parsed,
-      });
-    };
-
-    xhr.onerror = () => {
-      reject(new Error('Network error during file upload.'));
-    };
-
-    xhr.send(JSON.stringify(payload));
-  });
-}
-
 export let lastGoogleDriveError: string = '';
 
 /**
- * Uploads a PDF directly from the browser to Google Drive (supports up to 500 MB):
- * 1. Requests a short-lived Google Drive resumable upload session URI from `/api/upload-drive` (zero file bytes sent to Vercel).
- * 2. Streams the file directly to Google Drive in 8 MB chunks via XHR with progress tracking.
+ * Uploads a validated file directly from the browser to Google Drive (up to 500 MB, zero file bytes sent to Vercel):
+ * 1. Requests a short-lived Google Drive resumable upload session URI from `/api/upload-drive` (`action: 'init'`, metadata only).
+ * 2. Streams the file bytes directly from browser -> Google Drive (`googleapis.com`) in 8 MB chunks via XHR.
  * 3. Calls `/api/upload-drive` (`action: 'finalize'`) to apply share permissions and return public view/download links.
- * 4. If the deployed Google Apps Script hasn't been updated yet, transparently falls back for small PDFs (<= 3 MB).
  */
 export async function uploadPdfToGoogleDrive(
   file: File,
@@ -336,7 +283,7 @@ export async function uploadPdfToGoogleDrive(
 
     emitProgress(3, 0, 'initializing', 'Connecting directly to Google Drive...');
 
-    // Step 1: Initialize Resumable Upload Session on server (tiny JSON + 4 KB header check, 0 file bytes to Vercel)
+    // Step 1: Initialize Resumable Upload Session on server (metadata only, ZERO file bytes sent to Vercel)
     const initRes = await fetch('/api/upload-drive', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -345,7 +292,6 @@ export async function uploadPdfToGoogleDrive(
         fileName: file.name,
         mimeType: resolvedMime,
         fileSize: file.size,
-        headBase64: validation.headBase64 || '',
         folderId: folderId || undefined,
         driveId: driveId || undefined,
         origin: typeof window !== 'undefined' ? window.location.origin : undefined,
@@ -447,43 +393,9 @@ export async function uploadPdfToGoogleDrive(
       };
     }
 
-    // Backwards-compatibility fallback ONLY for small files (<= 3 MB) if Apps Script wasn't redeployed yet
-    if (initData?.needsScriptUpdate && file.size <= LEGACY_SERVER_BASE64_LIMIT_BYTES) {
-      emitProgress(5, 0, 'uploading', 'Preparing file for Google Drive upload...');
-      const base64Data = await fileToBase64(file);
-      const legacyRes = await postJsonWithUploadProgress(
-        '/api/upload-drive',
-        {
-          driveId: driveId || undefined,
-          fileName: file.name,
-          mimeType: resolvedMime,
-          base64: base64Data,
-          folderId: folderId || undefined,
-        },
-        (fraction) => {
-          const loaded = Math.round(file.size * fraction);
-          const pct = Math.min(95, Math.max(8, Math.round(8 + fraction * 87)));
-          emitProgress(pct, loaded, 'uploading', 'Uploading to Google Drive...');
-        }
-      );
-      const legacyData = legacyRes.data || {};
-      if (legacyRes.ok && legacyData?.success && legacyData?.fileUrl) {
-        emitProgress(100, file.size, 'complete', 'Google Drive upload complete!');
-        return {
-          success: true,
-          fileUrl: legacyData.fileUrl,
-          downloadUrl: legacyData.downloadUrl || legacyData.fileUrl,
-          fileId: legacyData.fileId || '',
-          driveUsedId: legacyData.driveUsedId || null,
-          driveUsedName: legacyData.driveUsedName || 'Active Drive',
-        };
-      }
-      throw new Error(legacyData?.error || 'Legacy small-file upload failed.');
-    }
-
     if (initData?.needsScriptUpdate) {
       throw new Error(
-        'Please re-deploy the updated Google Apps Script (from Admin -> Statistics -> View / Copy Setup Script) to enable direct 500 MB Google Drive uploads.'
+        'Please re-deploy the updated Google Apps Script (from Admin -> Statistics -> View / Copy Setup Script) so files upload directly to Google Drive.'
       );
     }
 

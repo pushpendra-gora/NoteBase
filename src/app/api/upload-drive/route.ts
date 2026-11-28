@@ -4,7 +4,6 @@ import { getAdminSession, verifyActiveCoordinatorSession, isValidGoogleScriptUrl
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
-  inspectFileSignatureAndContent,
   MAX_UPLOAD_BYTES,
   validateFileMetadataOnly,
 } from '@/lib/fileValidation';
@@ -45,7 +44,7 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { action, scriptUrl, driveId, fileName, mimeType, fileSize, headBase64, base64, folderId, fileId, origin } = body || {};
+    const { action, scriptUrl, driveId, fileName, mimeType, fileSize, folderId, fileId, origin } = body || {};
 
     const client = getSupabaseClient();
     const multiState = await loadMultiDriveState(client);
@@ -104,23 +103,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (!headBase64 || typeof headBase64 !== 'string') {
-        return NextResponse.json(
-          { success: false, error: 'File signature verification header (headBase64) is required before upload.' },
-          { status: 400 }
-        );
-      }
-
-      const decodedHead = Buffer.from(headBase64.slice(0, 8192), 'base64');
-      const sigCheck = inspectFileSignatureAndContent(cleanName, rawMime, new Uint8Array(decodedHead), sizeBytes);
-      if (!sigCheck.valid) {
-        return NextResponse.json(
-          { success: false, error: sigCheck.error || 'Uploaded file content does not match allowed PDF, Image, or HTML formats.' },
-          { status: 400 }
-        );
-      }
-
-      const cleanMime = sigCheck.canonicalMime || metaCheck.canonicalMime || 'application/pdf';
+      const cleanMime = metaCheck.canonicalMime || 'application/pdf';
 
       // Ask Apps Script (server-to-server) for short-lived OAuth token + destination folder ID
       const tokenRes = await fetch(targetScriptUrl, {
@@ -268,108 +251,12 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // -----------------------------------------------------------------------
-    // MODE 3: LEGACY SMALL-FILE BASE64 FALLBACK (<= 4 MB)
-    // -----------------------------------------------------------------------
-    if (!base64 || !fileName) {
-      return NextResponse.json(
-        { success: false, error: 'File content (base64) and filename are required for upload.' },
-        { status: 400 }
-      );
-    }
-
-    const cleanLegacyName = String(fileName).trim();
-    const rawBase64 = String(base64);
-    const decodedPrefix = Buffer.from(rawBase64.slice(0, 8192), 'base64');
-    const approxBytes = Math.floor((rawBase64.length * 3) / 4);
-    if (approxBytes > 4.5 * 1024 * 1024) {
-      return NextResponse.json(
-        { success: false, error: 'Legacy base64 upload exceeds 4 MB. Re-deploy updated Apps Script for 500 MB direct upload.' },
-        { status: 413 }
-      );
-    }
-
-    const legacyCheck = inspectFileSignatureAndContent(
-      cleanLegacyName,
-      typeof mimeType === 'string' ? mimeType : '',
-      new Uint8Array(decodedPrefix),
-      approxBytes
-    );
-    if (!legacyCheck.valid) {
-      return NextResponse.json(
-        { success: false, error: legacyCheck.error || 'Only verified PDF, Image, and HTML files are permitted.' },
-        { status: 400 }
-      );
-    }
-    const resolvedLegacyMime = legacyCheck.canonicalMime || 'application/pdf';
-
-    const gscriptResponse = await fetch(targetScriptUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'text/plain;charset=utf-8',
-      },
-      body: JSON.stringify({
-        fileName: cleanLegacyName,
-        mimeType: resolvedLegacyMime,
-        base64: rawBase64,
-        folderId: targetFolderId,
-      }),
-      redirect: 'follow',
-    });
-
-    const responseText = await gscriptResponse.text();
-
-    if (isGoogleLoginHtml(responseText)) {
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            'Google Apps Script requires authorization: In your Google Apps Script editor, click "Deploy" -> "Manage deployments" -> Edit (pencil icon) -> Set "Who has access" to "Anyone" -> Click "Deploy".',
-        },
-        { status: 403 }
-      );
-    }
-
-    let jsonOutput: any = null;
-    try {
-      jsonOutput = JSON.parse(responseText);
-    } catch {
-      const fileIdMatch =
-        responseText.match(/["']fileId["']\s*:\s*["']([^"']+)["']/) ||
-        responseText.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-
-      if (fileIdMatch && fileIdMatch[1]) {
-        const extractedId = fileIdMatch[1];
-        jsonOutput = {
-          success: true,
-          fileId: extractedId,
-          fileUrl: `https://drive.google.com/file/d/${extractedId}/view?usp=sharing`,
-          downloadUrl: `https://drive.google.com/uc?export=download&id=${extractedId}`,
-        };
-      }
-    }
-
-    if (jsonOutput && jsonOutput.success && jsonOutput.fileUrl) {
-      return NextResponse.json({
-        ...jsonOutput,
-        driveUsedId: selectedDrive?.id || null,
-        driveUsedName: selectedDrive?.name || 'Active Drive',
-      });
-    }
-
-    if (jsonOutput && jsonOutput.error) {
-      return NextResponse.json(
-        { success: false, error: `Google Drive Error: ${jsonOutput.error}` },
-        { status: 500 }
-      );
-    }
-
     return NextResponse.json(
       {
         success: false,
-        error: `Google Apps Script returned unexpected response: ${responseText.slice(0, 300)}`,
+        error: 'Direct browser-to-Google-Drive upload is required (`action: "init"` or `"finalize"`). File binaries cannot be routed through Vercel.',
       },
-      { status: 502 }
+      { status: 400 }
     );
   } catch (error: any) {
     console.error('API /upload-drive error:', error);
