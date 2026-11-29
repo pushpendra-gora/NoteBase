@@ -2,12 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import {
   ADMIN_COOKIE_NAME,
-  checkLoginRateLimit,
   createSignedSessionToken,
+  formatRetryDuration,
   getAdminSession,
   getClientIp,
   hashPassword,
+  isLoginRateLimited,
   isSafeCredentialInput,
+  recordFailedLoginAttempt,
   resetLoginRateLimit,
   timingSafeEqualString,
   verifyPassword,
@@ -112,19 +114,22 @@ export async function POST(req: NextRequest) {
 
     // 1. ACTION: LOGIN
     if (action === 'login') {
-      const ipKey = `admin-login:${getClientIp(req)}`;
-      const limit = checkLoginRateLimit(ipKey);
-      if (!limit.allowed) {
-        return NextResponse.json(
-          { success: false, error: `Too many login attempts. Please wait ${limit.retryAfterSec}s before trying again.` },
-          { status: 429 }
-        );
-      }
-
       if (!isSafeCredentialInput(id, 64) || !isSafeCredentialInput(password, 128)) {
         return NextResponse.json(
           { success: false, error: 'Please enter valid Admin ID and Password.' },
           { status: 400 }
+        );
+      }
+
+      const ipKey = `admin-login:${getClientIp(req)}`;
+      const limit = isLoginRateLimited(ipKey);
+      if (!limit.allowed) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(limit.retryAfterSec)}.`,
+          },
+          { status: 429 }
         );
       }
 
@@ -135,8 +140,21 @@ export async function POST(req: NextRequest) {
       const isPassMatch = verifyPassword(password, creds.password);
 
       if (!isIdMatch || !isPassMatch) {
+        const attempt = recordFailedLoginAttempt(ipKey);
+        if (attempt.locked) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `3 incorrect login attempts. Admin login is locked for ${formatRetryDuration(attempt.retryAfterSec)}.`,
+            },
+            { status: 429 }
+          );
+        }
         return NextResponse.json(
-          { success: false, error: 'Invalid Admin ID or Password.' },
+          {
+            success: false,
+            error: `Invalid Admin ID or Password. ${attempt.attemptsRemaining} attempt(s) remaining before a 15-minute lockout.`,
+          },
           { status: 401 }
         );
       }

@@ -5,12 +5,14 @@ import { isBranchMatch } from '@/lib/coordinatorService';
 import {
   COORDINATOR_COOKIE_NAME,
   COORDINATOR_IDLE_TIMEOUT_SECONDS,
-  checkLoginRateLimit,
   createSignedSessionToken,
+  formatRetryDuration,
   getClientIp,
   getCoordinatorSession,
   hashPassword,
+  isLoginRateLimited,
   isSafeCredentialInput,
+  recordFailedLoginAttempt,
   resetLoginRateLimit,
   revokeSessionToken,
   verifyActiveCoordinatorSession,
@@ -140,15 +142,6 @@ export async function DELETE(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const ipKey = `coord-login:${getClientIp(req)}`;
-    const limit = checkLoginRateLimit(ipKey);
-    if (!limit.allowed) {
-      return NextResponse.json(
-        { success: false, error: `Too many login attempts. Please wait ${limit.retryAfterSec}s before trying again.` },
-        { status: 429 }
-      );
-    }
-
     const body = await req.json();
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return NextResponse.json({ success: false, error: 'Invalid request payload.' }, { status: 400 });
@@ -171,6 +164,19 @@ export async function POST(req: NextRequest) {
 
     const cleanYear = year.trim();
     const cleanBranch = branch.trim();
+
+    // Scope rate limiting strictly to (IP + Year + Branch) so locking one combination never blocks others
+    const rateKey = `coord-login:${getClientIp(req)}:${cleanYear.toLowerCase()}::${cleanBranch.toLowerCase()}`;
+    const limit = isLoginRateLimited(rateKey);
+    if (!limit.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Too many wrong password attempts for ${cleanYear} - ${cleanBranch}. Please try again after ${formatRetryDuration(limit.retryAfterSec)}.`,
+        },
+        { status: 429 }
+      );
+    }
 
     const client = getSupabaseClient();
     if (!client) {
@@ -214,8 +220,21 @@ export async function POST(req: NextRequest) {
     const correctPassword = (matchingCoord.password || '').trim();
 
     if (!correctPassword || !verifyPassword(inputPassword, correctPassword)) {
+      const attempt = recordFailedLoginAttempt(rateKey);
+      if (attempt.locked) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `3 incorrect password attempts for ${cleanYear} - ${cleanBranch}. Login locked for ${formatRetryDuration(attempt.retryAfterSec)}.`,
+          },
+          { status: 429 }
+        );
+      }
       return NextResponse.json(
-        { success: false, error: 'Incorrect password! Please enter the valid coordinator password assigned by Admin.' },
+        {
+          success: false,
+          error: `Incorrect password! ${attempt.attemptsRemaining} attempt(s) remaining before a 15-minute lockout for ${cleanYear} - ${cleanBranch}.`,
+        },
         { status: 401 }
       );
     }
@@ -229,7 +248,7 @@ export async function POST(req: NextRequest) {
         .then(() => {}, () => {});
     }
 
-    resetLoginRateLimit(ipKey);
+    resetLoginRateLimit(rateKey);
 
     // Always issue a brand-new revocable session token ID (`jti`) on every fresh login
     const newSessionId = crypto.randomBytes(16).toString('hex');

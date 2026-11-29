@@ -62,21 +62,94 @@ export function getClientIp(req: NextRequest): string {
   return 'unknown';
 }
 
-export function checkLoginRateLimit(
+export const LOGIN_MAX_FAILED_ATTEMPTS = 3;
+export const LOGIN_LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+function pruneLoginAttemptsIfNeeded(now: number): void {
+  if (loginAttempts.size < MAX_RATE_LIMIT_ENTRIES) return;
+  for (const [k, v] of loginAttempts.entries()) {
+    if (now > v.resetAt) loginAttempts.delete(k);
+  }
+  if (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (oldestKey) loginAttempts.delete(oldestKey);
+  }
+}
+
+export function formatRetryDuration(retryAfterSec: number): string {
+  const totalSec = Math.max(1, Math.ceil(retryAfterSec));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins > 0 && secs > 0) return `${mins}m ${secs}s`;
+  if (mins > 0) return `${mins} minute${mins === 1 ? '' : 's'}`;
+  return `${secs}s`;
+}
+
+export function isLoginRateLimited(
   key: string,
-  maxAttempts = 12,
-  windowMs = 5 * 60 * 1000
+  maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS
 ): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
-  if (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
-    for (const [k, v] of loginAttempts.entries()) {
-      if (now > v.resetAt) loginAttempts.delete(k);
-    }
-    if (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
-      const oldestKey = loginAttempts.keys().next().value;
-      if (oldestKey) loginAttempts.delete(oldestKey);
-    }
+  const entry = loginAttempts.get(key);
+  if (!entry) {
+    return { allowed: true, retryAfterSec: 0 };
   }
+  if (now > entry.resetAt) {
+    loginAttempts.delete(key);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= maxAttempts) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function recordFailedLoginAttempt(
+  key: string,
+  maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS,
+  lockoutMs = LOGIN_LOCKOUT_WINDOW_MS
+): { locked: boolean; attemptsRemaining: number; retryAfterSec: number } {
+  const now = Date.now();
+  pruneLoginAttemptsIfNeeded(now);
+
+  const entry = loginAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    const locked = 1 >= maxAttempts;
+    loginAttempts.set(key, { count: 1, resetAt: now + lockoutMs });
+    return {
+      locked,
+      attemptsRemaining: Math.max(0, maxAttempts - 1),
+      retryAfterSec: locked ? Math.ceil(lockoutMs / 1000) : 0,
+    };
+  }
+
+  entry.count += 1;
+  if (entry.count >= maxAttempts) {
+    entry.resetAt = now + lockoutMs;
+    return {
+      locked: true,
+      attemptsRemaining: 0,
+      retryAfterSec: Math.ceil(lockoutMs / 1000),
+    };
+  }
+
+  return {
+    locked: false,
+    attemptsRemaining: Math.max(0, maxAttempts - entry.count),
+    retryAfterSec: 0,
+  };
+}
+
+export function checkLoginRateLimit(
+  key: string,
+  maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS,
+  windowMs = LOGIN_LOCKOUT_WINDOW_MS
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  pruneLoginAttemptsIfNeeded(now);
   const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetAt) {
     loginAttempts.set(key, { count: 1, resetAt: now + windowMs });
