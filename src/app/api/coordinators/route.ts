@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, hashPassword } from '@/lib/serverAuth';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
@@ -33,10 +33,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const { data, error } = await client
-      .from('coordinators')
-      .select('id, name, branch, year, initials, status, created_at')
-      .order('created_at', { ascending: false });
+    const { data, error } = await fetchAllRowsPaginated(() =>
+      client
+        .from('coordinators')
+        .select('id, name, branch, year, initials, status, created_at')
+        .order('created_at', { ascending: false })
+    );
 
     if (error) {
       console.error('Error fetching coordinators from Supabase:', error);

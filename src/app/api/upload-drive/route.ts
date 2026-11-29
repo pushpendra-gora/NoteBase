@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, verifyActiveCoordinatorSession, isValidGoogleScriptUrl } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
@@ -309,8 +309,12 @@ export async function DELETE(req: NextRequest) {
       }
 
       const [notesMatch, pyqsMatch] = await Promise.all([
-        client.from('notes').select('year, branch, file_url, file_path').eq('year', coordSession.year),
-        client.from('pyqs').select('year, branch, file_url, file_path').eq('year', coordSession.year),
+        fetchAllRowsPaginated(() =>
+          client.from('notes').select('year, branch, file_url, file_path').eq('year', coordSession.year)
+        ),
+        fetchAllRowsPaginated(() =>
+          client.from('pyqs').select('year, branch, file_url, file_path').eq('year', coordSession.year)
+        ),
       ]);
 
       const rows = [...(notesMatch.data || []), ...(pyqsMatch.data || [])];

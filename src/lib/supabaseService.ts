@@ -1,4 +1,4 @@
-import { getSupabaseClient, getSupabaseCredentials, isSupabaseConfigured } from './supabase';
+import { fetchAllRowsPaginated, getSupabaseClient, getSupabaseCredentials, isSupabaseConfigured } from './supabase';
 import { NoteDocument, SubjectMeta, YearOption, BranchOption, SemesterOption } from '../types';
 
 function getClientApiHeaders(includeJson = false): Record<string, string> {
@@ -53,22 +53,24 @@ async function fetchFromDedicatedTable(
 
   try {
     const METADATA_FIELDS = 'id, title, year, branch, semester, subject, code, pages, size, owner, file_url, file_path, created_at';
-    let query = client.from(tableName).select(METADATA_FIELDS);
+    const buildQuery = () => {
+      let query = client.from(tableName).select(METADATA_FIELDS);
+      if (year && year !== 'All') {
+        query = query.eq('year', year);
+      }
+      if (branch && branch !== 'All') {
+        query = query.eq('branch', branch);
+      }
+      if (semester && semester !== 'All') {
+        query = query.eq('semester', semester);
+      }
+      if (subject && subject !== 'All') {
+        query = query.eq('subject', subject);
+      }
+      return query.order('created_at', { ascending: false });
+    };
 
-    if (year && year !== 'All') {
-      query = query.eq('year', year);
-    }
-    if (branch && branch !== 'All') {
-      query = query.eq('branch', branch);
-    }
-    if (semester && semester !== 'All') {
-      query = query.eq('semester', semester);
-    }
-    if (subject && subject !== 'All') {
-      query = query.eq('subject', subject);
-    }
-
-    const { data, error } = await query.order('created_at', { ascending: false });
+    const { data, error } = await fetchAllRowsPaginated(buildQuery);
 
     if (error) {
       console.warn(`Supabase fetch ${tableName} warning:`, error.message);
@@ -262,13 +264,15 @@ export async function fetchSubjectsFromSupabase(
 
     const client = getSupabaseClient();
     if (!client) return null;
-    const { data, error } = await client
-      .from('subjects')
-      .select('*')
-      .eq('year', year)
-      .eq('branch', branch)
-      .eq('semester', semester)
-      .order('created_at', { ascending: true });
+    const { data, error } = await fetchAllRowsPaginated(() =>
+      client
+        .from('subjects')
+        .select('*')
+        .eq('year', year)
+        .eq('branch', branch)
+        .eq('semester', semester)
+        .order('created_at', { ascending: true })
+    );
     if (error) return null;
     return ((data || []) as any[]).map((row) => ({
       title: row.title,
@@ -435,12 +439,14 @@ export async function fetchLecturesFromSupabase(
 
     const client = getSupabaseClient();
     if (!client) return null;
-    let query = client.from('lectures').select('*');
-    if (year && year !== 'All') query = query.eq('year', year);
-    if (branch && branch !== 'All') query = query.eq('branch', branch);
-    if (semester && semester !== 'All') query = query.eq('semester', semester);
-    if (subject && subject !== 'All') query = query.eq('subject', subject);
-    const { data, error } = await query.order('date', { ascending: false });
+    const { data, error } = await fetchAllRowsPaginated(() => {
+      let query = client.from('lectures').select('*');
+      if (year && year !== 'All') query = query.eq('year', year);
+      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      if (semester && semester !== 'All') query = query.eq('semester', semester);
+      if (subject && subject !== 'All') query = query.eq('subject', subject);
+      return query.order('date', { ascending: false });
+    });
     if (error || !data) return null;
     return data as LectureRecord[];
   } catch {
@@ -531,10 +537,12 @@ export async function fetchCoordinatorsFromSupabase(): Promise<CoordinatorRecord
   if (!client) return [];
 
   try {
-    const { data, error } = await client
-      .from('coordinators')
-      .select('id, name, branch, year, initials, status')
-      .order('name', { ascending: true });
+    const { data, error } = await fetchAllRowsPaginated(() =>
+      client
+        .from('coordinators')
+        .select('id, name, branch, year, initials, status')
+        .order('name', { ascending: true })
+    );
 
     if (error || !data) return [];
     return data as CoordinatorRecord[];

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 
@@ -33,16 +33,17 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    let query = client
-      .from('subjects')
-      .select('id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at')
-      .order('created_at', { ascending: true });
+    const { data, error } = await fetchAllRowsPaginated(() => {
+      let query = client
+        .from('subjects')
+        .select('id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at')
+        .order('created_at', { ascending: true });
 
-    if (year && year !== 'All') query = query.eq('year', year);
-    if (branch && branch !== 'All') query = query.eq('branch', branch);
-    if (semester && semester !== 'All') query = query.eq('semester', semester);
-
-    const { data, error } = await query;
+      if (year && year !== 'All') query = query.eq('year', year);
+      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      if (semester && semester !== 'All') query = query.eq('semester', semester);
+      return query;
+    });
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }

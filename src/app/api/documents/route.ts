@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer } from '@/lib/serverDrive';
@@ -83,17 +83,20 @@ export async function GET(req: NextRequest) {
     const allDocs: any[] = [];
     const perTableFetchEnd = limit !== null ? offset + limit : null;
 
-    // Query notes (only lightweight metadata; paginated when limit is supplied)
+    // Query notes (only lightweight metadata; paginated when limit is supplied, chunked >1000 rows otherwise)
     if (type !== 'PYQ' && type !== 'PYQs') {
-      let query = applyFilters(
-        client.from('notes').select(METADATA_COLUMNS).order('created_at', { ascending: false })
-      );
-      if (perTableFetchEnd !== null) {
-        const rangeStart = type === 'Notes' ? offset : 0;
-        const rangeEnd = type === 'Notes' ? offset + limit! : perTableFetchEnd;
-        query = query.range(rangeStart, rangeEnd);
-      }
-      const { data, error } = await query;
+      const buildNotesQuery = () =>
+        applyFilters(
+          client.from('notes').select(METADATA_COLUMNS).order('created_at', { ascending: false })
+        );
+
+      const { data, error } =
+        perTableFetchEnd !== null
+          ? type === 'Notes'
+            ? await fetchRangeChunked(buildNotesQuery, offset, offset + limit!)
+            : await fetchRangeChunked(buildNotesQuery, 0, perTableFetchEnd)
+          : await fetchAllRowsPaginated(buildNotesQuery);
+
       if (error) {
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
       }
@@ -102,18 +105,21 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Query pyqs (only lightweight metadata; paginated when limit is supplied)
+    // Query pyqs (only lightweight metadata; paginated when limit is supplied, chunked >1000 rows otherwise)
     if (type !== 'Notes') {
-      let query = applyFilters(
-        client.from('pyqs').select(METADATA_COLUMNS).order('created_at', { ascending: false })
-      );
-      if (perTableFetchEnd !== null) {
-        const isOnlyPyq = type === 'PYQ' || type === 'PYQs';
-        const rangeStart = isOnlyPyq ? offset : 0;
-        const rangeEnd = isOnlyPyq ? offset + limit! : perTableFetchEnd;
-        query = query.range(rangeStart, rangeEnd);
-      }
-      const { data, error } = await query;
+      const isOnlyPyq = type === 'PYQ' || type === 'PYQs';
+      const buildPyqsQuery = () =>
+        applyFilters(
+          client.from('pyqs').select(METADATA_COLUMNS).order('created_at', { ascending: false })
+        );
+
+      const { data, error } =
+        perTableFetchEnd !== null
+          ? isOnlyPyq
+            ? await fetchRangeChunked(buildPyqsQuery, offset, offset + limit!)
+            : await fetchRangeChunked(buildPyqsQuery, 0, perTableFetchEnd)
+          : await fetchAllRowsPaginated(buildPyqsQuery);
+
       if (error) {
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
       }

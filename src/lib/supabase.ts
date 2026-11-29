@@ -112,3 +112,57 @@ export function getSupabaseClient(customUrl?: string, customKey?: string): Supab
 }
 
 export const supabase = getSupabaseClient();
+
+export const SUPABASE_PAGE_SIZE = 1000;
+
+/**
+ * Fetches an inclusive row range `[start, end]` from a Supabase query builder factory
+ * in chunks of at most 1,000 rows so PostgREST's 1,000-row cap never truncates large offsets.
+ */
+export async function fetchRangeChunked<T = any>(
+  buildQuery: () => any,
+  start: number,
+  end: number,
+  pageSize = SUPABASE_PAGE_SIZE
+): Promise<{ data: T[]; error: any }> {
+  if (end < start) return { data: [], error: null };
+  const results: T[] = [];
+  let cursor = Math.max(0, start);
+
+  while (cursor <= end) {
+    const chunkEnd = Math.min(end, cursor + pageSize - 1);
+    const { data, error } = await buildQuery().range(cursor, chunkEnd);
+    if (error) return { data: results, error };
+    if (!Array.isArray(data) || data.length === 0) break;
+    results.push(...data);
+    if (data.length < chunkEnd - cursor + 1) break;
+    cursor = chunkEnd + 1;
+  }
+
+  return { data: results, error: null };
+}
+
+/**
+ * Fetches all rows matching a Supabase query builder factory in 1,000-row pages
+ * so tables with >1,000 records are never silently truncated.
+ */
+export async function fetchAllRowsPaginated<T = any>(
+  buildQuery: () => any,
+  pageSize = SUPABASE_PAGE_SIZE,
+  maxRows = 20000
+): Promise<{ data: T[]; error: any }> {
+  const results: T[] = [];
+  let offset = 0;
+
+  while (offset < maxRows) {
+    const end = Math.min(maxRows - 1, offset + pageSize - 1);
+    const { data, error } = await buildQuery().range(offset, end);
+    if (error) return { data: results, error };
+    if (!Array.isArray(data) || data.length === 0) break;
+    results.push(...data);
+    if (data.length < end - offset + 1) break;
+    offset = end + 1;
+  }
+
+  return { data: results, error: null };
+}

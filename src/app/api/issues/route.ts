@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, verifyActiveCoordinatorSession, verifyActiveStaffSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { adjustMaterialCounts, recomputeAndSaveMaterialCounts } from '@/lib/serverCounters';
@@ -51,20 +51,21 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const statusFilter = searchParams.get('status');
 
-    let query = client
-      .from('coordinator_issues')
-      .select('id, coordinator_id, coordinator_name, year, branch, subject, description, status, admin_reply, created_at, updated_at')
-      .order('created_at', { ascending: false });
+    const { data, error } = await fetchAllRowsPaginated(() => {
+      let query = client
+        .from('coordinator_issues')
+        .select('id, coordinator_id, coordinator_name, year, branch, subject, description, status, admin_reply, created_at, updated_at')
+        .order('created_at', { ascending: false });
 
-    if (statusFilter === 'Open' || statusFilter === 'Resolved') {
-      query = query.eq('status', statusFilter);
-    }
+      if (statusFilter === 'Open' || statusFilter === 'Resolved') {
+        query = query.eq('status', statusFilter);
+      }
 
-    if (!adminSession && coordSession?.year) {
-      query = query.eq('year', coordSession.year);
-    }
-
-    const { data, error } = await query;
+      if (!adminSession && coordSession?.year) {
+        query = query.eq('year', coordSession.year);
+      }
+      return query;
+    });
 
     if (error) {
       if (isMissingIssuesTableError(error)) {

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
@@ -27,6 +27,10 @@ export async function GET(req: NextRequest) {
     const branch = searchParams.get('branch');
     const semester = searchParams.get('semester');
     const subject = searchParams.get('subject');
+    const limitParam = searchParams.get('limit');
+    const offsetParam = searchParams.get('offset');
+    const limit = limitParam ? Math.min(100, Math.max(1, parseInt(limitParam, 10) || 20)) : null;
+    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
 
     const client = resolveClient(req);
     if (!client) {
@@ -36,19 +40,35 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    let query = client
-      .from('lectures')
-      .select('id, title, subject, semester, year, branch, faculty, link, date, created_at')
-      .order('date', { ascending: false });
+    const buildQuery = () => {
+      let query = client
+        .from('lectures')
+        .select('id, title, subject, semester, year, branch, faculty, link, date, created_at')
+        .order('date', { ascending: false });
 
-    if (year && year !== 'All') query = query.eq('year', year);
-    if (branch && branch !== 'All') query = query.eq('branch', branch);
-    if (semester && semester !== 'All') query = query.eq('semester', semester);
-    if (subject && subject !== 'All') query = query.eq('subject', subject);
+      if (year && year !== 'All') query = query.eq('year', year);
+      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      if (semester && semester !== 'All') query = query.eq('semester', semester);
+      if (subject && subject !== 'All') query = query.eq('subject', subject);
+      return query;
+    };
 
-    const { data, error } = await query;
+    const { data, error } =
+      limit !== null
+        ? await fetchRangeChunked(buildQuery, offset, offset + limit)
+        : await fetchAllRowsPaginated(buildQuery);
+
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+
+    if (limit !== null) {
+      const rows = data || [];
+      return NextResponse.json({
+        success: true,
+        lectures: rows.slice(0, limit),
+        hasMore: rows.length > limit,
+      });
     }
 
     return NextResponse.json({ success: true, lectures: data || [] });

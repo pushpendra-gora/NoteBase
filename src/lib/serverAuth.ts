@@ -143,28 +143,6 @@ export function recordFailedLoginAttempt(
   };
 }
 
-export function checkLoginRateLimit(
-  key: string,
-  maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS,
-  windowMs = LOGIN_LOCKOUT_WINDOW_MS
-): { allowed: boolean; retryAfterSec: number } {
-  const now = Date.now();
-  pruneLoginAttemptsIfNeeded(now);
-  const entry = loginAttempts.get(key);
-  if (!entry || now > entry.resetAt) {
-    loginAttempts.set(key, { count: 1, resetAt: now + windowMs });
-    return { allowed: true, retryAfterSec: 0 };
-  }
-  if (entry.count >= maxAttempts) {
-    return {
-      allowed: false,
-      retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
-    };
-  }
-  entry.count += 1;
-  return { allowed: true, retryAfterSec: 0 };
-}
-
 export function resetLoginRateLimit(key: string): void {
   loginAttempts.delete(key);
 }

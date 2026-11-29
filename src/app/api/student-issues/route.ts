@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession } from '@/lib/serverAuth';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '@/data/notesData';
 import { adjustMaterialCounts, recomputeAndSaveMaterialCounts } from '@/lib/serverCounters';
@@ -49,16 +49,17 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const statusFilter = searchParams.get('status');
 
-    let query = client
-      .from('student_issues')
-      .select('id, student_name, year, branch, subject, description, status, admin_reply, created_at, updated_at')
-      .order('created_at', { ascending: false });
+    const { data, error } = await fetchAllRowsPaginated(() => {
+      let query = client
+        .from('student_issues')
+        .select('id, student_name, year, branch, subject, description, status, admin_reply, created_at, updated_at')
+        .order('created_at', { ascending: false });
 
-    if (statusFilter === 'Open' || statusFilter === 'Resolved') {
-      query = query.eq('status', statusFilter);
-    }
-
-    const { data, error } = await query;
+      if (statusFilter === 'Open' || statusFilter === 'Resolved') {
+        query = query.eq('status', statusFilter);
+      }
+      return query;
+    });
 
     if (error) {
       if (isMissingStudentIssuesTableError(error)) {
