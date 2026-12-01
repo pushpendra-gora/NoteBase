@@ -1248,8 +1248,8 @@ function DashboardContent() {
       setPasswordError('Please enter your current password.');
       return;
     }
-    if (!newPassword || newPassword.length < 4) {
-      setPasswordError('New password must be at least 4 characters long.');
+    if (!newPassword || newPassword.length < 6) {
+      setPasswordError('New password must be at least 6 characters long.');
       return;
     }
     if (newPassword !== confirmPassword) {

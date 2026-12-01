@@ -11,6 +11,7 @@ import {
   isSafeCredentialInput,
   recordFailedLoginAttempt,
   resetLoginRateLimit,
+  revokeSessionToken,
   timingSafeEqualString,
   verifyPassword,
 } from '@/lib/serverAuth';
@@ -207,9 +208,9 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (!isSafeCredentialInput(currentPassword, 128) || !isSafeCredentialInput(newPassword, 128)) {
+      if (!isSafeCredentialInput(currentPassword, 128) || !isSafeCredentialInput(newPassword, 128) || newPassword.trim().length < 6) {
         return NextResponse.json(
-          { success: false, error: 'Valid current password and new password are required.' },
+          { success: false, error: 'Valid current password and new password (min 6 chars) are required.' },
           { status: 400 }
         );
       }
@@ -241,14 +242,34 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      return NextResponse.json({
+      if (session.jti) {
+        revokeSessionToken(session.jti, session.exp);
+      }
+
+      const response = NextResponse.json({
         success: true,
         message: 'Admin password updated successfully in database.',
       });
+
+      response.cookies.set({
+        name: ADMIN_COOKIE_NAME,
+        value: createSignedSessionToken('admin', { id: creds.id }),
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 60 * 60 * 24 * 7,
+      });
+
+      return response;
     }
 
     // 3. ACTION: LOGOUT
     if (action === 'logout') {
+      const session = getAdminSession(req);
+      if (session?.jti) {
+        revokeSessionToken(session.jti, session.exp);
+      }
       const response = NextResponse.json({ success: true });
       response.cookies.delete(ADMIN_COOKIE_NAME);
       return response;

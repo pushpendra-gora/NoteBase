@@ -336,9 +336,9 @@ export async function PATCH(req: NextRequest) {
     const body = await req.json();
     const { currentPassword, newPassword } = body;
 
-    if (!currentPassword || !newPassword || newPassword.trim().length < 4) {
+    if (!currentPassword || !newPassword || newPassword.trim().length < 6) {
       return NextResponse.json(
-        { success: false, error: 'Current password and new password (min 4 chars) are required.' },
+        { success: false, error: 'Current password and new password (min 6 chars) are required.' },
         { status: 400 }
       );
     }
@@ -384,7 +384,36 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    return NextResponse.json({ success: true });
+    if (session.jti) {
+      revokeSessionToken(session.jti, session.exp);
+    }
+
+    const rotatedSessionId = crypto.randomBytes(16).toString('hex');
+    const rotatedExpiresAt = new Date(
+      Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
+    ).toISOString();
+
+    try {
+      await client
+        .from('coordinators')
+        .update({
+          active_session_id: rotatedSessionId,
+          session_expires_at: rotatedExpiresAt,
+        })
+        .eq('id', session.id);
+    } catch {
+      // Ignore gracefully if optional session columns haven't been migrated yet
+    }
+
+    const response = NextResponse.json({ success: true });
+    setCoordinatorCookie(response, {
+      id: session.id,
+      name: session.name,
+      branch: session.branch,
+      year: session.year,
+      jti: rotatedSessionId,
+    });
+    return response;
   } catch (error: any) {
     return NextResponse.json(
       { success: false, error: error?.message || 'Internal server error.' },

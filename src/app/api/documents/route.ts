@@ -4,6 +4,7 @@ import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAut
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer } from '@/lib/serverDrive';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
+import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 
 export const dynamic = 'force-dynamic';
 
@@ -192,6 +193,27 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const rawFileUrl = typeof file_url === 'string' ? file_url.trim() : '';
+    const safeFileUrl = rawFileUrl ? normalizeSafeExternalUrl(rawFileUrl) : null;
+    if (rawFileUrl && !safeFileUrl) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid file URL. Only https://, http://, or gdrive:// links are allowed.' },
+        { status: 400 }
+      );
+    }
+
+    const rawFilePath = typeof file_path === 'string' ? file_path.trim() : '';
+    const isValidDriveScheme = /^gdrive:\/\/[a-zA-Z0-9_-]+$/.test(rawFilePath);
+    const safeFilePath = rawFilePath
+      ? (isValidDriveScheme ? rawFilePath : normalizeSafeExternalUrl(rawFilePath))
+      : null;
+    if (rawFilePath && !safeFilePath) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid file path reference.' },
+        { status: 400 }
+      );
+    }
+
     // Coordinators can only upload within their own assigned Year & Branch
     if (!adminSession && coordSession) {
       if (
@@ -236,8 +258,8 @@ export async function POST(req: NextRequest) {
       pages: typeof pages === 'number' && pages > 0 ? pages : 0,
       size: typeof size === 'string' && size.trim() ? size.trim() : '',
       owner: owner || 'Department Faculty',
-      file_url: file_url || null,
-      file_path: file_path || null,
+      file_url: safeFileUrl,
+      file_path: safeFilePath,
       created_at: existingDoc?.created_at || new Date().toISOString(),
     };
 

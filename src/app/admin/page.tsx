@@ -2531,8 +2531,8 @@ export default function AdminPage() {
       return;
     }
 
-    if (changePasswordForm.newPassword.length < 4) {
-      setPasswordChangeError('New password must be at least 4 characters long.');
+    if (changePasswordForm.newPassword.length < 6) {
+      setPasswordChangeError('New password must be at least 6 characters long.');
       return;
     }
 

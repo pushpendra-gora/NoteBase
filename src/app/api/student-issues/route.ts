@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession } from '@/lib/serverAuth';
+import {
+  formatRetryDuration,
+  getAdminSession,
+  getClientIp,
+  isLoginRateLimited,
+  recordFailedLoginAttempt,
+} from '@/lib/serverAuth';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '@/data/notesData';
 import { adjustMaterialCounts, recomputeAndSaveMaterialCounts } from '@/lib/serverCounters';
 
@@ -95,6 +101,18 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
+    const rateKey = `student-issue:${getClientIp(req)}`;
+    const limit = isLoginRateLimited(rateKey, 5);
+    if (!limit.allowed) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Too many issue submissions. Please try again after ${formatRetryDuration(limit.retryAfterSec)}.`,
+        },
+        { status: 429 }
+      );
+    }
+
     const body = await req.json();
     const studentName = String(body?.student_name || '').trim();
     const year = String(body?.year || '').trim();
@@ -177,6 +195,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
+    recordFailedLoginAttempt(rateKey, 5, 10 * 60 * 1000);
     await adjustMaterialCounts(client, { openStudentIssues: 1 });
 
     return NextResponse.json({

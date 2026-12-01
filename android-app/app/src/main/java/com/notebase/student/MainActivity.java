@@ -207,10 +207,13 @@ public class MainActivity extends AppCompatActivity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleUrlNavigation(request.getUrl().toString());
+                if (request == null || request.getUrl() == null) {
+                    return false;
+                }
+                return handleUrlNavigation(request.getUrl().toString(), request.isForMainFrame());
             }
 
-            private boolean handleUrlNavigation(String url) {
+            private boolean handleUrlNavigation(String url, boolean isMainFrame) {
                 if (url.startsWith("mailto:") || url.startsWith("tel:") || url.startsWith("whatsapp:")) {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
@@ -232,7 +235,7 @@ public class MainActivity extends AppCompatActivity {
                                 return true;
                             } catch (Exception e) {
                                 String fallbackUrl = intent.getStringExtra("browser_fallback_url");
-                                if (fallbackUrl != null) {
+                                if (fallbackUrl != null && isAllowedWebViewHost(fallbackUrl)) {
                                     webView.loadUrl(fallbackUrl);
                                     return true;
                                 }
@@ -247,6 +250,13 @@ public class MainActivity extends AppCompatActivity {
                 if (url.contains("export=download") || lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf")) {
                     String mime = resolveDownloadMimeType(url, lowerPath.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/pdf");
                     downloadFile(url, webView.getSettings().getUserAgentString(), null, mime);
+                    return true;
+                }
+
+                if (isMainFrame && (url.startsWith("https://") || url.startsWith("http://")) && !isAllowedWebViewHost(url)) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception ignored) {}
                     return true;
                 }
 
@@ -409,6 +419,24 @@ public class MainActivity extends AppCompatActivity {
                     }
                 })
                 .start();
+    }
+
+    public static boolean isAllowedWebViewHost(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            URI parsed = URI.create(url.trim());
+            String host = parsed.getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.US);
+            return "notebase-sigma.vercel.app".equals(lower)
+                    || "drive.google.com".equals(lower)
+                    || "docs.google.com".equals(lower)
+                    || "drive.usercontent.google.com".equals(lower)
+                    || "accounts.google.com".equals(lower)
+                    || "lh3.googleusercontent.com".equals(lower);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private boolean isHomeUrl(String url) {
