@@ -422,6 +422,8 @@ function DashboardContent() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordError, setPasswordError] = useState('');
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Close user profile dropdown on click outside
   useEffect(() => {
@@ -462,8 +464,7 @@ function DashboardContent() {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
 
-  // Manage Material State
-  const [manageTab, setManageTab] = useState<'Notes' | 'PYQs'>('Notes');
+  // Manage Material Search State
   const [searchQuery, setSearchQuery] = useState('');
 
   // Selected document for preview / edit modal & mobile 3-dot action menu
@@ -563,20 +564,8 @@ function DashboardContent() {
     }
   }, [authChecked, verifiedSession]);
 
-  // Lecture Upload Form State
-  const [lectureTitle, setLectureTitle] = useState('');
-  const [lectureSubject, setLectureSubject] = useState('');
-  const [lectureSemester, setLectureSemester] = useState('');
+  // Lecture Video Link State (used in Upload form when Type === 'Lectures')
   const [lectureLink, setLectureLink] = useState('');
-  const [isUploadingLecture, setIsUploadingLecture] = useState(false);
-
-  // Dynamic available subjects for lecture
-  const availableLectureSubjects = useMemo(() => {
-    const sem = (lectureSemester as SemesterOption) || coordinatorSemesters[0];
-    if (!sem) return [];
-    const subjs = getSubjectsFor(yearParam, branchParam, sem);
-    return subjs.map((s) => s.title);
-  }, [yearParam, branchParam, lectureSemester, coordinatorSemesters, subjectsVersion]);
 
   // Lecture List State: only authentic real lectures uploaded for verified coordinator
   const [lecturesList, setLecturesList] = useState<LectureItem[]>([]);
@@ -1150,7 +1139,6 @@ function DashboardContent() {
       }
       
       setActiveNav(finalType === 'PYQ' ? 'PYQs' : 'Notes');
-      setManageTab(finalType === 'PYQ' ? 'PYQs' : 'Notes');
     } catch (err: any) {
       console.error('Upload error:', err);
       setIsUploading(false);
@@ -1209,7 +1197,7 @@ function DashboardContent() {
 
   // Handle Edit Save (Persists to Supabase first, then updates local state & storage)
   const handleSaveEdit = async () => {
-    if (!editingFile || !newEditName.trim()) return;
+    if (isSavingEdit || !editingFile || !newEditName.trim()) return;
     const formatted = newEditName.trim();
     const targetId = editingFile.id;
     const targetType = editingFile.type;
@@ -1217,6 +1205,7 @@ function DashboardContent() {
       ? formatted
       : resolveDocumentFilename(formatted, editingFile.name);
 
+    setIsSavingEdit(true);
     try {
       const creds = getSupabaseCredentials();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -1234,56 +1223,63 @@ function DashboardContent() {
         showToast(`⚠️ ${data?.error || 'Failed to rename document on server.'}`);
         return;
       }
+
+      setFiles((prev) =>
+        prev.map((f) => (f.id === targetId ? { ...f, name: finalEditedName } : f))
+      );
+
+      if (typeof window !== 'undefined') {
+        try {
+          const raw = localStorage.getItem('notehub_custom_documents');
+          if (raw) {
+            const docs: NoteDocument[] = JSON.parse(raw);
+            const updated = docs.map((d) => (d.id === targetId ? { ...d, title: finalEditedName } : d));
+            localStorage.setItem('notehub_custom_documents', JSON.stringify(updated));
+          }
+        } catch {}
+      }
+
+      showToast(`✏️ Renamed to "${finalEditedName}"`);
+      setEditingFile(null);
+      setNewEditName('');
     } catch {
       showToast('⚠️ Network error while renaming document on server.');
-      return;
+    } finally {
+      setIsSavingEdit(false);
     }
-
-    setFiles((prev) =>
-      prev.map((f) => (f.id === targetId ? { ...f, name: finalEditedName } : f))
-    );
-
-    if (typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('notehub_custom_documents');
-        if (raw) {
-          const docs: NoteDocument[] = JSON.parse(raw);
-          const updated = docs.map((d) => (d.id === targetId ? { ...d, title: finalEditedName } : d));
-          localStorage.setItem('notehub_custom_documents', JSON.stringify(updated));
-        }
-      } catch {}
-    }
-
-    showToast(`✏️ Renamed to "${finalEditedName}"`);
-    setEditingFile(null);
-    setNewEditName('');
   };
 
   // Handle Password Change (Processed securely on server via PATCH /api/coordinator/auth)
   const handleChangePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUpdatingPassword) return;
     setPasswordError('');
 
-    if (!currentPassword.trim()) {
+    const cleanCurrent = currentPassword.trim();
+    const cleanNew = newPassword.trim();
+    const cleanConfirm = confirmPassword.trim();
+
+    if (!cleanCurrent) {
       setPasswordError('Please enter your current password.');
       return;
     }
-    if (!newPassword || newPassword.length < 6) {
+    if (cleanNew.length < 6) {
       setPasswordError('New password must be at least 6 characters long.');
       return;
     }
-    if (newPassword !== confirmPassword) {
+    if (cleanNew !== cleanConfirm) {
       setPasswordError('New password and confirm password do not match.');
       return;
     }
 
+    setIsUpdatingPassword(true);
     try {
       const res = await fetch('/api/coordinator/auth', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          currentPassword: currentPassword.trim(),
-          newPassword: newPassword.trim(),
+          currentPassword: cleanCurrent,
+          newPassword: cleanNew,
         }),
       });
       const data = await res.json();
@@ -1299,12 +1295,15 @@ function DashboardContent() {
       showToast('🔐 Password updated successfully in Supabase database!');
     } catch {
       setPasswordError('Network error while updating password.');
+    } finally {
+      setIsUpdatingPassword(false);
     }
   };
 
   // Handle PDF Download / Direct Open (Real file directly from Google Drive)
   const handleDownloadFile = (file: CoordinatorFile) => {
-    const safeSource = normalizeSafeExternalUrl(file.file_url);
+    const safeSource =
+      normalizeSafeExternalUrl(file.file_url) || normalizeSafeExternalUrl(file.file_path);
     if (safeSource) {
       let downloadUrl = safeSource;
       const fileIdMatch =
@@ -1341,54 +1340,6 @@ function DashboardContent() {
     showToast(`⚠️ No valid PDF file attached for "${file.name}".`);
   };
 
-  // Handle Lecture Upload Submit
-  const handleLectureUploadSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanTitle = lectureTitle.trim();
-    if (!cleanTitle) {
-      showToast('⚠️ Please enter lecture title!');
-      return;
-    }
-
-    const rawLink = lectureLink.trim();
-    const safeLink = rawLink ? normalizeSafeExternalUrl(rawLink) : undefined;
-    if (rawLink && !safeLink) {
-      showToast('⚠️ Invalid lecture URL. Only http:// or https:// links are allowed.');
-      return;
-    }
-
-    const finalSem = lectureSemester || coordinatorSemesters[0] || 'Semester 1';
-    const finalSubj = lectureSubject || (availableLectureSubjects[0] || availableSubjects[0] || 'Core Subject');
-
-    setIsUploadingLecture(true);
-    const newLec: LectureItem = {
-      id: `lec-${Date.now()}`,
-      title: cleanTitle,
-      subject: finalSubj,
-      semester: finalSem,
-      link: safeLink || undefined,
-      date: new Date().toISOString().split('T')[0]
-    };
-
-    const ok = await insertLectureToSupabase(newLec, yearParam, branchParam);
-    setIsUploadingLecture(false);
-    if (!ok) {
-      showToast('⚠️ Failed to publish lecture on server. Please try again.');
-      return;
-    }
-
-    setLecturesList((prev) => {
-      const updated = [newLec, ...prev];
-      syncBranchLecturesToLocalStorage(updated);
-      return updated;
-    });
-
-    setLectureTitle('');
-    setLectureLink('');
-    showToast(`🎬 Lecture "${cleanTitle}" published!`);
-    setActiveNav('Lectures');
-  };
-
   // Handle Delete Lecture
   const handleDeleteLecture = (id: string, title: string) => {
     setDeleteConfirm({
@@ -1412,7 +1363,7 @@ function DashboardContent() {
 
   // Handle Save Lecture Edit
   const handleSaveLectureEdit = async () => {
-    if (!editingLecture || !newLectureEditTitle.trim()) return;
+    if (isSavingEdit || !editingLecture || !newLectureEditTitle.trim()) return;
     const cleanTitle = newLectureEditTitle.trim();
     const rawLink = newLectureEditLink.trim();
     const cleanLink = rawLink ? normalizeSafeExternalUrl(rawLink) || undefined : undefined;
@@ -1421,24 +1372,29 @@ function DashboardContent() {
       return;
     }
 
-    const ok = await updateLectureInSupabase(editingLecture.id, cleanTitle, cleanLink);
-    if (!ok) {
-      showToast('⚠️ Failed to update lecture on server.');
-      return;
+    setIsSavingEdit(true);
+    try {
+      const ok = await updateLectureInSupabase(editingLecture.id, cleanTitle, cleanLink);
+      if (!ok) {
+        showToast('⚠️ Failed to update lecture on server.');
+        return;
+      }
+
+      setLecturesList((prev) => {
+        const updated = prev.map((l) =>
+          l.id === editingLecture.id ? { ...l, title: cleanTitle, link: cleanLink } : l
+        );
+        syncBranchLecturesToLocalStorage(updated);
+        return updated;
+      });
+
+      showToast(`✏️ Renamed lecture to "${cleanTitle}"`);
+      setEditingLecture(null);
+      setNewLectureEditTitle('');
+      setNewLectureEditLink('');
+    } finally {
+      setIsSavingEdit(false);
     }
-
-    setLecturesList((prev) => {
-      const updated = prev.map((l) =>
-        l.id === editingLecture.id ? { ...l, title: cleanTitle, link: cleanLink } : l
-      );
-      syncBranchLecturesToLocalStorage(updated);
-      return updated;
-    });
-
-    showToast(`✏️ Renamed lecture to "${cleanTitle}"`);
-    setEditingLecture(null);
-    setNewLectureEditTitle('');
-    setNewLectureEditLink('');
   };
 
   // Handle Add Subject Submit
@@ -1506,45 +1462,45 @@ function DashboardContent() {
 
   // Handle Save Subject Edit
   const handleSaveSubjectEdit = async () => {
-    if (!editingSubject || !editSubjectTitle.trim()) return;
+    if (isSavingEdit || !editingSubject || !editSubjectTitle.trim()) return;
     const oldTitle = editingSubject.title;
     const cleanTitle = editSubjectTitle.trim();
     const alphaPrefix = cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || 'SUB';
     const cleanCode = editSubjectCode.trim() || `${alphaPrefix}101`;
 
-    const ok = await updateSubjectInSupabase(yearParam, branchParam, activeSubjectSemester, oldTitle, cleanTitle, cleanCode);
-    if (!ok) {
-      showToast('⚠️ Failed to update subject on server database.');
-      return;
+    setIsSavingEdit(true);
+    try {
+      const ok = await updateSubjectInSupabase(yearParam, branchParam, activeSubjectSemester, oldTitle, cleanTitle, cleanCode);
+      if (!ok) {
+        showToast('⚠️ Failed to update subject on server database.');
+        return;
+      }
+
+      updateSubjectFor(yearParam, branchParam, activeSubjectSemester, oldTitle, {
+        title: cleanTitle,
+        code: cleanCode
+      });
+
+      // Update files & lectures in memory if subject was renamed
+      if (oldTitle !== cleanTitle) {
+        setFiles((prev) => prev.map((f) => (f.subject === oldTitle && f.semester === activeSubjectSemester ? { ...f, subject: cleanTitle } : f)));
+        setLecturesList((prev) => prev.map((l) => (l.subject === oldTitle && l.semester === activeSubjectSemester ? { ...l, subject: cleanTitle } : l)));
+      }
+
+      setSubjectsVersion((v) => v + 1);
+      showToast(`✏️ Subject updated to "${cleanTitle}" in database!`);
+      setEditingSubject(null);
+      setEditSubjectTitle('');
+      setEditSubjectCode('');
+    } finally {
+      setIsSavingEdit(false);
     }
-
-    updateSubjectFor(yearParam, branchParam, activeSubjectSemester, oldTitle, {
-      title: cleanTitle,
-      code: cleanCode
-    });
-
-    // Update files & lectures in memory if subject was renamed
-    if (oldTitle !== cleanTitle) {
-      setFiles((prev) => prev.map((f) => (f.subject === oldTitle && f.semester === activeSubjectSemester ? { ...f, subject: cleanTitle } : f)));
-      setLecturesList((prev) => prev.map((l) => (l.subject === oldTitle && l.semester === activeSubjectSemester ? { ...l, subject: cleanTitle } : l)));
-    }
-
-    setSubjectsVersion((v) => v + 1);
-    showToast(`✏️ Subject updated to "${cleanTitle}" in database!`);
-    setEditingSubject(null);
-    setEditSubjectTitle('');
-    setEditSubjectCode('');
   };
 
   // Navigation handlers
   const navigateToSection = (section: 'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues') => {
     setActiveNav(section);
     setIsMobileSidebarOpen(false);
-    if (section === 'Notes') {
-      setManageTab('Notes');
-    } else if (section === 'PYQs') {
-      setManageTab('PYQs');
-    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -3148,16 +3104,20 @@ function DashboardContent() {
             </div>
             <div className="flex items-center justify-end space-x-2 pt-2">
               <button
+                type="button"
+                disabled={isSavingEdit}
                 onClick={() => setEditingFile(null)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-60"
               >
                 Cancel
               </button>
               <button
+                type="button"
+                disabled={isSavingEdit}
                 onClick={handleSaveEdit}
-                className="px-5 py-2 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-indigo-700 shadow-sm cursor-pointer"
+                className="px-5 py-2 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-indigo-700 shadow-sm cursor-pointer disabled:opacity-60"
               >
-                Save Changes
+                {isSavingEdit ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
           </div>
@@ -3203,16 +3163,20 @@ function DashboardContent() {
             </div>
             <div className="flex items-center justify-end space-x-2 pt-2">
               <button
+                type="button"
+                disabled={isSavingEdit}
                 onClick={() => setEditingLecture(null)}
-                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-60"
               >
                 Cancel
               </button>
               <button
+                type="button"
+                disabled={isSavingEdit}
                 onClick={handleSaveLectureEdit}
-                className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-indigo-700 shadow-sm cursor-pointer"
+                className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-indigo-700 shadow-sm cursor-pointer disabled:opacity-60"
               >
-                Save Changes
+                {isSavingEdit ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
           </div>
@@ -3257,16 +3221,20 @@ function DashboardContent() {
             </div>
             <div className="flex items-center justify-end space-x-2 pt-2">
               <button
+                type="button"
+                disabled={isSavingEdit}
                 onClick={() => setEditingSubject(null)}
-                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-60"
               >
                 Cancel
               </button>
               <button
+                type="button"
+                disabled={isSavingEdit}
                 onClick={handleSaveSubjectEdit}
-                className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-indigo-700 shadow-sm cursor-pointer"
+                className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-indigo-700 shadow-sm cursor-pointer disabled:opacity-60"
               >
-                Save Changes
+                {isSavingEdit ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
           </div>
@@ -3334,7 +3302,7 @@ function DashboardContent() {
                 <label className="text-xs font-semibold text-slate-700 block">New Password</label>
                 <input
                   type="password"
-                  placeholder="Enter new password (min. 4 characters)"
+                  placeholder="Enter new password (min. 6 characters)"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   className="w-full h-12 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
@@ -3362,16 +3330,18 @@ function DashboardContent() {
               <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
+                  disabled={isUpdatingPassword}
                   onClick={() => setShowChangePasswordModal(false)}
-                  className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-60"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-[#323fc0] shadow-sm cursor-pointer"
+                  disabled={isUpdatingPassword}
+                  className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-[#323fc0] shadow-sm cursor-pointer disabled:opacity-60"
                 >
-                  Update Password
+                  {isUpdatingPassword ? 'Updating...' : 'Update Password'}
                 </button>
               </div>
             </form>

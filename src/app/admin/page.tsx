@@ -2567,23 +2567,25 @@ export default function AdminPage() {
     e.preventDefault();
     setPasswordChangeError('');
 
-    if (!changePasswordForm.currentPassword.trim()) {
+    const cleanCurrentPass = changePasswordForm.currentPassword.trim();
+    const cleanNewPass = changePasswordForm.newPassword.trim();
+    const cleanConfirmPass = changePasswordForm.confirmPassword.trim();
+
+    if (!cleanCurrentPass) {
       setPasswordChangeError('Please enter your current password.');
       return;
     }
 
-    if (changePasswordForm.newPassword.length < 6) {
+    if (cleanNewPass.length < 6) {
       setPasswordChangeError('New password must be at least 6 characters long.');
       return;
     }
 
-    if (changePasswordForm.newPassword !== changePasswordForm.confirmPassword) {
+    if (cleanNewPass !== cleanConfirmPass) {
       setPasswordChangeError('New password and confirm password do not match.');
       return;
     }
 
-    const cleanNewPass = changePasswordForm.newPassword.trim();
-    const cleanCurrentPass = changePasswordForm.currentPassword.trim();
     setIsUpdatingPassword(true);
 
     try {
@@ -6463,7 +6465,7 @@ create policy "Deny anon for coordinator_login_logs" on public.coordinator_login
                     required
                     value={changePasswordForm.newPassword}
                     onChange={(e) => setChangePasswordForm({ ...changePasswordForm, newPassword: e.target.value })}
-                    placeholder="At least 4 characters"
+                    placeholder="At least 6 characters"
                     className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
                   />
                   <button
