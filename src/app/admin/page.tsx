@@ -6155,26 +6155,56 @@ create policy "Deny anon for coordinator_login_logs" on public.coordinator_login
             </div>
 
             {/* Note Metadata Read-Only Card */}
-            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100/90 flex items-center justify-between">
-              <div className="flex items-center space-x-2.5">
-                <div className="w-8 h-8 rounded-lg bg-red-50 text-red-600 font-bold text-[9px] flex items-center justify-center border border-red-100">
-                  PDF
+            {(() => {
+              const editCat =
+                editingMaterial.type === 'Lectures'
+                  ? 'lecture'
+                  : detectPreviewFileCategory(
+                      editingMaterial.fileName,
+                      editingMaterial.file_url,
+                      editingMaterial.file_path
+                    );
+              const editBadgeClass =
+                editCat === 'lecture'
+                  ? 'bg-purple-50 text-purple-600 border-purple-100'
+                  : editCat === 'image'
+                  ? 'bg-emerald-50 text-emerald-600 border-emerald-100'
+                  : editCat === 'html'
+                  ? 'bg-indigo-50 text-indigo-600 border-indigo-100'
+                  : 'bg-red-50 text-red-600 border-red-100';
+              const editBadgeLabel =
+                editCat === 'lecture'
+                  ? 'VID'
+                  : editCat === 'image'
+                  ? 'IMG'
+                  : editCat === 'html'
+                  ? 'HTML'
+                  : 'PDF';
+              return (
+                <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100/90 flex items-center justify-between">
+                  <div className="flex items-center space-x-2.5">
+                    <div className={`w-8 h-8 rounded-lg font-bold text-[9px] flex items-center justify-center border ${editBadgeClass}`}>
+                      {editBadgeLabel}
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold text-slate-800">{editingMaterial.subject}</p>
+                      <p className="text-[10px] text-slate-400">
+                        {editingMaterial.branch} • {editingMaterial.year} {editingMaterial.semester ? `• ${editingMaterial.semester}` : ''}
+                      </p>
+                    </div>
+                  </div>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                    editingMaterial.type === 'Notes'
+                      ? 'bg-blue-50 text-blue-700 border-blue-100'
+                      : editingMaterial.type === 'Lectures'
+                      ? 'bg-purple-50 text-purple-700 border-purple-100'
+                      : 'bg-cyan-50 text-cyan-700 border-cyan-100'
+                  }`}>
+                    {editingMaterial.type}
+                  </span>
                 </div>
-                <div>
-                  <p className="text-xs font-bold text-slate-800">{editingMaterial.subject}</p>
-                  <p className="text-[10px] text-slate-400">
-                    {editingMaterial.branch} • {editingMaterial.year} {editingMaterial.semester ? `• ${editingMaterial.semester}` : ''}
-                  </p>
-                </div>
-              </div>
-              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                editingMaterial.type === 'Notes' 
-                  ? 'bg-blue-50 text-blue-700 border-blue-100' 
-                  : 'bg-cyan-50 text-cyan-700 border-cyan-100'
-              }`}>
-                {editingMaterial.type}
-              </span>
-            </div>
+              );
+            })()}
 
             {/* Form: Note Name Input Only */}
             <form onSubmit={handleSaveMaterialEdit} className="space-y-4">

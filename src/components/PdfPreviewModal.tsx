@@ -59,8 +59,24 @@ function extractGoogleDriveId(url?: string): string | null {
   return null;
 }
 
+function extractYouTubeVideoId(url?: string): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  const watchMatch = trimmed.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+  if (watchMatch?.[1]) return watchMatch[1];
+  const pathMatch = trimmed.match(
+    /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:embed|shorts|live)\/)([a-zA-Z0-9_-]{11})/
+  );
+  if (pathMatch?.[1]) return pathMatch[1];
+  return null;
+}
+
 function getPdfEmbedUrl(url?: string): string {
   if (!url) return '';
+  const ytId = extractYouTubeVideoId(url);
+  if (ytId) {
+    return `https://www.youtube-nocookie.com/embed/${ytId}?rel=0&modestbranding=1`;
+  }
   const driveId = extractGoogleDriveId(url);
   if (driveId) {
     return `https://drive.google.com/file/d/${driveId}/preview`;
@@ -426,14 +442,17 @@ export default function PdfPreviewModal({
       return cleanupEffect;
     }
 
-    if (!bridge || !bridge.openNativePdf || !rawUrl) {
-      setUseWebPdfFallback(true);
-      setIsIframeLoading(true);
+    const isLectureVideo =
+      doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawUrl));
 
-      if (!isApp) {
+    if (isLectureVideo || !bridge || !bridge.openNativePdf || !rawUrl) {
+      setUseWebPdfFallback(true);
+      setIsIframeLoading(Boolean(rawUrl));
+
+      if (isLectureVideo || !isApp) {
         if (offlineNow && rawUrl) {
           setIsIframeLoading(false);
-          setPreviewError('You are currently offline. Please reconnect to view this PDF.');
+          setPreviewError('You are currently offline. Please reconnect to view this material.');
         }
         return cleanupEffect;
       }
@@ -698,7 +717,9 @@ export default function PdfPreviewModal({
                   </div>
                   <div className="space-y-1 text-center px-4">
                     <p className="text-xs sm:text-sm font-bold text-slate-800">
-                      {fileCategory === 'image'
+                      {doc.type === 'Lectures'
+                        ? 'Loading Video Preview...'
+                        : fileCategory === 'image'
                         ? 'Loading Image Preview...'
                         : fileCategory === 'html'
                         ? 'Loading HTML Preview...'
