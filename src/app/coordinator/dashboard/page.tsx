@@ -3403,6 +3403,8 @@ function DashboardContent() {
                   setIsDeletingConfirm(true);
                   try {
                     await deleteConfirm.onConfirm();
+                  } catch (err: any) {
+                    showToast(`⚠️ ${err?.message || 'Action failed. Please try again.'}`);
                   } finally {
                     setIsDeletingConfirm(false);
                     setDeleteConfirm(null);

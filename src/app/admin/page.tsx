@@ -380,7 +380,7 @@ export default function AdminPage() {
         cloudDocs !== null
           ? cloudDocs.map((d: any) => ({
               id: d.id,
-              fileName: resolveDocumentFilename(d.title || 'document'),
+              fileName: resolveDocumentFilename(d.title || 'document', d.file_url || d.file_path),
               year: d.year,
               branch: d.branch,
               semester: d.semester,
@@ -1387,7 +1387,7 @@ export default function AdminPage() {
         if (res.ok && data?.success && Array.isArray(data.documents)) {
           const mappedDocs: AdminMaterial[] = data.documents.map((d: any) => ({
             id: d.id,
-            fileName: resolveDocumentFilename(d.title || 'document'),
+            fileName: resolveDocumentFilename(d.title || 'document', d.file_url || d.file_path),
             year: d.year,
             branch: d.branch,
             semester: d.semester,
@@ -1668,13 +1668,12 @@ export default function AdminPage() {
 
     // Update materials list state in memory if subject was renamed
     if (oldTitle !== newTitle) {
-      setMaterials((prev) =>
-        prev.map((m) =>
-          m.year === subjYear && m.branch === subjBranch && m.semester === subjSemester && m.subject === oldTitle
-            ? { ...m, subject: newTitle }
-            : m
-        )
-      );
+      const renameMatch = (m: AdminMaterial) =>
+        m.year === subjYear && m.branch === subjBranch && m.semester === subjSemester && m.subject === oldTitle
+          ? { ...m, subject: newTitle }
+          : m;
+      setMaterials((prev) => prev.map(renameMatch));
+      setRecentMaterials((prev) => prev.map(renameMatch));
     }
 
     setEditingAdminSubject(null);
@@ -6786,6 +6785,8 @@ grant all on public.coordinator_login_logs to anon, authenticated, service_role;
                   setIsDeletingConfirm(true);
                   try {
                     await deleteConfirm.onConfirm();
+                  } catch (err: any) {
+                    showToast(err?.message || 'Action failed. Please check your connection and try again.', 'error');
                   } finally {
                     setIsDeletingConfirm(false);
                     setDeleteConfirm(null);

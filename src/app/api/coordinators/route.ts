@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, hashPassword } from '@/lib/serverAuth';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
+import { isBranchMatch } from '@/lib/coordinatorService';
 
 export const dynamic = 'force-dynamic';
 
@@ -104,8 +105,30 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const cleanYear = year.trim();
+    const cleanBranch = branch.trim();
     const cleanInitials = initials || name.trim().split(' ').map((n: string) => n[0]).join('').toUpperCase().slice(0, 2) || 'CO';
     const targetId = id || `coord-${Date.now()}`;
+
+    const { data: sameYearCoords } = await fetchAllRowsPaginated(() =>
+      client
+        .from('coordinators')
+        .select('id, name, branch, year')
+        .eq('year', cleanYear)
+    );
+
+    const duplicateCoord = (sameYearCoords || []).find(
+      (c: any) => c.id !== targetId && isBranchMatch(c.branch || '', cleanBranch)
+    );
+    if (duplicateCoord) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: `Coordinator "${duplicateCoord.name}" is already registered for ${cleanYear} • ${cleanBranch}. Only 1 coordinator is allowed per Year & Branch.`,
+        },
+        { status: 409 }
+      );
+    }
 
     const { data: existingCoord } = await client
       .from('coordinators')
@@ -117,8 +140,8 @@ export async function POST(req: NextRequest) {
     const record = {
       id: targetId,
       name: name.trim(),
-      branch: branch.trim(),
-      year: year.trim(),
+      branch: cleanBranch,
+      year: cleanYear,
       password: hashPassword(password.trim()),
       initials: cleanInitials,
       status: status || 'Active',
@@ -224,6 +247,40 @@ export async function PUT(req: NextRequest) {
     if (password && password.trim()) updatePayload.password = hashPassword(password.trim());
     if (initials) updatePayload.initials = initials;
     if (status) updatePayload.status = status;
+
+    if (updatePayload.year || updatePayload.branch) {
+      const { data: currentRow } = await client
+        .from('coordinators')
+        .select('year, branch')
+        .eq('id', id)
+        .limit(1)
+        .maybeSingle();
+
+      const targetYear = updatePayload.year || currentRow?.year || '';
+      const targetBranch = updatePayload.branch || currentRow?.branch || '';
+
+      if (targetYear && targetBranch) {
+        const { data: sameYearCoords } = await fetchAllRowsPaginated(() =>
+          client
+            .from('coordinators')
+            .select('id, name, branch, year')
+            .eq('year', targetYear)
+        );
+
+        const duplicateCoord = (sameYearCoords || []).find(
+          (c: any) => c.id !== id && isBranchMatch(c.branch || '', targetBranch)
+        );
+        if (duplicateCoord) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: `Coordinator "${duplicateCoord.name}" is already registered for ${targetYear} • ${targetBranch}. Only 1 coordinator is allowed per Year & Branch.`,
+            },
+            { status: 409 }
+          );
+        }
+      }
+    }
 
     const { error } = await client
       .from('coordinators')
