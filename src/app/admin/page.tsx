@@ -66,7 +66,6 @@ import {
 } from '../../data/notesData';
 import { YearOption, BranchOption, SemesterOption, NoteDocument, SubjectMeta, CoordinatorIssue, StudentIssue, CoordinatorLoginLog } from '../../types';
 import { 
-  insertDocumentToSupabase, 
   deleteDocumentFromSupabase,
   insertLectureToSupabase,
   updateLectureInSupabase,

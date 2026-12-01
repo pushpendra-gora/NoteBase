@@ -511,6 +511,13 @@ export default function PdfPreviewModal({
     (window as any).onNativePdfFallback = (docId: string) => {
       if (docId !== doc.id) return;
       setUseWebPdfFallback(true);
+      if (isDeviceOffline()) {
+        setIsIframeLoading(false);
+        setPreviewError(
+          'This PDF is not saved in your offline app cache yet. Please connect to the internet once to open and store it offline.'
+        );
+        return;
+      }
       setIsIframeLoading(true);
     };
 

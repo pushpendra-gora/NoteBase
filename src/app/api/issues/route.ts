@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import { getAdminSession, verifyActiveCoordinatorSession, verifyActiveStaffSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
-import { adjustMaterialCounts, recomputeAndSaveMaterialCounts } from '@/lib/serverCounters';
+import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
@@ -324,7 +324,7 @@ export async function DELETE(req: NextRequest) {
       query = query.neq('id', '');
     }
 
-    const { error } = await query;
+    const { data: deletedRows, error } = await query.select('id, status');
 
     if (error) {
       if (isMissingIssuesTableError(error)) {
@@ -336,8 +336,9 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    if (mode === 'all' || id) {
-      await recomputeAndSaveMaterialCounts(client).catch(() => {});
+    const deletedOpenCount = (deletedRows || []).filter((r: { status?: string }) => r.status === 'Open').length;
+    if (deletedOpenCount > 0) {
+      await adjustMaterialCounts(client, { openIssues: -deletedOpenCount });
     }
 
     return NextResponse.json({

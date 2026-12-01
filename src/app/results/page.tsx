@@ -1020,6 +1020,12 @@ function ResultsContent() {
         return;
       }
 
+      if (isDeviceOffline()) {
+        setDownloadSuccess(false);
+        alert('You are currently offline. Please reconnect to the internet to download this file.');
+        return;
+      }
+
       // Trigger direct download via invisible anchor tag for mobile browsers & WebView
       const link = document.createElement('a');
       link.href = safeDownloadUrl;

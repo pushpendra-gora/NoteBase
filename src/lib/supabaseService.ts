@@ -674,35 +674,6 @@ export async function deleteCoordinatorFromSupabase(id: string): Promise<boolean
   }
 }
 
-/**
- * Updates a coordinator's password in Supabase `coordinators` table by ID or (Year + Branch).
- */
-export async function updateCoordinatorPasswordInSupabase(
-  identifier: { id?: string; year?: string; branch?: string },
-  newPassword: string
-): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client) return false;
-
-  try {
-    let query = client.from('coordinators').update({ password: newPassword });
-    if (identifier.id) {
-      query = query.eq('id', identifier.id);
-    } else if (identifier.year && identifier.branch) {
-      query = query.eq('year', identifier.year).eq('branch', identifier.branch);
-    }
-    const { error } = await query;
-    if (error) {
-      console.error('Error updating coordinator password in Supabase:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to update coordinator password in Supabase:', err);
-    return false;
-  }
-}
-
 export interface AdminCredentials {
   id: string;
   password: string;

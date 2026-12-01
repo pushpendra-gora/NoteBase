@@ -114,6 +114,26 @@ export function getConfiguredEnvDrives(): { drives: ServerDriveEntry[]; maxSlotN
   return { drives, maxSlotNumber };
 }
 
+async function queryAdminDriveRow(
+  client: SupabaseClient,
+  columns: string,
+  preferredId: string
+): Promise<{ data: any; error: any }> {
+  const { data, error } = await client
+    .from('admin_credentials')
+    .select(columns)
+    .eq('id', preferredId)
+    .limit(1)
+    .maybeSingle();
+
+  if (error || data) {
+    return { data, error };
+  }
+
+  // Fallback when admin_credentials row uses a custom ID
+  return client.from('admin_credentials').select(columns).limit(1).maybeSingle();
+}
+
 /**
  * Loads full multi-drive state strictly on the server (Vercel Env Drives + Database Drives + Active Drive ID).
  */
@@ -129,12 +149,11 @@ export async function loadMultiDriveState(
 
   if (client) {
     try {
-      const { data, error } = await client
-        .from('admin_credentials')
-        .select('active_drive_id, gdrive_drives, gdrive_webhook, gdrive_folder_id')
-        .eq('id', targetAdminId)
-        .limit(1)
-        .maybeSingle();
+      const { data, error } = await queryAdminDriveRow(
+        client,
+        'active_drive_id, gdrive_drives, gdrive_webhook, gdrive_folder_id',
+        targetAdminId
+      );
 
       if (error) {
         const msg = String(error.message || '').toLowerCase();
@@ -142,12 +161,11 @@ export async function loadMultiDriveState(
           schemaNeedsMigration = true;
         }
         // Fallback read of legacy columns only
-        const legacy = await client
-          .from('admin_credentials')
-          .select('gdrive_webhook, gdrive_folder_id')
-          .eq('id', targetAdminId)
-          .limit(1)
-          .maybeSingle();
+        const legacy = await queryAdminDriveRow(
+          client,
+          'gdrive_webhook, gdrive_folder_id',
+          targetAdminId
+        );
         const legacyUrl = normalizeValidWebhook(legacy.data?.gdrive_webhook);
         if (legacyUrl && !drives.some((d) => d.id === 'drive_1' || d.webhookUrl === legacyUrl)) {
           drives.unshift({

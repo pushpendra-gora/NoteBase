@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, hashPassword } from '@/lib/serverAuth';
+import { getAdminSession, hashPassword, isMissingSessionColumnError } from '@/lib/serverAuth';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 import { isBranchMatch } from '@/lib/coordinatorService';
 
@@ -248,6 +248,17 @@ export async function PUT(req: NextRequest) {
     if (initials) updatePayload.initials = initials;
     if (status) updatePayload.status = status;
 
+    const shouldRevokeSession = Boolean(
+      updatePayload.password ||
+        updatePayload.year ||
+        updatePayload.branch ||
+        updatePayload.status === 'Inactive'
+    );
+    if (shouldRevokeSession) {
+      updatePayload.active_session_id = null;
+      updatePayload.session_expires_at = null;
+    }
+
     if (updatePayload.year || updatePayload.branch) {
       const { data: currentRow } = await client
         .from('coordinators')
@@ -282,10 +293,20 @@ export async function PUT(req: NextRequest) {
       }
     }
 
-    const { error } = await client
+    let { error } = await client
       .from('coordinators')
       .update(updatePayload)
       .eq('id', id);
+
+    if (error && shouldRevokeSession && isMissingSessionColumnError(error)) {
+      const { active_session_id: _omitSid, session_expires_at: _omitExp, ...fallbackPayload } =
+        updatePayload;
+      const fallbackRes = await client
+        .from('coordinators')
+        .update(fallbackPayload)
+        .eq('id', id);
+      error = fallbackRes.error;
+    }
 
     if (error) {
       console.error('Supabase error updating coordinator:', error);
@@ -295,7 +316,12 @@ export async function PUT(req: NextRequest) {
       );
     }
 
-    const { password: _omitPassword, ...safeUpdated } = updatePayload;
+    const {
+      password: _omitPassword,
+      active_session_id: _omitSessionId,
+      session_expires_at: _omitSessionExp,
+      ...safeUpdated
+    } = updatePayload;
     return NextResponse.json({ success: true, updated: safeUpdated });
   } catch (err: any) {
     console.error('API /api/coordinators PUT error:', err);

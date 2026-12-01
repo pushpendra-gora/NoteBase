@@ -26,48 +26,54 @@ import PortalAboutMenu from '../components/PortalAboutMenu';
 export default function NoteBaseHome() {
   const router = useRouter();
 
-  // Persistent filters: restore on mount so back navigation never resets choices
-  const [selectedYear, setSelectedYear] = useState<YearOption | null>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('notebase_filter_year');
-        if (saved && YEARS.includes(saved as YearOption)) return saved as YearOption;
-      } catch {}
-    }
-    return null;
-  });
-  const [selectedBranch, setSelectedBranch] = useState<BranchOption | null>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('notebase_filter_branch');
-        if (saved) return saved as BranchOption;
-      } catch {}
-    }
-    return null;
-  });
-  const [selectedSemester, setSelectedSemester] = useState<SemesterOption | null>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('notebase_filter_semester');
-        if (saved) return saved as SemesterOption;
-      } catch {}
-    }
-    return null;
-  });
-  const [selectedType, setSelectedType] = useState<'Notes' | 'PYQ' | 'Lectures' | null>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('notebase_filter_type');
-        if (saved && ['Notes', 'PYQ', 'Lectures'].includes(saved)) return saved as 'Notes' | 'PYQ' | 'Lectures';
-      } catch {}
-    }
-    return null;
-  });
+  // Persistent filters: initialize as null for SSR/hydration parity, then restore in useEffect
+  const [selectedYear, setSelectedYear] = useState<YearOption | null>(null);
+  const [selectedBranch, setSelectedBranch] = useState<BranchOption | null>(null);
+  const [selectedSemester, setSelectedSemester] = useState<SemesterOption | null>(null);
+  const [selectedType, setSelectedType] = useState<'Notes' | 'PYQ' | 'Lectures' | null>(null);
   const [isSearching, setIsSearching] = useState(false);
+  const hasRestoredFiltersRef = useRef(false);
 
-  // Sync selected filters to local storage
+  // Restore saved filters strictly on client after hydration
   useEffect(() => {
-    if (typeof window !== 'undefined') {
+    if (typeof window === 'undefined') return;
+    try {
+      const savedYear = localStorage.getItem('notebase_filter_year');
+      const savedBranch = localStorage.getItem('notebase_filter_branch');
+      const savedSemester = localStorage.getItem('notebase_filter_semester');
+      const savedType = localStorage.getItem('notebase_filter_type');
+
+      const validYear =
+        savedYear && YEARS.includes(savedYear as YearOption) ? (savedYear as YearOption) : null;
+      const allowedBranches: readonly BranchOption[] =
+        validYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
+      const validBranch =
+        validYear && savedBranch && allowedBranches.includes(savedBranch as BranchOption)
+          ? (savedBranch as BranchOption)
+          : null;
+      const validSemester =
+        validYear &&
+        validBranch &&
+        savedSemester &&
+        YEAR_SEMESTER_MAP[validYear].includes(savedSemester as SemesterOption)
+          ? (savedSemester as SemesterOption)
+          : null;
+      const validType =
+        validSemester && savedType && ['Notes', 'PYQ', 'Lectures'].includes(savedType)
+          ? (savedType as 'Notes' | 'PYQ' | 'Lectures')
+          : null;
+
+      if (validYear) setSelectedYear(validYear);
+      if (validBranch) setSelectedBranch(validBranch);
+      if (validSemester) setSelectedSemester(validSemester);
+      if (validType) setSelectedType(validType);
+    } catch {}
+    hasRestoredFiltersRef.current = true;
+  }, []);
+
+  // Sync selected filters to local storage after initial restore
+  useEffect(() => {
+    if (typeof window !== 'undefined' && hasRestoredFiltersRef.current) {
       try {
         if (selectedYear) localStorage.setItem('notebase_filter_year', selectedYear);
         else localStorage.removeItem('notebase_filter_year');

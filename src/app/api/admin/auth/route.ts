@@ -226,20 +226,28 @@ export async function POST(req: NextRequest) {
 
       const hashedNewPassword = hashPassword(newPassword.trim());
       const client = getSupabaseClient();
-      if (client) {
-        const { error: updateErr } = await client
-          .from('admin_credentials')
-          .update({
+      if (!client) {
+        return NextResponse.json(
+          { success: false, error: 'Supabase database is not configured on the server. Cannot update Admin password.' },
+          { status: 503 }
+        );
+      }
+
+      const { error: updateErr } = await client
+        .from('admin_credentials')
+        .upsert(
+          {
+            id: creds.id,
             password: hashedNewPassword,
             updated_at: new Date().toISOString(),
-          })
-          .eq('id', creds.id);
-        if (updateErr) {
-          return NextResponse.json(
-            { success: false, error: updateErr.message },
-            { status: 500 }
-          );
-        }
+          },
+          { onConflict: 'id' }
+        );
+      if (updateErr) {
+        return NextResponse.json(
+          { success: false, error: updateErr.message },
+          { status: 500 }
+        );
       }
 
       if (session.jti) {

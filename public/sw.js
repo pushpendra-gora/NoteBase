@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'notebase-shell-v4';
+const CACHE_VERSION = 'notebase-shell-v5';
 const SHELL_URLS = ['/', '/results', '/logo.png?v=2'];
 
 self.addEventListener('install', (event) => {
@@ -100,7 +100,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => cached);
+        .catch(() => cached || Response.error());
       return cached || fetchPromise;
     })
   );

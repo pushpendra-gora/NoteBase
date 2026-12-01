@@ -745,17 +745,31 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void downloadFile(String url, String userAgent, String contentDisposition, String mimetype) {
+        downloadFile(url, userAgent, contentDisposition, mimetype, null);
+    }
+
+    private void downloadFile(
+            String url,
+            String userAgent,
+            String contentDisposition,
+            String mimetype,
+            String preferredFilename
+    ) {
         try {
             Uri downloadUri = Uri.parse(url);
             DownloadManager.Request request = new DownloadManager.Request(downloadUri);
 
-            String fileName = null;
-            String paramFilename = downloadUri.getQueryParameter("filename");
-            if (paramFilename == null || paramFilename.trim().isEmpty()) {
-                paramFilename = downloadUri.getQueryParameter("title");
-            }
-            if (paramFilename != null && !paramFilename.trim().isEmpty()) {
-                fileName = Uri.decode(paramFilename.trim());
+            String fileName = (preferredFilename != null && !preferredFilename.trim().isEmpty())
+                    ? preferredFilename.trim()
+                    : null;
+            if (fileName == null) {
+                String paramFilename = downloadUri.getQueryParameter("filename");
+                if (paramFilename == null || paramFilename.trim().isEmpty()) {
+                    paramFilename = downloadUri.getQueryParameter("title");
+                }
+                if (paramFilename != null && !paramFilename.trim().isEmpty()) {
+                    fileName = Uri.decode(paramFilename.trim());
+                }
             }
 
             String mime = resolveDownloadMimeType(fileName != null ? fileName : url, mimetype);
@@ -994,7 +1008,7 @@ public class MainActivity extends AppCompatActivity {
                         Toast.makeText(MainActivity.this, "Saved " + safeName + " to Downloads", Toast.LENGTH_LONG).show();
                     } else if (url != null && !url.isEmpty()) {
                         String ua = webView != null ? webView.getSettings().getUserAgentString() : null;
-                        downloadFile(url, ua, null, resolveDownloadMimeType(filename, "application/pdf"));
+                        downloadFile(url, ua, null, resolveDownloadMimeType(filename, "application/pdf"), filename);
                     } else {
                         Toast.makeText(MainActivity.this, "Cannot download file offline before opening", Toast.LENGTH_SHORT).show();
                     }

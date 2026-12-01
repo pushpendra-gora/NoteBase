@@ -8,7 +8,7 @@ import {
   recordFailedLoginAttempt,
 } from '@/lib/serverAuth';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '@/data/notesData';
-import { adjustMaterialCounts, recomputeAndSaveMaterialCounts } from '@/lib/serverCounters';
+import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
@@ -326,7 +326,7 @@ export async function DELETE(req: NextRequest) {
       query = query.neq('id', '');
     }
 
-    const { error } = await query;
+    const { data: deletedRows, error } = await query.select('id, status');
 
     if (error) {
       if (isMissingStudentIssuesTableError(error)) {
@@ -338,7 +338,10 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    await recomputeAndSaveMaterialCounts(client).catch(() => {});
+    const deletedOpenCount = (deletedRows || []).filter((r: { status?: string }) => r.status === 'Open').length;
+    if (deletedOpenCount > 0) {
+      await adjustMaterialCounts(client, { openStudentIssues: -deletedOpenCount });
+    }
 
     return NextResponse.json({
       success: true,

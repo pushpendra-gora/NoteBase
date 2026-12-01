@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { 
   Calendar, 
@@ -13,7 +12,6 @@ import {
   EyeOff, 
   LogIn, 
   ShieldCheck, 
-  ArrowLeft,
   AlertCircle,
   Loader2
 } from 'lucide-react';
@@ -23,7 +21,6 @@ import {
   YEARS 
 } from '../../data/notesData';
 import { BranchOption, YearOption } from '../../types';
-import { getStoredCoordinators, isBranchMatch } from '../../lib/coordinatorService';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
 
 export default function CoordinatorLoginPage() {
@@ -422,11 +419,20 @@ export default function CoordinatorLoginPage() {
 
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  try {
+                    await fetch('/api/coordinator/auth', { method: 'DELETE' });
+                  } catch {}
+                  if (typeof window !== 'undefined') {
+                    try {
+                      sessionStorage.removeItem('notehub_active_coordinator');
+                      localStorage.removeItem('notebase_coord_last_activity');
+                    } catch {}
+                  }
                   setLoginSuccess(false);
                   setPassword('');
                 }}
-                className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors"
+                className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer"
               >
                 <span>Logout / Switch User</span>
               </button>

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -49,7 +49,7 @@ export default function PortalAboutMenu({
     return [];
   }, [issueYear]);
 
-  const resetIssueForm = () => {
+  const resetIssueForm = useCallback(() => {
     setIssueName('');
     setIssueYear('');
     setIssueBranch('');
@@ -57,12 +57,12 @@ export default function PortalAboutMenu({
     setIssueDescription('');
     setIssueError('');
     setIssueSent(false);
-  };
+  }, []);
 
-  const closeIssueModal = () => {
+  const closeIssueModal = useCallback(() => {
     setIssueOpen(false);
     resetIssueForm();
-  };
+  }, [resetIssueForm]);
 
   useEffect(() => {
     setMounted(true);
@@ -88,7 +88,7 @@ export default function PortalAboutMenu({
       document.removeEventListener('mousedown', handleClickOutside);
       window.removeEventListener('popstate', handlePopState);
     };
-  }, []);
+  }, [resetIssueForm]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || (!aboutOpen && !issueOpen && !menuOpen)) return;
@@ -115,7 +115,7 @@ export default function PortalAboutMenu({
         delete (window as any).__closeNoteBaseModalIfOpen;
       }
     };
-  }, [aboutOpen, issueOpen, issueSubmitting, menuOpen]);
+  }, [aboutOpen, closeIssueModal, issueOpen, issueSubmitting, menuOpen]);
 
   const handleSubmitStudentIssue = async (e: React.FormEvent) => {
     e.preventDefault();
