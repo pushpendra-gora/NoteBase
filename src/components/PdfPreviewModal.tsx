@@ -33,7 +33,7 @@ interface PdfPreviewModalProps {
     pageCount?: number,
     fileSizeBytes?: number
   ) => void;
-  onWebLoaded?: (docId: string) => void;
+  onWebLoaded?: (docId: string, isOfflineCached?: boolean) => void;
 }
 
 function getAndroidBridge(): any {
@@ -337,7 +337,7 @@ export default function PdfPreviewModal({
           activeObjectUrl = URL.createObjectURL(cached.blob);
           setOfflineBlobUrl(activeObjectUrl);
           setIsIframeLoading(false);
-          onWebLoaded?.(doc.id);
+          onWebLoaded?.(doc.id, true);
           return;
         }
         if (offlineNow) {
@@ -359,7 +359,7 @@ export default function PdfPreviewModal({
             );
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
-              onWebLoaded?.(doc.id);
+              onWebLoaded?.(doc.id, true);
             }
           }
         }
@@ -382,7 +382,7 @@ export default function PdfPreviewModal({
             if (text) {
               setHtmlContent(text);
               setIsIframeLoading(false);
-              onWebLoaded?.(doc.id);
+              onWebLoaded?.(doc.id, true);
               return;
             }
           }
@@ -413,7 +413,7 @@ export default function PdfPreviewModal({
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
               }
-              onWebLoaded?.(doc.id);
+              onWebLoaded?.(doc.id, Boolean(saved));
               return;
             }
           }
@@ -446,7 +446,7 @@ export default function PdfPreviewModal({
           setOfflineBlobUrl(activeObjectUrl);
           setIsIframeLoading(false);
           markDocAsCachedOffline(doc.id);
-          onWebLoaded?.(doc.id);
+          onWebLoaded?.(doc.id, true);
           return;
         }
         if (offlineNow) {
@@ -463,7 +463,7 @@ export default function PdfPreviewModal({
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
-              onWebLoaded?.(doc.id);
+              onWebLoaded?.(doc.id, true);
             }
           }
         }
@@ -751,7 +751,7 @@ export default function PdfPreviewModal({
                         loading="eager"
                         onLoad={() => {
                           setIsIframeLoading(false);
-                          onWebLoaded?.(doc.id);
+                          onWebLoaded?.(doc.id, false);
                         }}
                         className="w-full h-full flex-1 border-0 bg-white rounded-lg"
                       />
@@ -762,7 +762,7 @@ export default function PdfPreviewModal({
                         draggable={false}
                         onLoad={() => {
                           setIsIframeLoading(false);
-                          onWebLoaded?.(doc.id);
+                          onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
                         }}
                         onError={() => {
                           if (imageFallbackStep < imageCandidates.length - 1) {
@@ -800,7 +800,7 @@ export default function PdfPreviewModal({
                       sandbox="allow-scripts"
                       onLoad={() => {
                         setIsIframeLoading(false);
-                        onWebLoaded?.(doc.id);
+                        onWebLoaded?.(doc.id, true);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
@@ -810,7 +810,7 @@ export default function PdfPreviewModal({
                       src={safeEmbedUrl || rawSourceUrl}
                       onLoad={() => {
                         setIsIframeLoading(false);
-                        onWebLoaded?.(doc.id);
+                        onWebLoaded?.(doc.id, false);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                       allow="autoplay; fullscreen"
@@ -835,7 +835,7 @@ export default function PdfPreviewModal({
                       loading="eager"
                       onLoad={() => {
                         setIsIframeLoading(false);
-                        onWebLoaded?.(doc.id);
+                        onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                       allow="autoplay; fullscreen; clipboard-read; clipboard-write"

@@ -245,7 +245,7 @@ public class MainActivity extends AppCompatActivity {
                 String path = Uri.parse(url).getPath();
                 String lowerPath = path != null ? path.toLowerCase(java.util.Locale.US) : "";
                 if (url.contains("export=download") || lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf")) {
-                    String mime = lowerPath.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/pdf";
+                    String mime = resolveDownloadMimeType(url, lowerPath.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/pdf");
                     downloadFile(url, webView.getSettings().getUserAgentString(), null, mime);
                     return true;
                 }
@@ -701,18 +701,25 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
+    private static String resolveDownloadMimeType(String targetNameOrUrl, String fallbackMime) {
+        String lower = targetNameOrUrl != null ? targetNameOrUrl.toLowerCase(Locale.US).split("[?#]")[0] : "";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (fallbackMime != null && !fallbackMime.isEmpty() && !fallbackMime.equals("application/octet-stream")) {
+            return fallbackMime;
+        }
+        return "application/pdf";
+    }
+
     private void downloadFile(String url, String userAgent, String contentDisposition, String mimetype) {
         try {
             Uri downloadUri = Uri.parse(url);
             DownloadManager.Request request = new DownloadManager.Request(downloadUri);
-
-            String mime = (mimetype != null && !mimetype.isEmpty() && !mimetype.equals("application/octet-stream"))
-                    ? mimetype : "application/pdf";
-            request.setMimeType(mime);
-
-            if (userAgent != null && !userAgent.isEmpty()) {
-                request.addRequestHeader("User-Agent", userAgent);
-            }
 
             String fileName = null;
             String paramFilename = downloadUri.getQueryParameter("filename");
@@ -723,11 +730,19 @@ public class MainActivity extends AppCompatActivity {
                 fileName = Uri.decode(paramFilename.trim());
             }
 
+            String mime = resolveDownloadMimeType(fileName != null ? fileName : url, mimetype);
+            request.setMimeType(mime);
+
+            if (userAgent != null && !userAgent.isEmpty()) {
+                request.addRequestHeader("User-Agent", userAgent);
+            }
+
             if (fileName == null || fileName.isEmpty()) {
                 fileName = URLUtil.guessFileName(url, contentDisposition, mime);
             }
 
             fileName = PdfCacheManager.sanitizeDownloadFilename(fileName);
+            request.setMimeType(resolveDownloadMimeType(fileName, mime));
             request.setTitle(fileName);
             request.setDescription("Saving NoteBase document to your device...");
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -951,12 +966,28 @@ public class MainActivity extends AppCompatActivity {
                         Toast.makeText(MainActivity.this, "Saved " + safeName + " to Downloads", Toast.LENGTH_LONG).show();
                     } else if (url != null && !url.isEmpty()) {
                         String ua = webView != null ? webView.getSettings().getUserAgentString() : null;
-                        downloadFile(url, ua, null, "application/pdf");
+                        downloadFile(url, ua, null, resolveDownloadMimeType(filename, "application/pdf"));
                     } else {
                         Toast.makeText(MainActivity.this, "Cannot download file offline before opening", Toast.LENGTH_SHORT).show();
                     }
                 });
             });
+        }
+
+        @JavascriptInterface
+        public boolean saveBase64ToDownloads(String base64Data, String filename, String mimeType) {
+            if (pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) return false;
+            try {
+                byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
+                boolean ok = pdfCacheManager.saveBytesToDownloads(decoded, filename, mimeType);
+                if (ok) {
+                    String safeName = PdfCacheManager.sanitizeDownloadFilename(filename);
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "Saved " + safeName + " to Downloads", Toast.LENGTH_LONG).show());
+                }
+                return ok;
+            } catch (Exception e) {
+                return false;
+            }
         }
 
         @JavascriptInterface

@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, verifyActiveCoordinatorSession, isValidGoogleScriptUrl } from '@/lib/serverAuth';
+import {
+  createSignedSessionToken,
+  getAdminSession,
+  isValidGoogleScriptUrl,
+  verifyActiveCoordinatorSession,
+  verifySignedSessionToken,
+} from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
@@ -233,11 +239,21 @@ export async function POST(req: NextRequest) {
         finJson = JSON.parse(finText);
       } catch {}
 
+      const rollbackToken =
+        !adminSession && coordSession
+          ? createSignedSessionToken(
+              'coordinator',
+              { id: `rollback:${coordSession.id}:${cleanFileId}` },
+              600
+            )
+          : undefined;
+
       if (finJson?.success && finJson?.fileUrl) {
         return NextResponse.json({
           ...finJson,
           driveUsedId: selectedDrive?.id || null,
           driveUsedName: selectedDrive?.name || 'Active Drive',
+          ...(rollbackToken ? { rollbackToken } : {}),
         });
       }
 
@@ -248,6 +264,7 @@ export async function POST(req: NextRequest) {
         downloadUrl: `https://drive.google.com/uc?export=download&id=${cleanFileId}`,
         driveUsedId: selectedDrive?.id || null,
         driveUsedName: selectedDrive?.name || 'Active Drive',
+        ...(rollbackToken ? { rollbackToken } : {}),
       });
     }
 
@@ -295,42 +312,52 @@ export async function DELETE(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { fileUrl, filePath, fileId, scriptUrl } = body;
+    const { fileUrl, filePath, fileId, scriptUrl, rollbackToken } = body;
     const candidate = fileUrl || filePath || (fileId ? `gdrive://${fileId}` : '');
     const client = getSupabaseClient();
 
     if (!adminSession && coordSession) {
       const targetId = extractGoogleDriveFileId(candidate);
-      if (!targetId || !client) {
-        return NextResponse.json(
-          { success: false, error: 'Forbidden. Cannot verify document ownership for Drive deletion.' },
-          { status: 403 }
-        );
-      }
+      const rollbackPayload =
+        typeof rollbackToken === 'string' && rollbackToken
+          ? verifySignedSessionToken(rollbackToken, 'coordinator')
+          : null;
+      const hasValidRollback = Boolean(
+        rollbackPayload && targetId && rollbackPayload.id === `rollback:${coordSession.id}:${targetId}`
+      );
 
-      const [notesMatch, pyqsMatch] = await Promise.all([
-        fetchAllRowsPaginated(() =>
-          client.from('notes').select('year, branch, file_url, file_path').eq('year', coordSession.year)
-        ),
-        fetchAllRowsPaginated(() =>
-          client.from('pyqs').select('year, branch, file_url, file_path').eq('year', coordSession.year)
-        ),
-      ]);
+      if (!hasValidRollback) {
+        if (!targetId || !client) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. Cannot verify document ownership for Drive deletion.' },
+            { status: 403 }
+          );
+        }
 
-      const rows = [...(notesMatch.data || []), ...(pyqsMatch.data || [])];
-      const ownsFile = rows.some((r: any) => {
-        if (!coordSession.branch || !isBranchMatch(r.branch || '', coordSession.branch)) return false;
-        return (
-          extractGoogleDriveFileId(r.file_url) === targetId ||
-          extractGoogleDriveFileId(r.file_path) === targetId
-        );
-      });
+        const [notesMatch, pyqsMatch] = await Promise.all([
+          fetchAllRowsPaginated(() =>
+            client.from('notes').select('year, branch, file_url, file_path').eq('year', coordSession.year)
+          ),
+          fetchAllRowsPaginated(() =>
+            client.from('pyqs').select('year, branch, file_url, file_path').eq('year', coordSession.year)
+          ),
+        ]);
 
-      if (!ownsFile) {
-        return NextResponse.json(
-          { success: false, error: 'Forbidden. You cannot delete Google Drive files outside your assigned Year & Branch.' },
-          { status: 403 }
-        );
+        const rows = [...(notesMatch.data || []), ...(pyqsMatch.data || [])];
+        const ownsFile = rows.some((r: any) => {
+          if (!coordSession.branch || !isBranchMatch(r.branch || '', coordSession.branch)) return false;
+          return (
+            extractGoogleDriveFileId(r.file_url) === targetId ||
+            extractGoogleDriveFileId(r.file_path) === targetId
+          );
+        });
+
+        if (!ownsFile) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. You cannot delete Google Drive files outside your assigned Year & Branch.' },
+            { status: 403 }
+          );
+        }
       }
     }
 

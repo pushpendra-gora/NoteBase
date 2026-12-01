@@ -78,7 +78,8 @@ import {
   uploadUnifiedPdf, 
   isGoogleDriveConfigured, 
   lastGoogleDriveError,
-  deleteDocumentEverywhere
+  deleteDocumentEverywhere,
+  rollbackOrphanDriveUpload
 } from '../../../lib/googleDriveService';
 import {
   ALLOWED_FILE_INPUT_ACCEPT,
@@ -1004,10 +1005,11 @@ function DashboardContent() {
         : null
     );
 
-    try {
-      let uploadedFileUrl: string | undefined = undefined;
-      let uploadedFilePath: string | undefined = undefined;
+    let uploadedFileUrl: string | undefined = undefined;
+    let uploadedFilePath: string | undefined = undefined;
+    let uploadedRollbackToken: string | undefined = undefined;
 
+    try {
       // 1. Upload validated file directly from browser to Google Drive (up to 500 MB, 0 bytes through Vercel)
       if (selectedFileObj) {
         showToast('☁️ Uploading file directly to Google Drive...');
@@ -1031,6 +1033,7 @@ function DashboardContent() {
         if (uploadResult && uploadResult.publicUrl) {
           uploadedFileUrl = uploadResult.publicUrl;
           uploadedFilePath = uploadResult.filePath;
+          uploadedRollbackToken = uploadResult.rollbackToken;
           showToast('✅ Saved to Google Drive! Public link saved to database.');
         } else {
           setIsUploading(false);
@@ -1085,14 +1088,19 @@ function DashboardContent() {
       };
 
       // 2. Insert record into Supabase database strictly via authenticated server API
-      const docRes = await fetch('/api/documents', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(noteDoc),
-      });
-      const docData = await docRes.json();
-      if (!docRes.ok || !docData.success) {
-        throw new Error(docData?.error || 'Failed to save document metadata on server.');
+      try {
+        const docRes = await fetch('/api/documents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(noteDoc),
+        });
+        const docData = await docRes.json();
+        if (!docRes.ok || !docData.success) {
+          throw new Error(docData?.error || 'Failed to save document metadata on server.');
+        }
+      } catch (dbErr) {
+        await rollbackOrphanDriveUpload(uploadedFileUrl, uploadedFilePath, uploadedRollbackToken);
+        throw dbErr;
       }
 
       if (selectedFileObj) {

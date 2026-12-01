@@ -251,6 +251,7 @@ export async function uploadPdfToGoogleDrive(
   fileId: string;
   driveUsedId?: string | null;
   driveUsedName?: string;
+  rollbackToken?: string;
   error?: string;
 }> {
   lastGoogleDriveError = '';
@@ -379,6 +380,7 @@ export async function uploadPdfToGoogleDrive(
           fileId: finData.fileId || uploadedDriveFileId,
           driveUsedId: finData.driveUsedId || initData.driveUsedId || null,
           driveUsedName: finData.driveUsedName || initData.driveUsedName || 'Active Drive',
+          rollbackToken: finData.rollbackToken,
         };
       }
 
@@ -390,6 +392,7 @@ export async function uploadPdfToGoogleDrive(
         fileId: uploadedDriveFileId,
         driveUsedId: initData.driveUsedId || null,
         driveUsedName: initData.driveUsedName || 'Active Drive',
+        rollbackToken: finData?.rollbackToken,
       };
     }
 
@@ -432,6 +435,7 @@ export async function uploadUnifiedPdf(
   publicUrl: string;
   filePath: string;
   storageType: 'gdrive';
+  rollbackToken?: string;
   error?: string;
 } | null> {
   try {
@@ -447,6 +451,7 @@ export async function uploadUnifiedPdf(
         publicUrl: gdriveResult.fileUrl,
         filePath: `gdrive://${gdriveResult.fileId}`,
         storageType: 'gdrive',
+        rollbackToken: gdriveResult.rollbackToken,
       };
     }
     lastGoogleDriveError = gdriveResult.error || 'Failed to upload to Google Drive';
@@ -457,6 +462,23 @@ export async function uploadUnifiedPdf(
   }
 
   return null;
+}
+
+export async function rollbackOrphanDriveUpload(
+  fileUrl?: string,
+  filePath?: string,
+  rollbackToken?: string
+): Promise<void> {
+  if (!fileUrl && !filePath) return;
+  try {
+    await fetch('/api/upload-drive', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileUrl, filePath, rollbackToken }),
+    });
+  } catch {
+    // Best-effort cleanup
+  }
 }
 
 export async function deletePdfFromGoogleDrive(_fileUrlOrPath?: string): Promise<{

@@ -63,6 +63,9 @@ public class NoteBaseHelpersTest {
     public void sanitizeDownloadFilename_appendsPdfAndStripsForbiddenChars() {
         assertEquals("DSA_Unit_1.pdf", PdfCacheManager.sanitizeDownloadFilename("DSA:Unit/1"));
         assertEquals("os-pyq-2025.pdf", PdfCacheManager.sanitizeDownloadFilename("os-pyq-2025.PDF").toLowerCase().equals("os-pyq-2025.pdf") ? "os-pyq-2025.pdf" : "");
+        assertEquals("diagram.png", PdfCacheManager.sanitizeDownloadFilename("diagram.png"));
+        assertEquals("notes.html", PdfCacheManager.sanitizeDownloadFilename("notes.html"));
+        assertEquals("NoteBase-Student.apk", PdfCacheManager.sanitizeDownloadFilename("NoteBase-Student.apk"));
         assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("   "));
     }
 

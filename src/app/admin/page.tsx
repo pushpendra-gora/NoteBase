@@ -91,7 +91,8 @@ import {
   uploadUnifiedPdf,
   GOOGLE_APPS_SCRIPT_TEMPLATE,
   lastGoogleDriveError,
-  deleteDocumentEverywhere
+  deleteDocumentEverywhere,
+  rollbackOrphanDriveUpload
 } from '../../lib/googleDriveService';
 import {
   ALLOWED_FILE_INPUT_ACCEPT,
@@ -1973,14 +1974,19 @@ export default function AdminPage() {
         ]
       };
 
-      const docRes = await fetch('/api/documents', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(noteDoc),
-      });
-      const docData = await docRes.json();
-      if (!docRes.ok || !docData.success) {
-        throw new Error(docData?.error || 'Failed to save document metadata to database.');
+      try {
+        const docRes = await fetch('/api/documents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(noteDoc),
+        });
+        const docData = await docRes.json();
+        if (!docRes.ok || !docData.success) {
+          throw new Error(docData?.error || 'Failed to save document metadata to database.');
+        }
+      } catch (dbErr) {
+        await rollbackOrphanDriveUpload(uploadedFileUrl, uploadedFilePath);
+        throw dbErr;
       }
 
       if (selectedUploadFile) {

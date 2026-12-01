@@ -537,10 +537,74 @@ public class PdfCacheManager {
         }
     }
 
+    /**
+     * Exports arbitrary offline-cached bytes (Image/HTML/PDF) directly into the device's Downloads folder.
+     */
+    public boolean saveBytesToDownloads(byte[] data, String desiredFileName, String mimeType) {
+        if (data == null || data.length == 0) {
+            return false;
+        }
+
+        String safeName = sanitizeDownloadFilename(desiredFileName);
+        String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
+                ? mimeType.split(";")[0].trim()
+                : "application/octet-stream";
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = appContext.getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+            values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (itemUri == null) return false;
+
+            try (OutputStream out = resolver.openOutputStream(itemUri)) {
+                if (out == null) return false;
+                out.write(data);
+                out.flush();
+            } catch (IOException e) {
+                resolver.delete(itemUri, null, null);
+                return false;
+            }
+
+            values.clear();
+            values.put(MediaStore.Downloads.IS_PENDING, 0);
+            resolver.update(itemUri, values, null, null);
+            return true;
+        } else {
+            File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!downloadsDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                downloadsDir.mkdirs();
+            }
+            File dest = new File(downloadsDir, safeName);
+            try (OutputStream out = new FileOutputStream(dest)) {
+                out.write(data);
+                out.flush();
+                MediaScannerConnection.scanFile(appContext, new String[]{dest.getAbsolutePath()}, new String[]{resolvedMime}, null);
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+    }
+
     public static String sanitizeDownloadFilename(String rawName) {
         String name = (rawName == null || rawName.trim().isEmpty()) ? "NoteBase_Document.pdf" : rawName.trim();
         name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
-        if (!name.toLowerCase(Locale.US).endsWith(".pdf")) {
+        String lower = name.toLowerCase(Locale.US);
+        boolean hasKnownExt = lower.endsWith(".pdf")
+                || lower.endsWith(".png")
+                || lower.endsWith(".jpg")
+                || lower.endsWith(".jpeg")
+                || lower.endsWith(".webp")
+                || lower.endsWith(".gif")
+                || lower.endsWith(".html")
+                || lower.endsWith(".htm")
+                || lower.endsWith(".apk");
+        if (!hasKnownExt) {
             name = name + ".pdf";
         }
         return name;

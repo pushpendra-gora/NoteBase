@@ -937,11 +937,35 @@ function ResultsContent() {
 
   const handleDownload = async (doc: NoteDocument) => {
     const safeTitle = (doc.title || 'document').replace(/[/\\?%*:|"<>]/g, '_');
-    const filename = resolveDocumentFilename(safeTitle);
+    const filename = resolveDocumentFilename(safeTitle, doc.file_url || doc.file_path);
 
     if (isDeviceOffline() && isAndroidStudentApp()) {
       const localCached = await getOfflineFileBlob(doc.id);
       if (localCached) {
+        const bridge = getAndroidBridge();
+        if (bridge?.saveBase64ToDownloads) {
+          try {
+            const buf = await localCached.blob.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let binary = '';
+            const chunkSize = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+            }
+            const base64Data = btoa(binary);
+            const saved = bridge.saveBase64ToDownloads(
+              base64Data,
+              filename,
+              localCached.mimeType || 'application/octet-stream'
+            );
+            if (saved) {
+              setDownloadSuccess(true);
+              setTimeout(() => setDownloadSuccess(false), 2500);
+              return;
+            }
+          } catch {}
+        }
+
         const blobUrl = URL.createObjectURL(localCached.blob);
         const link = document.createElement('a');
         link.href = blobUrl;
@@ -969,7 +993,9 @@ function ResultsContent() {
     if (targetUrl || getAndroidBridge()?.isPdfCachedOnDisk?.(doc.id)) {
 
       let downloadUrl = targetUrl || '';
-      const fileIdMatch = downloadUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      const fileIdMatch =
+        downloadUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+        (downloadUrl.includes('drive.google.com') ? downloadUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
       if (fileIdMatch && fileIdMatch[1]) {
         downloadUrl = `https://drive.google.com/uc?export=download&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
       }
@@ -1463,8 +1489,9 @@ function ResultsContent() {
             return next;
           });
         }}
-        onWebLoaded={(docId) => {
+        onWebLoaded={(docId, isOfflineCached) => {
           if (
+            isOfflineCached &&
             isAndroidStudentApp() &&
             activeDoc &&
             activeDoc.id === docId &&
