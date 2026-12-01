@@ -1,9 +1,18 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 export function getSupabaseCredentials(customUrl?: string, customKey?: string) {
+  const envUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const serviceRoleKey = typeof window === 'undefined' ? (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim() : '';
+
   // 1. Explicitly provided credentials (e.g. from request headers or direct invocation)
   if (customUrl && customKey) {
-    return { url: customUrl.trim(), key: customKey.trim() };
+    const cleanUrl = customUrl.trim();
+    const cleanKey = customKey.trim();
+    // On the server, never let a browser-forwarded anon key downgrade the configured project's service_role key
+    if (serviceRoleKey && envUrl && cleanUrl.replace(/\/+$/, '') === envUrl.replace(/\/+$/, '')) {
+      return { url: envUrl, key: serviceRoleKey };
+    }
+    return { url: cleanUrl, key: cleanKey };
   }
 
   // 2. Client-side browser storage (allows Admin to set/override credentials in dashboard UI)
@@ -20,16 +29,15 @@ export function getSupabaseCredentials(customUrl?: string, customKey?: string) {
   }
 
   // 3. Server / Client Environment Variables
-  const envUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '';
-  const envKey = (typeof window === 'undefined' && process.env.SUPABASE_SERVICE_ROLE_KEY)
-    ? process.env.SUPABASE_SERVICE_ROLE_KEY
+  const envKey = serviceRoleKey
+    ? serviceRoleKey
     : (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 
        process.env.SUPABASE_ANON_KEY || 
        process.env.NEXT_PUBLIC_SUPABASE_KEY || 
        process.env.SUPABASE_KEY || 
        '');
 
-  return { url: envUrl.trim(), key: envKey.trim() };
+  return { url: envUrl, key: envKey.trim() };
 }
 
 export function saveSupabaseCredentials(url: string, key: string) {
@@ -91,20 +99,24 @@ export function getSupabaseClient(customUrl?: string, customKey?: string): Supab
     return null;
   }
 
-  if (cachedClient && lastUsedUrl === url && lastUsedKey === key) {
+  const isCustomOverride = Boolean(customUrl && customKey);
+  if (!isCustomOverride && cachedClient && lastUsedUrl === url && lastUsedKey === key) {
     return cachedClient;
   }
 
   try {
-    cachedClient = createClient(url, key, {
+    const client = createClient(url, key, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
       }
     });
-    lastUsedUrl = url;
-    lastUsedKey = key;
-    return cachedClient;
+    if (!isCustomOverride) {
+      cachedClient = client;
+      lastUsedUrl = url;
+      lastUsedKey = key;
+    }
+    return client;
   } catch (err) {
     console.error('Error creating Supabase client:', err);
     return null;

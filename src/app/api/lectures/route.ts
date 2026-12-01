@@ -133,7 +133,7 @@ export async function POST(req: NextRequest) {
 
     const { data: existingLec } = await client
       .from('lectures')
-      .select('id')
+      .select('id, year')
       .eq('id', id)
       .limit(1)
       .maybeSingle();
@@ -156,6 +156,13 @@ export async function POST(req: NextRequest) {
 
     if (!existingLec) {
       await adjustMaterialCounts(client, { lectures: 1, year, yearDelta: 1 });
+    } else if (existingLec.year && existingLec.year !== year) {
+      await adjustMaterialCounts(client, {
+        prevYear: existingLec.year,
+        prevYearDelta: -1,
+        year,
+        yearDelta: 1,
+      });
     }
 
     return NextResponse.json({ success: true, id });

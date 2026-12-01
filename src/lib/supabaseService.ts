@@ -313,12 +313,14 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
 
     const client = getSupabaseClient();
     if (!client) return null;
-    const { data, error } = await client
-      .from('subjects')
-      .select('*')
-      .order('created_at', { ascending: true });
+    const { data, error } = await fetchAllRowsPaginated(() =>
+      client
+        .from('subjects')
+        .select('*')
+        .order('created_at', { ascending: true })
+    );
     if (error || !data) return null;
-    return data.map((row) => ({
+    return (data as any[]).map((row) => ({
       year: row.year as YearOption,
       branch: row.branch as BranchOption,
       semester: row.semester as SemesterOption,
@@ -530,9 +532,23 @@ export interface CoordinatorRecord {
 }
 
 /**
- * Fetches all coordinators from Supabase `coordinators` table.
+ * Fetches all coordinators via authenticated Admin API or server Supabase client.
  */
 export async function fetchCoordinatorsFromSupabase(): Promise<CoordinatorRecord[]> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch('/api/coordinators', {
+        cache: 'no-store',
+        headers: getClientApiHeaders(),
+      });
+      if (!res.ok) return [];
+      const json = await res.json();
+      return Array.isArray(json?.coordinators) ? (json.coordinators as CoordinatorRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
   const client = getSupabaseClient();
   if (!client) return [];
 
@@ -552,9 +568,23 @@ export async function fetchCoordinatorsFromSupabase(): Promise<CoordinatorRecord
 }
 
 /**
- * Inserts or upserts a coordinator in Supabase `coordinators` table.
+ * Inserts or upserts a coordinator via authenticated Admin API (password hashed server-side).
  */
 export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Promise<boolean> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch('/api/coordinators', {
+        method: 'POST',
+        headers: getClientApiHeaders(true),
+        body: JSON.stringify(coord),
+      });
+      const json = await res.json();
+      return Boolean(res.ok && json?.success);
+    } catch {
+      return false;
+    }
+  }
+
   const client = getSupabaseClient();
   if (!client) return false;
 
@@ -575,9 +605,23 @@ export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Pro
 }
 
 /**
- * Updates a coordinator in Supabase `coordinators` table.
+ * Updates a coordinator via authenticated Admin API (password hashed server-side).
  */
 export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Promise<boolean> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch('/api/coordinators', {
+        method: 'PUT',
+        headers: getClientApiHeaders(true),
+        body: JSON.stringify(coord),
+      });
+      const json = await res.json();
+      return Boolean(res.ok && json?.success);
+    } catch {
+      return false;
+    }
+  }
+
   const client = getSupabaseClient();
   if (!client) return false;
 
@@ -603,9 +647,22 @@ export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Pro
 }
 
 /**
- * Deletes a coordinator from Supabase `coordinators` table.
+ * Deletes a coordinator via authenticated Admin API.
  */
 export async function deleteCoordinatorFromSupabase(id: string): Promise<boolean> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch(`/api/coordinators?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: getClientApiHeaders(),
+      });
+      const json = await res.json();
+      return Boolean(res.ok && json?.success);
+    } catch {
+      return false;
+    }
+  }
+
   const client = getSupabaseClient();
   if (!client) return false;
 

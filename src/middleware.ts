@@ -122,8 +122,15 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
     clearTimeout(timeout);
 
     if (!res.ok) {
-      // Allow graceful fallback if DB column migration hasn't been applied yet
-      return true;
+      if (res.status === 400) {
+        const errText = await res.text().catch(() => '');
+        const lower = errText.toLowerCase();
+        // Allow graceful fallback only when SQL migration columns haven't been applied yet
+        if (lower.includes('active_session_id') || lower.includes('session_expires_at') || lower.includes('42703') || lower.includes('pgrst204')) {
+          return true;
+        }
+      }
+      return false;
     }
     const rows = (await res.json()) as Array<{
       id?: string;

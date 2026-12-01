@@ -180,11 +180,15 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (oldTitle !== newTitle) {
-      await Promise.all([
+      const [nUpd, pUpd, lUpd] = await Promise.all([
         client.from('notes').update({ subject: newTitle }).eq('year', year).eq('branch', branch).eq('semester', semester).eq('subject', oldTitle),
         client.from('pyqs').update({ subject: newTitle }).eq('year', year).eq('branch', branch).eq('semester', semester).eq('subject', oldTitle),
         client.from('lectures').update({ subject: newTitle }).eq('year', year).eq('branch', branch).eq('semester', semester).eq('subject', oldTitle),
       ]);
+      const cascadeErr = nUpd.error || pUpd.error || lUpd.error;
+      if (cascadeErr) {
+        return NextResponse.json({ success: false, error: cascadeErr.message }, { status: 500 });
+      }
     }
 
     return NextResponse.json({ success: true });

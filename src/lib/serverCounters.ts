@@ -26,6 +26,36 @@ function resolveAdminRowId(adminId?: string): string {
   return (adminId || process.env.ADMIN_DEFAULT_ID || 'admin').trim() || 'admin';
 }
 
+async function resolveTargetAdminRow(
+  client: SupabaseClient,
+  adminId?: string
+): Promise<{ id: string; material_counts: any; error: any }> {
+  const preferredId = resolveAdminRowId(adminId);
+  const { data, error } = await client
+    .from('admin_credentials')
+    .select('id, material_counts')
+    .eq('id', preferredId)
+    .limit(1)
+    .maybeSingle();
+
+  if (error || data) {
+    return { id: data?.id || preferredId, material_counts: data?.material_counts, error };
+  }
+
+  // Fallback if admin ID in DB was customized
+  const fallback = await client
+    .from('admin_credentials')
+    .select('id, material_counts')
+    .limit(1)
+    .maybeSingle();
+
+  return {
+    id: fallback.data?.id || preferredId,
+    material_counts: fallback.data?.material_counts,
+    error: fallback.error,
+  };
+}
+
 export function normalizeYearBucket(year?: string | null): keyof MaterialCountsSnapshot['years'] | null {
   if (!year) return null;
   const y = year.toLowerCase();
@@ -56,7 +86,8 @@ export async function recomputeAndSaveMaterialCounts(
   client: SupabaseClient,
   adminId?: string
 ): Promise<{ snapshot: MaterialCountsSnapshot; columnMissing: boolean; error?: string }> {
-  const targetAdminId = resolveAdminRowId(adminId);
+  const targetRow = await resolveTargetAdminRow(client, adminId);
+  const targetAdminId = targetRow.id;
 
   const [notesTotal, pyqsTotal, lecsTotal, coordsTotal, openIssuesTotal, openStudentIssuesTotal, ...yearResults] =
     await Promise.all([
@@ -141,20 +172,12 @@ export async function readMaterialCounts(
   columnMissing: boolean;
   error?: string;
 }> {
-  const targetAdminId = resolveAdminRowId(adminId);
-
   if (!forceRecompute) {
     try {
-      const { data, error } = await client
-        .from('admin_credentials')
-        .select('material_counts')
-        .eq('id', targetAdminId)
-        .limit(1)
-        .maybeSingle();
-
-      if (!error && isValidSnapshot(data?.material_counts)) {
+      const targetRow = await resolveTargetAdminRow(client, adminId);
+      if (!targetRow.error && isValidSnapshot(targetRow.material_counts)) {
         return {
-          snapshot: data.material_counts,
+          snapshot: targetRow.material_counts,
           fromCounterColumn: true,
           columnMissing: false,
         };
@@ -164,7 +187,7 @@ export async function readMaterialCounts(
     }
   }
 
-  const computed = await recomputeAndSaveMaterialCounts(client, targetAdminId);
+  const computed = await recomputeAndSaveMaterialCounts(client, adminId);
   return {
     snapshot: computed.snapshot,
     fromCounterColumn: !computed.columnMissing,
@@ -195,27 +218,22 @@ export async function adjustMaterialCounts(
   adminId?: string
 ): Promise<void> {
   if (!client) return;
-  const targetAdminId = resolveAdminRowId(adminId);
 
   const run = async () => {
     try {
-      const { data, error } = await client
-        .from('admin_credentials')
-        .select('material_counts')
-        .eq('id', targetAdminId)
-        .limit(1)
-        .maybeSingle();
+      const targetRow = await resolveTargetAdminRow(client, adminId);
+      const targetAdminId = targetRow.id;
 
-      if (error) {
+      if (targetRow.error) {
         return;
       }
 
-      if (!isValidSnapshot(data?.material_counts)) {
+      if (!isValidSnapshot(targetRow.material_counts)) {
         await recomputeAndSaveMaterialCounts(client, targetAdminId);
         return;
       }
 
-      const curr = data.material_counts;
+      const curr = targetRow.material_counts;
       const notes = Math.max(0, (curr.notes || 0) + (delta.notes || 0));
       const pyqs = Math.max(0, (curr.pyqs || 0) + (delta.pyqs || 0));
       const lectures = Math.max(0, (curr.lectures || 0) + (delta.lectures || 0));

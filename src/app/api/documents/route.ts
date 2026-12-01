@@ -50,7 +50,7 @@ export async function GET(req: NextRequest) {
       if (semester && semester !== 'All') q = q.eq('semester', semester);
       if (subject && subject !== 'All') q = q.eq('subject', subject);
       if (search) {
-        const clean = search.replace(/[%_,]/g, ' ').trim();
+        const clean = search.replace(/[%_,().:*\\]/g, ' ').replace(/\s+/g, ' ').trim();
         if (clean) {
           q = q.or(`title.ilike.%${clean}%,subject.ilike.%${clean}%,owner.ilike.%${clean}%`);
         }
@@ -220,7 +220,7 @@ export async function POST(req: NextRequest) {
     // Check if document ID already exists so counter column increments ONLY on genuine new inserts (or adjusts year on move)
     const { data: existingDoc } = await client
       .from(targetTable)
-      .select('id, year')
+      .select('id, year, created_at')
       .eq('id', targetId)
       .limit(1)
       .maybeSingle();
@@ -238,7 +238,7 @@ export async function POST(req: NextRequest) {
       owner: owner || 'Department Faculty',
       file_url: file_url || null,
       file_path: file_path || null,
-      created_at: new Date().toISOString(),
+      created_at: existingDoc?.created_at || new Date().toISOString(),
     };
 
     let { data, error } = await client
@@ -360,10 +360,16 @@ export async function PATCH(req: NextRequest) {
       const { error } = await client.from('notes').update({ title: cleanTitle }).eq('id', id);
       if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     } else {
-      await Promise.all([
+      const [nUpd, pUpd] = await Promise.all([
         client.from('notes').update({ title: cleanTitle }).eq('id', id),
         client.from('pyqs').update({ title: cleanTitle }).eq('id', id),
       ]);
+      if (nUpd.error || pUpd.error) {
+        return NextResponse.json(
+          { success: false, error: (nUpd.error || pUpd.error)?.message || 'Failed to update document.' },
+          { status: 500 }
+        );
+      }
     }
 
     return NextResponse.json({ success: true, id, title: cleanTitle });
@@ -466,11 +472,25 @@ export async function DELETE(req: NextRequest) {
       const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
       if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
       deletedNotesRows = delData || [];
+    } else if (dbRow?._table === 'notes') {
+      const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
+      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      deletedNotesRows = delData || [];
+    } else if (dbRow?._table === 'pyqs') {
+      const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
+      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      deletedPyqsRows = delData || [];
     } else {
       const [nDel, pDel] = await Promise.all([
         client.from('notes').delete().eq('id', id).select('id, year'),
         client.from('pyqs').delete().eq('id', id).select('id, year'),
       ]);
+      if (nDel.error || pDel.error) {
+        return NextResponse.json(
+          { success: false, error: (nDel.error || pDel.error)?.message || 'Failed to delete document.' },
+          { status: 500 }
+        );
+      }
       deletedNotesRows = nDel.data || [];
       deletedPyqsRows = pDel.data || [];
     }

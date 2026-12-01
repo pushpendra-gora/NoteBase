@@ -322,9 +322,10 @@ grant all on all routines in schema public to anon, authenticated, service_role;
 -- 7. OPTIONAL STRICT PRODUCTION RLS LOCKDOWN
 -- IMPORTANT: Run the commented statements below ONLY AFTER adding
 -- SUPABASE_SERVICE_ROLE_KEY and ADMIN_SESSION_SECRET in Vercel Env Vars!
--- Once active, browser `anon` keys can NEVER read or write credentials,
--- and only Next.js server APIs (with service_role) can manage staff tables.
+-- Once active, browser `anon` keys can NEVER read staff tables or write to any table,
+-- and only Next.js server APIs (with service_role) can manage writes & staff data.
 -- =====================================================================
+-- -- 7A. Lock sensitive staff & audit tables completely from anon/authenticated
 -- drop policy if exists "Allow all for admin_credentials" on public.admin_credentials;
 -- create policy "Deny anon for admin_credentials" on public.admin_credentials for all to anon, authenticated using (false) with check (false);
 -- drop policy if exists "Allow all for coordinators" on public.coordinators;
@@ -335,3 +336,15 @@ grant all on all routines in schema public to anon, authenticated, service_role;
 -- create policy "Deny anon for student_issues" on public.student_issues for all to anon, authenticated using (false) with check (false);
 -- drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
 -- create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);
+--
+-- -- 7B. Allow public read-only SELECT on student curriculum tables (all writes strictly via service_role)
+-- drop policy if exists "Allow all for notes" on public.notes;
+-- create policy "Public read for notes" on public.notes for select to anon, authenticated using (true);
+-- drop policy if exists "Allow all for pyqs" on public.pyqs;
+-- create policy "Public read for pyqs" on public.pyqs for select to anon, authenticated using (true);
+-- drop policy if exists "Allow all for documents" on public.documents;
+-- create policy "Public read for documents" on public.documents for select to anon, authenticated using (true);
+-- drop policy if exists "Allow all for subjects" on public.subjects;
+-- create policy "Public read for subjects" on public.subjects for select to anon, authenticated using (true);
+-- drop policy if exists "Allow all for lectures" on public.lectures;
+-- create policy "Public read for lectures" on public.lectures for select to anon, authenticated using (true);

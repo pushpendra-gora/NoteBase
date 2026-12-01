@@ -305,16 +305,16 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
     if (error) {
       if (isMissingSessionColumnError(error)) {
         // Fallback check if SQL migration columns haven't been added yet
-        const { data: basicCoord } = await client
+        const { data: basicCoord, error: basicErr } = await client
           .from('coordinators')
           .select('id, status')
           .eq('id', payload.id)
           .limit(1)
           .maybeSingle();
-        if (!basicCoord || basicCoord.status === 'Inactive') return null;
+        if (basicErr || !basicCoord || basicCoord.status === 'Inactive') return null;
         return payload;
       }
-      return payload;
+      return null;
     }
 
     if (!data || data.status === 'Inactive') return null;
@@ -327,7 +327,7 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
     }
     return payload;
   } catch {
-    return payload;
+    return null;
   }
 }
 

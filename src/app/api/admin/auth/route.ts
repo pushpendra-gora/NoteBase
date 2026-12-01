@@ -45,6 +45,16 @@ async function ensureRowHashed(
   }
 }
 
+function isMissingAdminTableError(error: any): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    (msg.includes('admin_credentials') && (msg.includes('does not exist') || msg.includes('schema cache')))
+  );
+}
+
 async function getAdminServerCredentials(targetId?: string): Promise<{ id: string; password: string }> {
   const client = getSupabaseClient();
   const defaultId = process.env.ADMIN_DEFAULT_ID || 'admin';
@@ -54,50 +64,57 @@ async function getAdminServerCredentials(targetId?: string): Promise<{ id: strin
     return { id: defaultId, password: hashPassword(defaultPassword) };
   }
 
-  try {
-    if (targetId) {
-      const { data: exactData, error: exactErr } = await client
-        .from('admin_credentials')
-        .select('id, password')
-        .eq('id', targetId)
-        .limit(1);
-
-      if (!exactErr && exactData && exactData.length > 0) {
-        const rowId = exactData[0].id || defaultId;
-        const storedPass = exactData[0].password || '';
-        const finalPass = storedPass
-          ? await ensureRowHashed(client, rowId, storedPass)
-          : hashPassword(defaultPassword);
-        return { id: rowId, password: finalPass };
-      }
-    }
-
-    const { data, error } = await client
+  if (targetId) {
+    const { data: exactData, error: exactErr } = await client
       .from('admin_credentials')
       .select('id, password')
+      .eq('id', targetId)
       .limit(1);
 
-    if (error || !data || data.length === 0) {
-      // Seed default admin with hashed password if table is empty
-      const hashedDefault = hashPassword(defaultPassword);
-      const defaultAdmin = { id: defaultId, password: hashedDefault, updated_at: new Date().toISOString() };
-      await client.from('admin_credentials').upsert(defaultAdmin);
-      return { id: defaultId, password: hashedDefault };
+    if (exactErr && !isMissingAdminTableError(exactErr)) {
+      throw new Error(`Database error verifying admin credentials: ${exactErr.message}`);
     }
 
-    const rowId = data[0].id || defaultId;
-    const storedPass = data[0].password || '';
-    const finalPass = storedPass
-      ? await ensureRowHashed(client, rowId, storedPass)
-      : hashPassword(defaultPassword);
-
-    return {
-      id: rowId,
-      password: finalPass,
-    };
-  } catch {
-    return { id: defaultId, password: hashPassword(defaultPassword) };
+    if (!exactErr && exactData && exactData.length > 0) {
+      const rowId = exactData[0].id || defaultId;
+      const storedPass = exactData[0].password || '';
+      const finalPass = storedPass
+        ? await ensureRowHashed(client, rowId, storedPass)
+        : hashPassword(defaultPassword);
+      return { id: rowId, password: finalPass };
+    }
   }
+
+  const { data, error } = await client
+    .from('admin_credentials')
+    .select('id, password')
+    .limit(1);
+
+  if (error) {
+    if (isMissingAdminTableError(error)) {
+      return { id: defaultId, password: hashPassword(defaultPassword) };
+    }
+    throw new Error(`Database error reading admin credentials: ${error.message}`);
+  }
+
+  if (!data || data.length === 0) {
+    // Seed default admin with hashed password strictly when table is genuinely empty
+    const hashedDefault = hashPassword(defaultPassword);
+    const defaultAdmin = { id: defaultId, password: hashedDefault, updated_at: new Date().toISOString() };
+    await client.from('admin_credentials').upsert(defaultAdmin);
+    return { id: defaultId, password: hashedDefault };
+  }
+
+  const rowId = data[0].id || defaultId;
+  const storedPass = data[0].password || '';
+  const finalPass = storedPass
+    ? await ensureRowHashed(client, rowId, storedPass)
+    : hashPassword(defaultPassword);
+
+  return {
+    id: rowId,
+    password: finalPass,
+  };
 }
 
 /**

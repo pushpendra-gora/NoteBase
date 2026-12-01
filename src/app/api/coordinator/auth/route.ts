@@ -199,17 +199,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Find coordinator matching branch
-    const matchingCoord = data.find((c) => isBranchMatch(c.branch, cleanBranch));
+    // Find all coordinators matching Year + Branch
+    const branchCoords = data.filter((c) => isBranchMatch(c.branch, cleanBranch));
 
-    if (!matchingCoord) {
+    if (branchCoords.length === 0) {
       return NextResponse.json(
         { success: false, error: `No coordinator account found for ${cleanYear} - ${cleanBranch}. Please ask Admin to register you first.` },
         { status: 404 }
       );
     }
 
-    if (matchingCoord.status === 'Inactive') {
+    const activeCoords = branchCoords.filter((c) => c.status !== 'Inactive');
+    if (activeCoords.length === 0) {
       return NextResponse.json(
         { success: false, error: 'Your coordinator account is currently set to Inactive. Please contact Admin.' },
         { status: 403 }
@@ -217,9 +218,12 @@ export async function POST(req: NextRequest) {
     }
 
     const inputPassword = password.trim();
-    const correctPassword = (matchingCoord.password || '').trim();
+    const matchingCoord = activeCoords.find((c) => {
+      const cp = (c.password || '').trim();
+      return Boolean(cp && verifyPassword(inputPassword, cp));
+    });
 
-    if (!correctPassword || !verifyPassword(inputPassword, correctPassword)) {
+    if (!matchingCoord) {
       const attempt = recordFailedLoginAttempt(rateKey);
       if (attempt.locked) {
         return NextResponse.json(
@@ -239,13 +243,17 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const correctPassword = (matchingCoord.password || '').trim();
+
     // Automatically upgrade any legacy plaintext coordinator password in DB to scrypt$ hash
     if (!correctPassword.startsWith('scrypt$')) {
-      await client
+      const { error: upgradeErr } = await client
         .from('coordinators')
         .update({ password: hashPassword(inputPassword) })
-        .eq('id', matchingCoord.id)
-        .then(() => {}, () => {});
+        .eq('id', matchingCoord.id);
+      if (upgradeErr) {
+        console.warn('Coordinator password hash upgrade skipped:', upgradeErr.message);
+      }
     }
 
     resetLoginRateLimit(rateKey);
