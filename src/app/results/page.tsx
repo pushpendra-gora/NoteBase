@@ -570,13 +570,16 @@ function ResultsContent() {
     inFlightLecturesRef.current.clear();
   }, [year, branch, semester, type]);
 
-  // Shared helper to reconcile server docs with localStorage + Android disk cache
-  const reconcileServerDocsWithLocal = (fetchedDocs: NoteDocument[], scopedSubject?: string) => {
+  // Shared helper to reconcile server docs with localStorage + Android disk & IndexedDB cache
+  const reconcileServerDocsWithLocal = async (fetchedDocs: NoteDocument[], scopedSubject?: string) => {
     if (!year || !branch || !semester || !type) return;
     const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
     const fetchedIds = new Set(fetchedDocs.map((d) => d.id));
     const deletedIds = new Set<string>();
     const bridge = getAndroidBridge();
+    const idbBlobSet = isAndroidStudentApp()
+      ? new Set(await getAllOfflineBlobIds().catch(() => [] as string[]))
+      : new Set<string>();
 
     try {
       const currentCache = subjectDocsCacheRef.current;
@@ -618,6 +621,7 @@ function ResultsContent() {
         for (const deletedId of Array.from(deletedIds)) {
           deleteCustomUploadedDocument(deletedId);
           removeOfflineFileBlob(deletedId).catch(() => {});
+          idbBlobSet.delete(deletedId);
           if (bridge?.removeCachedPdf) {
             try {
               bridge.removeCachedPdf(deletedId);
@@ -632,12 +636,14 @@ function ResultsContent() {
           if (deletedIds.has(id)) continue;
           next.add(id);
         }
-        if (bridge?.isPdfCachedOnDisk) {
+        if (bridge?.isPdfCachedOnDisk || isAndroidStudentApp()) {
           for (const doc of fetchedDocs) {
             try {
-              if (bridge.isPdfCachedOnDisk(doc.id)) {
+              const onDisk = Boolean(bridge?.isPdfCachedOnDisk?.(doc.id));
+              const inIdb = idbBlobSet.has(doc.id);
+              if (onDisk || inIdb) {
                 next.add(doc.id);
-                if (bridge.getCachedPdfMeta) {
+                if (onDisk && bridge?.getCachedPdfMeta) {
                   const rawMeta = bridge.getCachedPdfMeta(doc.id);
                   if (rawMeta) {
                     const parsed = JSON.parse(rawMeta);
@@ -813,7 +819,7 @@ function ResultsContent() {
 
       if (fetchSucceeded) {
         fetchedSubjectsRef.current.add(fetchKey);
-        reconcileServerDocsWithLocal(fetchedDocs, subjToFetch);
+        await reconcileServerDocsWithLocal(fetchedDocs, subjToFetch);
 
         if (!unmountedRef.current) {
           setSubjectDocsCache((prev) => ({

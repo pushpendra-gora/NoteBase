@@ -1848,7 +1848,10 @@ export default function AdminPage() {
         if (typeof window !== 'undefined') {
           const raw = localStorage.getItem('notehub_custom_lectures');
           const existing = raw ? JSON.parse(raw) : [];
-          localStorage.setItem('notehub_custom_lectures', JSON.stringify([newLec, ...existing]));
+          localStorage.setItem(
+            'notehub_custom_lectures',
+            JSON.stringify([{ ...newLec, year: uploadYear, branch: uploadBranch }, ...existing])
+          );
         }
 
         // Add to Admin materials list

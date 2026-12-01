@@ -785,6 +785,23 @@ function DashboardContent() {
     }
   }, [authChecked, verifiedSession, yearParam, branchParam, coordinatorSemesters]);
 
+  const syncBranchLecturesToLocalStorage = (branchLectures: LectureItem[]) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = localStorage.getItem('notehub_custom_lectures');
+      const existing: any[] = raw ? JSON.parse(raw) : [];
+      const otherBranch = Array.isArray(existing)
+        ? existing.filter((item) => !(item.year === yearParam && item.branch === branchParam))
+        : [];
+      const tagged = branchLectures.map((l) => ({
+        ...l,
+        year: yearParam,
+        branch: branchParam,
+      }));
+      localStorage.setItem('notehub_custom_lectures', JSON.stringify([...tagged, ...otherBranch]));
+    } catch {}
+  };
+
   // 4. Sync ONLY Lectures when Coordinator taps Lectures tab
   const syncCoordinatorLectures = useCallback(async (force = false) => {
     if (!authChecked || !verifiedSession) return;
@@ -962,9 +979,7 @@ function DashboardContent() {
 
         setLecturesList((prev) => {
           const updated = [newLec, ...prev];
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('notehub_custom_lectures', JSON.stringify(updated));
-          }
+          syncBranchLecturesToLocalStorage(updated);
           return updated;
         });
 
@@ -1282,14 +1297,16 @@ function DashboardContent() {
     }
   };
 
-  // Handle PDF Download / Direct Open (Real PDF directly from Google Drive)
+  // Handle PDF Download / Direct Open (Real file directly from Google Drive)
   const handleDownloadFile = (file: CoordinatorFile) => {
     const safeSource = normalizeSafeExternalUrl(file.file_url);
     if (safeSource) {
       let downloadUrl = safeSource;
-      const fileIdMatch = safeSource.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      const fileIdMatch =
+        safeSource.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+        (safeSource.includes('drive.google.com') ? safeSource.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
       const safeTitle = (file.name || 'document').replace(/[/\\?%*:|"<>]/g, '_');
-      const filename = resolveDocumentFilename(safeTitle);
+      const filename = resolveDocumentFilename(safeTitle, file.file_url || file.file_path);
 
       if (fileIdMatch && fileIdMatch[1]) {
         downloadUrl = `https://drive.google.com/uc?export=download&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
@@ -1357,9 +1374,7 @@ function DashboardContent() {
 
     setLecturesList((prev) => {
       const updated = [newLec, ...prev];
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('notehub_custom_lectures', JSON.stringify(updated));
-      }
+      syncBranchLecturesToLocalStorage(updated);
       return updated;
     });
 
@@ -1382,9 +1397,7 @@ function DashboardContent() {
         }
         setLecturesList((prev) => {
           const updated = prev.filter((l) => l.id !== id);
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('notehub_custom_lectures', JSON.stringify(updated));
-          }
+          syncBranchLecturesToLocalStorage(updated);
           return updated;
         });
         showToast(`🗑️ Lecture "${title}" deleted.`);
@@ -1413,9 +1426,7 @@ function DashboardContent() {
       const updated = prev.map((l) =>
         l.id === editingLecture.id ? { ...l, title: cleanTitle, link: cleanLink } : l
       );
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('notehub_custom_lectures', JSON.stringify(updated));
-      }
+      syncBranchLecturesToLocalStorage(updated);
       return updated;
     });
 
