@@ -205,7 +205,7 @@ function uploadChunkWithProgress(
   totalSize: number,
   mimeType: string,
   onChunkProgress: (loadedInChunk: number) => void
-): Promise<{ status: number; responseText: string }> {
+): Promise<{ status: number; responseText: string; rangeHeader: string | null }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', uploadUrl, true);
@@ -219,7 +219,11 @@ function uploadChunkWithProgress(
     };
 
     xhr.onload = () => {
-      resolve({ status: xhr.status, responseText: xhr.responseText || '' });
+      let rangeHeader: string | null = null;
+      try {
+        rangeHeader = xhr.getResponseHeader('Range');
+      } catch {}
+      resolve({ status: xhr.status, responseText: xhr.responseText || '', rangeHeader });
     };
 
     xhr.onerror = () => {
@@ -315,7 +319,7 @@ export async function uploadPdfToGoogleDrive(
         const chunk = file.slice(offset, end + 1);
         const chunkBaseOffset = offset;
 
-        const { status, responseText } = await uploadChunkWithProgress(
+        const { status, responseText, rangeHeader } = await uploadChunkWithProgress(
           uploadUrl,
           chunk,
           offset,
@@ -330,7 +334,9 @@ export async function uploadPdfToGoogleDrive(
         );
 
         if (status === 308) {
-          offset = end + 1;
+          const rangeMatch = rangeHeader?.match(/bytes=0-(\d+)/i);
+          const committedEnd = rangeMatch?.[1] ? parseInt(rangeMatch[1], 10) : NaN;
+          offset = Number.isFinite(committedEnd) && committedEnd >= offset ? committedEnd + 1 : end + 1;
           const pct = Math.min(96, Math.round((offset / totalSize) * 92) + 4);
           emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
           continue;

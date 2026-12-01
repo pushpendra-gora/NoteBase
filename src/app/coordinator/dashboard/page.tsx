@@ -504,11 +504,10 @@ function DashboardContent() {
 
   // Dynamic available subjects for the selected semester
   const availableSubjects = useMemo(() => {
-    const sem = (uploadSemester as SemesterOption) || coordinatorSemesters[0];
-    if (!sem) return [];
-    const subjs = getSubjectsFor(yearParam, branchParam, sem);
+    if (!uploadSemester) return [];
+    const subjs = getSubjectsFor(yearParam, branchParam, uploadSemester as SemesterOption);
     return subjs.map((s) => s.title);
-  }, [yearParam, branchParam, uploadSemester, coordinatorSemesters, subjectsVersion]);
+  }, [yearParam, branchParam, uploadSemester, subjectsVersion]);
 
   // Supabase Cloud State
   const [supabaseConnected, setSupabaseConnected] = useState(false);
@@ -2020,7 +2019,7 @@ function DashboardContent() {
                   </div>
                   <h3 className="text-lg font-bold text-slate-900">Notes & PYQs Repository</h3>
                   <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
-                    Browse, search, preview, rename, and download your branch's {totalFilesCount} active documents.
+                    Browse, search, preview, rename, and download your branch&apos;s {totalFilesCount} active documents.
                   </p>
                 </div>
                 <div className="grid grid-cols-2 gap-2 pt-1">
@@ -2098,11 +2097,16 @@ function DashboardContent() {
                   <label className="text-xs font-semibold text-slate-700 block">Subject</label>
                   <div className="relative">
                     <select
+                      disabled={!uploadSemester}
                       value={uploadSubject}
                       onChange={(e) => setUploadSubject(e.target.value)}
-                      className="w-full h-13 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent cursor-pointer pr-10 shadow-sm"
+                      className={`w-full h-13 px-4 border rounded-2xl text-sm font-medium appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent pr-10 shadow-sm ${
+                        !uploadSemester
+                          ? 'bg-slate-100/70 border-slate-200/60 text-slate-400 cursor-not-allowed opacity-70'
+                          : 'bg-white border-slate-200/90 text-slate-800 cursor-pointer'
+                      }`}
                     >
-                      <option value="">Select Subject</option>
+                      <option value="">{uploadSemester ? 'Select Subject' : 'Select Semester First'}</option>
                       {availableSubjects.map((subj) => (
                         <option key={subj} value={subj}>{subj}</option>
                       ))}

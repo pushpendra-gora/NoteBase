@@ -1252,10 +1252,10 @@ export default function AdminPage() {
       }
     }
 
-    // Add subjects from materials matching current filters
-    materials.forEach(m => {
+    // Add subjects from loaded materials matching current filters
+    [...materials, ...recentMaterials].forEach(m => {
       const matchYear = yearFilter === 'All' || m.year.replace(' Year', '') === yearFilter.replace(' Year', '');
-      const matchBranch = branchFilter === 'All' || m.branch === branchFilter;
+      const matchBranch = branchFilter === 'All' || isBranchMatch(m.branch, branchFilter);
       const matchSem = !m.semester || m.semester === semesterFilter;
       if (matchYear && matchBranch && matchSem && m.subject) {
         subjectSet.add(m.subject);
@@ -1263,7 +1263,7 @@ export default function AdminPage() {
     });
 
     return Array.from(subjectSet);
-  }, [yearFilter, branchFilter, semesterFilter, materials, adminSubjectsVersion]);
+  }, [yearFilter, branchFilter, semesterFilter, materials, recentMaterials, adminSubjectsVersion]);
 
   // Sync subjects ONLY for the chosen (Year, Branch, Semester) so 4th dropdown shows cloud subjects without fetching files
   useEffect(() => {
@@ -4377,7 +4377,7 @@ export default function AdminPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveNav('All Materials')}
+                  onClick={() => selectAdminNav('All Materials')}
                   className="w-full sm:w-auto h-12 px-5 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition-colors cursor-pointer"
                 >
                   View All Materials
@@ -5510,9 +5510,7 @@ export default function AdminPage() {
                               <div className="inline-flex items-center space-x-1">
                                 <button type="button" onClick={() => setPreviewMaterial(m)} title="Preview" className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"><Eye className="w-3.5 h-3.5" /></button>
                                 <button type="button" onClick={() => handleDownloadSingle(m)} title="Open / Download" className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 cursor-pointer"><Download className="w-3.5 h-3.5" /></button>
-                                {m.type !== 'Lectures' && (
-                                  <button type="button" onClick={() => handleOpenEditMaterial(m)} title="Rename" className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 cursor-pointer"><Edit3 className="w-3.5 h-3.5" /></button>
-                                )}
+                                <button type="button" onClick={() => handleOpenEditMaterial(m)} title="Rename" className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 cursor-pointer"><Edit3 className="w-3.5 h-3.5" /></button>
                                 <button type="button" onClick={() => handleDeleteSingle(m.id, m.fileName)} title="Delete" className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
                               </div>
                             </td>
@@ -5774,9 +5772,7 @@ export default function AdminPage() {
                               <div className="inline-flex items-center space-x-1">
                                 <button type="button" onClick={() => setPreviewMaterial(m)} title="Preview" className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"><Eye className="w-3.5 h-3.5" /></button>
                                 <button type="button" onClick={() => handleDownloadSingle(m)} title="Open / Download" className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 cursor-pointer"><Download className="w-3.5 h-3.5" /></button>
-                                {m.type !== 'Lectures' && (
-                                  <button type="button" onClick={() => handleOpenEditMaterial(m)} title="Rename" className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 cursor-pointer"><Edit3 className="w-3.5 h-3.5" /></button>
-                                )}
+                                <button type="button" onClick={() => handleOpenEditMaterial(m)} title="Rename" className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 cursor-pointer"><Edit3 className="w-3.5 h-3.5" /></button>
                                 <button type="button" onClick={() => handleDeleteSingle(m.id, m.fileName)} title="Delete" className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
                               </div>
                             </td>
@@ -5814,8 +5810,8 @@ export default function AdminPage() {
 );
 alter table public.coordinator_issues enable row level security;
 drop policy if exists "Allow all for coordinator_issues" on public.coordinator_issues;
-create policy "Allow all for coordinator_issues" on public.coordinator_issues for all using (true) with check (true);
-grant all on public.coordinator_issues to anon, authenticated, service_role;`}
+drop policy if exists "Deny anon for coordinator_issues" on public.coordinator_issues;
+create policy "Deny anon for coordinator_issues" on public.coordinator_issues for all to anon, authenticated using (false) with check (false);`}
             replyPlaceholder="Optional resolution note / reply for coordinator..."
             emptyTitle="No coordinator issues found"
             emptySubtitle="Issues submitted by any branch or year coordinator will appear here."
@@ -5880,8 +5876,8 @@ grant all on public.coordinator_issues to anon, authenticated, service_role;`}
 );
 alter table public.student_issues enable row level security;
 drop policy if exists "Allow all for student_issues" on public.student_issues;
-create policy "Allow all for student_issues" on public.student_issues for all using (true) with check (true);
-grant all on public.student_issues to anon, authenticated, service_role;`}
+drop policy if exists "Deny anon for student_issues" on public.student_issues;
+create policy "Deny anon for student_issues" on public.student_issues for all to anon, authenticated using (false) with check (false);`}
             replyPlaceholder="Optional internal resolution note..."
             emptyTitle="No student issues found"
             emptySubtitle="Issues submitted by students via the 3-dot Issue form will appear here for Admin review."
@@ -5941,8 +5937,8 @@ grant all on public.student_issues to anon, authenticated, service_role;`}
 create index if not exists idx_coordinator_login_logs_time on public.coordinator_login_logs(logged_in_at desc);
 alter table public.coordinator_login_logs enable row level security;
 drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
-create policy "Allow all for coordinator_login_logs" on public.coordinator_login_logs for all using (true) with check (true);
-grant all on public.coordinator_login_logs to anon, authenticated, service_role;`;
+drop policy if exists "Deny anon for coordinator_login_logs" on public.coordinator_login_logs;
+create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);`;
 
           return (
             <div className="space-y-6 animate-in fade-in duration-200">
@@ -6847,7 +6843,15 @@ grant all on public.coordinator_login_logs to anon, authenticated, service_role;
          ================================================================= */}
       {toast && (
         <div className="fixed bottom-6 right-6 z-50 flex items-center space-x-2 px-4 py-3 rounded-2xl bg-slate-900 text-white text-xs font-bold shadow-xl border border-slate-800 animate-in slide-in-from-bottom-2 fade-in duration-200">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span
+            className={`w-2 h-2 rounded-full animate-pulse ${
+              toast.type === 'error'
+                ? 'bg-red-400'
+                : toast.type === 'info'
+                ? 'bg-amber-400'
+                : 'bg-emerald-400'
+            }`}
+          />
           <span>{toast.message}</span>
         </div>
       )}
