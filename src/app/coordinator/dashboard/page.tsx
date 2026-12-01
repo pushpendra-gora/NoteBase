@@ -1167,15 +1167,6 @@ function DashboardContent() {
       message: `Are you sure you want to delete "${name}"? This will remove it from the database and Google Drive.`,
       onConfirm: async () => {
         const fileToDelete = files.find((f) => f.id === id);
-        setFiles((prev) => prev.filter((f) => f.id !== id));
-        if (fileToDelete) {
-          const countKey = fileToDelete.type === 'PYQ' ? 'pyqs' : 'notes';
-          setDashboardCounts((prev) => ({
-            ...prev,
-            [countKey]: Math.max(0, prev[countKey] - 1),
-          }));
-        }
-        deleteCustomUploadedDocument(id);
 
         const result = await deleteDocumentEverywhere({
           id,
@@ -1188,6 +1179,21 @@ function DashboardContent() {
               ? deleteDocumentFromSupabase(id, fileToDelete.file_path, fileToDelete.type)
               : Promise.resolve(false),
         });
+
+        if (!result.success) {
+          showToast(`⚠️ ${result.error || `Failed to delete "${name}" from database.`}`);
+          return;
+        }
+
+        setFiles((prev) => prev.filter((f) => f.id !== id));
+        if (fileToDelete) {
+          const countKey = fileToDelete.type === 'PYQ' ? 'pyqs' : 'notes';
+          setDashboardCounts((prev) => ({
+            ...prev,
+            [countKey]: Math.max(0, prev[countKey] - 1),
+          }));
+        }
+        deleteCustomUploadedDocument(id);
 
         if (result.driveDeleted) {
           showToast(`🗑️ "${name}" deleted from Database & Google Drive!`);

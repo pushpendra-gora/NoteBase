@@ -555,17 +555,20 @@ export default function AdminPage() {
       const allSubjs = await fetchAllSubjectsFromSupabase();
       loadedResourcesRef.current.subjects = true;
       if (Array.isArray(allSubjs)) {
-        const grouped = new Map<string, { year: YearOption; branch: BranchOption; semester: SemesterOption; list: SubjectMeta[] }>();
+        const nextMap: Record<string, SubjectMeta[]> = {};
         allSubjs.forEach(({ year, branch, semester, subject }) => {
           const key = `${year}___${branch}___${semester}`;
-          if (!grouped.has(key)) {
-            grouped.set(key, { year, branch, semester, list: [] });
+          if (!nextMap[key]) {
+            nextMap[key] = [];
           }
-          grouped.get(key)!.list.push(subject);
+          nextMap[key].push(subject);
         });
-        grouped.forEach(({ year, branch, semester, list }) => {
-          saveSubjectsFor(year, branch, semester, list);
-        });
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem('notehub_custom_subjects_v1', JSON.stringify(nextMap));
+            window.dispatchEvent(new Event('notehub_subjects_changed'));
+          } catch {}
+        }
         setAdminSubjectsVersion((v) => v + 1);
       }
     } catch {}
@@ -1137,7 +1140,7 @@ export default function AdminPage() {
 
   // Copy SQL to create coordinators table
   const handleCopyCoordinatorsSql = () => {
-    const sql = `-- Run this in Supabase Dashboard -> SQL Editor -> New Query -> Run\ncreate table if not exists public.coordinators (\n  id text primary key,\n  name text not null,\n  branch text not null,\n  year text not null,\n  password text not null default '',\n  initials text default '',\n  status text not null default 'Active',\n  created_at timestamp with time zone default timezone('utc'::text, now()) not null\n);\n\nalter table public.coordinators add column if not exists password text not null default '';\nalter table public.coordinators add column if not exists initials text default '';\nalter table public.coordinators add column if not exists status text not null default 'Active';\n\nalter table public.coordinators enable row level security;\n\ndrop policy if exists "Allow all for coordinators" on public.coordinators;\ndrop policy if exists "Allow select for coordinators" on public.coordinators;\ndrop policy if exists "Allow insert for coordinators" on public.coordinators;\ndrop policy if exists "Allow update for coordinators" on public.coordinators;\ndrop policy if exists "Allow delete for coordinators" on public.coordinators;\ncreate policy "Allow all for coordinators" on public.coordinators for all using (true) with check (true);\n\ngrant all on public.coordinators to anon, authenticated, service_role;`;
+    const sql = `-- Run this in Supabase Dashboard -> SQL Editor -> New Query -> Run\ncreate table if not exists public.coordinators (\n  id text primary key,\n  name text not null,\n  branch text not null,\n  year text not null,\n  password text not null default '',\n  initials text default '',\n  status text not null default 'Active',\n  active_session_id text,\n  session_expires_at timestamp with time zone,\n  created_at timestamp with time zone default timezone('utc'::text, now()) not null\n);\n\nalter table public.coordinators add column if not exists password text not null default '';\nalter table public.coordinators add column if not exists initials text default '';\nalter table public.coordinators add column if not exists status text not null default 'Active';\nalter table public.coordinators add column if not exists active_session_id text;\nalter table public.coordinators add column if not exists session_expires_at timestamp with time zone;\n\ncreate index if not exists idx_coordinators_lookup on public.coordinators(year, branch);\n\nalter table public.coordinators enable row level security;\n\ndrop policy if exists "Allow all for coordinators" on public.coordinators;\ndrop policy if exists "Deny anon for coordinators" on public.coordinators;\ncreate policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);`;
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard.writeText(sql);
       showToast('📋 SQL for "coordinators" table copied to clipboard!', 'success');
@@ -2059,14 +2062,29 @@ export default function AdminPage() {
     }
   };
 
+  const buildAdminDirectDownloadUrl = (m: AdminMaterial): string | null => {
+    const raw = m.file_url || m.link;
+    if (!raw) return null;
+    const driveMatch =
+      raw.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+      (raw.includes('drive.google.com') ? raw.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
+    if (driveMatch?.[1] && m.file_url) {
+      const safeTitle = (m.fileName || 'document').replace(/[/\\?%*:|"<>]/g, '_');
+      const filename = resolveDocumentFilename(safeTitle, m.file_url || m.file_path);
+      return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
+    }
+    return raw;
+  };
+
   // Action Handlers (Opens validated HTTP/HTTPS/Drive PDF / external link with noopener,noreferrer)
   const handleDownloadSingle = (m: AdminMaterial) => {
-    if (m.file_url) {
-      if (!openSafeExternalUrl(m.file_url)) {
+    const downloadTarget = buildAdminDirectDownloadUrl(m);
+    if (m.file_url && downloadTarget) {
+      if (!openSafeExternalUrl(downloadTarget)) {
         showToast(`Blocked unsafe attachment URL for "${m.fileName}".`, 'error');
         return;
       }
-      showToast(`Opening official PDF for "${m.fileName}"...`, 'success');
+      showToast(`Downloading "${m.fileName}"...`, 'success');
       return;
     }
     if (m.link) {
@@ -2088,12 +2106,17 @@ export default function AdminPage() {
         const target =
           recentMaterials.find(m => m.id === id) ||
           materials.find(m => m.id === id);
-        setMaterials(prev => prev.filter(m => m.id !== id));
-        setRecentMaterials(prev => prev.filter(m => m.id !== id));
-        setSelectedMaterialIds(prev => prev.filter(item => item !== id));
-        loadedResourcesRef.current.summary = false;
 
         if (target?.type === 'Lectures') {
+          const ok = await deleteLectureFromSupabase(id);
+          if (!ok) {
+            showToast(`Failed to delete "${fileName}" from database.`, 'error');
+            return;
+          }
+          setMaterials(prev => prev.filter(m => m.id !== id));
+          setRecentMaterials(prev => prev.filter(m => m.id !== id));
+          setSelectedMaterialIds(prev => prev.filter(item => item !== id));
+          loadedResourcesRef.current.summary = false;
           if (typeof window !== 'undefined') {
             try {
               const raw = localStorage.getItem('notehub_custom_lectures');
@@ -2103,25 +2126,33 @@ export default function AdminPage() {
               }
             } catch {}
           }
-          if (isSupabaseConfigured()) {
-            await deleteLectureFromSupabase(id);
-          }
           showToast(`"${fileName}" deleted from database!`, 'success');
           return;
         }
 
-        deleteCustomUploadedDocument(id);
         const docType = target?.type === 'PYQs' ? 'PYQ' : 'Notes';
         const res = await deleteDocumentEverywhere({
           id,
           type: target?.type,
           fileUrl: target?.file_url,
+          filePath: target?.file_path,
           supabaseCreds: getSupabaseCredentials(),
           supabaseFallback: () =>
             isSupabaseConfigured()
               ? deleteDocumentFromSupabase(id, undefined, docType)
               : Promise.resolve(false),
         });
+
+        if (!res.success) {
+          showToast(res.error || `Failed to delete "${fileName}" from database.`, 'error');
+          return;
+        }
+
+        setMaterials(prev => prev.filter(m => m.id !== id));
+        setRecentMaterials(prev => prev.filter(m => m.id !== id));
+        setSelectedMaterialIds(prev => prev.filter(item => item !== id));
+        loadedResourcesRef.current.summary = false;
+        deleteCustomUploadedDocument(id);
 
         if (res.driveDeleted) {
           showToast(`"${fileName}" deleted from Database & Google Drive!`, 'success');
@@ -2152,7 +2183,7 @@ export default function AdminPage() {
     }
     let openedCount = 0;
     downloadable.forEach((m) => {
-      const url = m.file_url || m.link;
+      const url = buildAdminDirectDownloadUrl(m);
       if (url && openSafeExternalUrl(url)) {
         openedCount += 1;
       }
@@ -2174,37 +2205,20 @@ export default function AdminPage() {
           new Map([...recentMaterials, ...materials].map((m) => [m.id, m])).values()
         );
         const targets = mergedPool.filter(m => selectedMaterialIds.includes(m.id));
-        const targetIds = new Set(targets.map(t => t.id));
-        setMaterials(prev => prev.filter(m => !targetIds.has(m.id)));
-        setRecentMaterials(prev => prev.filter(m => !targetIds.has(m.id)));
-        setSelectedMaterialIds([]);
-        loadedResourcesRef.current.summary = false;
-
-        targets.forEach(t => {
-          if (t.type !== 'Lectures') deleteCustomUploadedDocument(t.id);
-        });
-        if (typeof window !== 'undefined' && targets.some(t => t.type === 'Lectures')) {
-          try {
-            const raw = localStorage.getItem('notehub_custom_lectures');
-            if (raw) {
-              const lecs = JSON.parse(raw);
-              localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecs.filter((l: any) => !targetIds.has(l.id))));
-            }
-          } catch {}
-        }
-
         const creds = getSupabaseCredentials();
+
         const results = await Promise.all(
           targets.map(async (t) => {
             if (t.type === 'Lectures') {
-              await deleteLectureFromSupabase(t.id);
-              return { driveDeleted: false, driveNeedsScriptUpdate: false };
+              const ok = await deleteLectureFromSupabase(t.id);
+              return { id: t.id, type: t.type, success: ok, driveDeleted: false, driveNeedsScriptUpdate: false };
             }
             const docType = t.type === 'PYQs' ? 'PYQ' : 'Notes';
-            return deleteDocumentEverywhere({
+            const res = await deleteDocumentEverywhere({
               id: t.id,
               type: t.type,
               fileUrl: t.file_url,
+              filePath: t.file_path,
               skipCount: true,
               supabaseCreds: creds,
               supabaseFallback: () =>
@@ -2212,21 +2226,47 @@ export default function AdminPage() {
                   ? deleteDocumentFromSupabase(t.id, undefined, docType)
                   : Promise.resolve(false),
             });
+            return { id: t.id, type: t.type, ...res };
           })
         );
 
-        // Recompute single-column counter atomically once after bulk deletion
-        syncDashboardSummary(true, true).catch(() => {});
+        const deletedIds = new Set(results.filter((r) => r.success).map((r) => r.id));
+        const failedCount = results.length - deletedIds.size;
 
-        const driveDeletedCount = results.filter((r) => r.driveDeleted).length;
-        const needsScriptUpdate = results.some((r) => r.driveNeedsScriptUpdate);
+        if (deletedIds.size > 0) {
+          setMaterials(prev => prev.filter(m => !deletedIds.has(m.id)));
+          setRecentMaterials(prev => prev.filter(m => !deletedIds.has(m.id)));
+          setSelectedMaterialIds(prev => prev.filter(id => !deletedIds.has(id)));
+          loadedResourcesRef.current.summary = false;
 
-        if (driveDeletedCount > 0) {
-          showToast(`${count} files deleted from Database & ${driveDeletedCount} from Google Drive!`, 'success');
+          results.forEach(r => {
+            if (r.success && r.type !== 'Lectures') deleteCustomUploadedDocument(r.id);
+          });
+          if (typeof window !== 'undefined' && results.some(r => r.success && r.type === 'Lectures')) {
+            try {
+              const raw = localStorage.getItem('notehub_custom_lectures');
+              if (raw) {
+                const lecs = JSON.parse(raw);
+                localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecs.filter((l: any) => !deletedIds.has(l.id))));
+              }
+            } catch {}
+          }
+
+          // Recompute single-column counter atomically once after bulk deletion
+          syncDashboardSummary(true, true).catch(() => {});
+        }
+
+        const driveDeletedCount = results.filter((r) => r.success && r.driveDeleted).length;
+        const needsScriptUpdate = results.some((r) => r.success && r.driveNeedsScriptUpdate);
+
+        if (failedCount > 0) {
+          showToast(`Deleted ${deletedIds.size} file(s); ${failedCount} failed to delete from database.`, 'error');
+        } else if (driveDeletedCount > 0) {
+          showToast(`${deletedIds.size} files deleted from Database & ${driveDeletedCount} from Google Drive!`, 'success');
         } else if (needsScriptUpdate) {
-          showToast(`${count} files deleted from DB. Re-deploy Google Apps Script (Statistics) for Drive delete.`, 'info');
+          showToast(`${deletedIds.size} files deleted from DB. Re-deploy Google Apps Script (Statistics) for Drive delete.`, 'info');
         } else {
-          showToast(`${count} files deleted from database!`, 'success');
+          showToast(`${deletedIds.size} files deleted from database!`, 'success');
         }
       }
     });
