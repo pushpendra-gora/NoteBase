@@ -113,3 +113,19 @@ export interface CoordinatorLoginLog {
   user_agent?: string | null;
   logged_in_at: string;
 }
+
+export interface CoordinatorMessage {
+  id: string;
+  year: string;
+  branch: string;
+  coordinator_id?: string | null;
+  coordinator_name: string;
+  sender_role: 'admin' | 'coordinator';
+  sender_name: string;
+  message: string;
+  is_seen: boolean;
+  seen_at?: string | null;
+  seen_by_coordinator_id?: string | null;
+  seen_by_coordinator_name?: string | null;
+  created_at: string;
+}

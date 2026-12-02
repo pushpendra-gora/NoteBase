@@ -1,5 +1,5 @@
-const CACHE_VERSION = 'notebase-shell-v5';
-const SHELL_URLS = ['/', '/results', '/logo.png?v=2'];
+const CACHE_VERSION = 'notebase-shell-v6';
+const SHELL_URLS = ['/', '/results', '/logo.png?v=3', '/favicon.ico?v=3'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

@@ -6,9 +6,12 @@ export const metadata: Metadata = {
   title: 'NoteBase | Student Resource & Notes Portal',
   description: 'Instant access to verified handwritten notes, PYQs, and lectures on NoteBase.',
   icons: {
-    icon: '/logo.png?v=2',
-    shortcut: '/logo.png?v=2',
-    apple: '/logo.png?v=2',
+    icon: [
+      { url: '/favicon.ico?v=3', sizes: 'any' },
+      { url: '/logo.png?v=3', type: 'image/png' },
+    ],
+    shortcut: '/favicon.ico?v=3',
+    apple: '/logo.png?v=3',
   },
 };
 
@@ -29,8 +32,9 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
-        <link rel="icon" href="/logo.png?v=2" type="image/png" />
-        <link rel="apple-touch-icon" href="/logo.png?v=2" />
+        <link rel="icon" href="/favicon.ico?v=3" sizes="any" />
+        <link rel="icon" href="/logo.png?v=3" type="image/png" />
+        <link rel="apple-touch-icon" href="/logo.png?v=3" />
       </head>
       <body className="min-h-screen bg-slate-50 text-slate-800 antialiased selection:bg-slate-200">
         <ServiceWorkerRegistrar />

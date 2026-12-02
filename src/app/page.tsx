@@ -278,7 +278,7 @@ export default function NoteBaseHome() {
             {/* NoteBase 3D App Icon */}
             <div className="w-20 h-20 sm:w-24 sm:h-24 flex items-center justify-center mb-2 transition-transform hover:scale-105 duration-200">
               <img 
-                src="/logo.png?v=2" 
+                src="/logo.png?v=3" 
                 alt="NoteBase Logo" 
                 className="w-full h-full object-contain"
               />

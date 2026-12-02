@@ -49,7 +49,9 @@ import {
   MessageSquareWarning,
   GraduationCap,
   History,
-  Send
+  Send,
+  MessageSquare,
+  CheckCheck
 } from 'lucide-react';
 import { 
   getSubjectsFor, 
@@ -64,7 +66,7 @@ import {
   STANDARD_BRANCHES,
   YEARS
 } from '../../data/notesData';
-import { YearOption, BranchOption, SemesterOption, NoteDocument, SubjectMeta, CoordinatorIssue, StudentIssue, CoordinatorLoginLog } from '../../types';
+import { YearOption, BranchOption, SemesterOption, NoteDocument, SubjectMeta, CoordinatorIssue, StudentIssue, CoordinatorLoginLog, CoordinatorMessage } from '../../types';
 import { 
   deleteDocumentFromSupabase,
   insertLectureToSupabase,
@@ -156,17 +158,30 @@ export default function AdminPage() {
 
   // Active Navigation Tab State & Mobile Drawer Toggle
   const [activeNav, setActiveNav] = useState<
-    'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Settings'
+    'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'Talking Coordinator' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Settings'
   >('Dashboard');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [portalLinksOpen, setPortalLinksOpen] = useState(false);
 
   const selectAdminNav = (
-    nav: 'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Settings'
+    nav: 'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'Talking Coordinator' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Settings'
   ) => {
     setActiveNav(nav);
     setIsMobileSidebarOpen(false);
   };
+
+  // Talking Coordinator State (Admin <-> Coordinator Direct Messages, Admin-only permanent delete)
+  const [coordinatorMessages, setCoordinatorMessages] = useState<CoordinatorMessage[]>([]);
+  const [isLoadingCoordinatorMessages, setIsLoadingCoordinatorMessages] = useState(false);
+  const [coordinatorMessagesTableMissing, setCoordinatorMessagesTableMissing] = useState(false);
+  const [coordinatorMessagesError, setCoordinatorMessagesError] = useState<string | null>(null);
+  const [talkTargetYear, setTalkTargetYear] = useState<YearOption>('1st Year');
+  const [talkTargetBranch, setTalkTargetBranch] = useState<BranchOption>('ABCD Group');
+  const [talkMessageText, setTalkMessageText] = useState('');
+  const [isSendingCoordinatorMessage, setIsSendingCoordinatorMessage] = useState(false);
+  const [talkFilterYear, setTalkFilterYear] = useState<'All' | YearOption>('All');
+  const [talkFilterStatus, setTalkFilterStatus] = useState<'All' | 'Unseen' | 'Seen'>('All');
+  const [isBusyMessageId, setIsBusyMessageId] = useState<string | null>(null);
 
   // Coordinator Issues Management State (Stored in Supabase; permanently deleted only by Admin)
   const [adminIssues, setAdminIssues] = useState<CoordinatorIssue[]>([]);
@@ -255,6 +270,7 @@ export default function AdminPage() {
     issues: boolean;
     studentIssues: boolean;
     coordinatorLogs: boolean;
+    coordinatorMessages: boolean;
     subjects: boolean;
     drives: boolean;
     status: boolean;
@@ -265,6 +281,7 @@ export default function AdminPage() {
     issues: false,
     studentIssues: false,
     coordinatorLogs: false,
+    coordinatorMessages: false,
     subjects: false,
     drives: false,
     status: false,
@@ -541,6 +558,153 @@ export default function AdminPage() {
           await syncCoordinatorLogs(true);
         } else {
           showToast(data?.error || 'Failed to delete logs from database.', 'error');
+        }
+      },
+    });
+  };
+
+  // 3D. Sync Admin <-> Coordinator Messages ("Talking Coordinator")
+  const syncCoordinatorMessages = useCallback(async (force = false) => {
+    if (!isLoggedIn) return;
+    if (!force && loadedResourcesRef.current.coordinatorMessages) return;
+    setIsLoadingCoordinatorMessages(true);
+    setCoordinatorMessagesError(null);
+    try {
+      const res = await fetch('/api/coordinator-messages', {
+        cache: 'no-store',
+        headers: buildAdminSupabaseHeaders(),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && Array.isArray(data.messages)) {
+        loadedResourcesRef.current.coordinatorMessages = true;
+        setCoordinatorMessages(data.messages);
+        setCoordinatorMessagesTableMissing(false);
+      } else {
+        setCoordinatorMessagesTableMissing(Boolean(data?.tableMissing));
+        setCoordinatorMessagesError(data?.error || 'Could not load coordinator messages.');
+      }
+    } catch {
+      setCoordinatorMessagesError('Unable to reach server to fetch coordinator messages.');
+    } finally {
+      setIsLoadingCoordinatorMessages(false);
+    }
+  }, [isLoggedIn]);
+
+  const handleSendCoordinatorMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSendingCoordinatorMessage) return;
+    const cleanText = talkMessageText.trim();
+    if (!cleanText) {
+      showToast('Please write a message before sending.', 'error');
+      return;
+    }
+
+    setIsSendingCoordinatorMessage(true);
+    setCoordinatorMessagesError(null);
+    try {
+      const matchedCoords = coordinators.filter(
+        (c) => c.year === talkTargetYear && isBranchMatch(c.branch, talkTargetBranch)
+      );
+      const coordIds = matchedCoords.map((c) => c.id).join(',') || null;
+      const coordNames =
+        matchedCoords.map((c) => c.name).join(', ') || `${talkTargetBranch} Coordinator`;
+
+      const res = await fetch('/api/coordinator-messages', {
+        method: 'POST',
+        headers: buildAdminSupabaseHeaders(true),
+        body: JSON.stringify({
+          year: talkTargetYear,
+          branch: talkTargetBranch,
+          coordinator_id: coordIds,
+          coordinator_name: coordNames,
+          message: cleanText,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data.message) {
+        loadedResourcesRef.current.coordinatorMessages = true;
+        setCoordinatorMessages((prev) => [data.message, ...prev]);
+        setTalkMessageText('');
+        setCoordinatorMessagesTableMissing(false);
+        showToast(`✅ Message sent to ${talkTargetYear} • ${talkTargetBranch}!`, 'success');
+      } else {
+        setCoordinatorMessagesTableMissing(Boolean(data?.tableMissing));
+        setCoordinatorMessagesError(data?.error || 'Failed to send message.');
+        showToast(data?.error || 'Failed to send message.', 'error');
+      }
+    } catch {
+      setCoordinatorMessagesError('Network error while sending message.');
+      showToast('Network error while sending message.', 'error');
+    } finally {
+      setIsSendingCoordinatorMessage(false);
+    }
+  };
+
+  const handleMarkCoordinatorReplySeen = async (msgId: string) => {
+    if (!msgId || isBusyMessageId) return;
+    setIsBusyMessageId(msgId);
+    try {
+      const res = await fetch('/api/coordinator-messages', {
+        method: 'PATCH',
+        headers: buildAdminSupabaseHeaders(true),
+        body: JSON.stringify({ id: msgId }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data.message) {
+        setCoordinatorMessages((prev) => prev.map((m) => (m.id === msgId ? data.message : m)));
+        showToast('✅ Reply marked as Seen.', 'success');
+      } else {
+        showToast(data?.error || 'Failed to update message status.', 'error');
+      }
+    } catch {
+      showToast('Network error while updating message status.', 'error');
+    } finally {
+      setIsBusyMessageId(null);
+    }
+  };
+
+  const handleDeleteSingleCoordinatorMessage = (msg: CoordinatorMessage) => {
+    setDeleteConfirm({
+      title: 'Delete Message Permanently',
+      message: `Permanently delete this message for ${msg.year} • ${msg.branch} from the Supabase database? The coordinator will no longer see it.`,
+      onConfirm: async () => {
+        const res = await fetch(`/api/coordinator-messages?id=${encodeURIComponent(msg.id)}`, {
+          method: 'DELETE',
+          headers: buildAdminSupabaseHeaders(),
+        });
+        const data = await res.json();
+        if (res.ok && data?.success) {
+          setCoordinatorMessages((prev) => prev.filter((m) => m.id !== msg.id));
+          showToast('🗑️ Message permanently deleted from database!', 'success');
+        } else {
+          showToast(data?.error || 'Failed to delete message from database.', 'error');
+        }
+      },
+    });
+  };
+
+  const handleDeleteBulkCoordinatorMessages = (scope: 'seen' | 'all') => {
+    const yearQuery = talkFilterYear !== 'All' ? `&year=${encodeURIComponent(talkFilterYear)}` : '';
+    const scopeLabel =
+      scope === 'seen'
+        ? `all Seen messages${talkFilterYear !== 'All' ? ` in ${talkFilterYear}` : ''}`
+        : `ALL coordinator messages${talkFilterYear !== 'All' ? ` in ${talkFilterYear}` : ''}`;
+
+    setDeleteConfirm({
+      title: scope === 'seen' ? 'Delete Seen Messages' : 'Delete All Messages',
+      message: `Permanently delete ${scopeLabel} from the Supabase database? This action cannot be undone.`,
+      onConfirm: async () => {
+        const res = await fetch(`/api/coordinator-messages?scope=${scope}${yearQuery}`, {
+          method: 'DELETE',
+          headers: buildAdminSupabaseHeaders(),
+        });
+        const data = await res.json();
+        if (res.ok && data?.success) {
+          const count = typeof data.deletedCount === 'number' ? data.deletedCount : 0;
+          showToast(`🗑️ Permanently deleted ${count} message(s) from database!`, 'success');
+          await syncCoordinatorMessages(true);
+        } else {
+          showToast(data?.error || 'Failed to delete messages from database.', 'error');
         }
       },
     });
@@ -1108,6 +1272,9 @@ export default function AdminPage() {
       syncAdminIssues();
     } else if (activeNav === 'Student Issues') {
       syncAdminStudentIssues();
+    } else if (activeNav === 'Talking Coordinator') {
+      syncCoordinatorMessages();
+      syncCoordinators();
     } else if (activeNav === 'Coordinator Login Logs') {
       syncCoordinatorLogs();
     } else if (activeNav === 'Manage by Year' || activeNav === 'Manage by Branch') {
@@ -1131,6 +1298,7 @@ export default function AdminPage() {
     syncCoordinators,
     syncAdminIssues,
     syncAdminStudentIssues,
+    syncCoordinatorMessages,
     syncCoordinatorLogs,
     syncAllMaterials,
     syncAllSubjects,
@@ -2538,6 +2706,7 @@ export default function AdminPage() {
     setStudentIssues([]);
     setCoordinatorLogs([]);
     setCoordinatorLogsTotalInDb(0);
+    setCoordinatorMessages([]);
     setCoordinators([]);
     setDriveList([]);
     setDashboardSummary(null);
@@ -2548,6 +2717,7 @@ export default function AdminPage() {
       issues: false,
       studentIssues: false,
       coordinatorLogs: false,
+      coordinatorMessages: false,
       subjects: false,
       drives: false,
       status: false,
@@ -2642,7 +2812,7 @@ export default function AdminPage() {
           <div className="text-center space-y-2">
             <div className="w-16 h-16 flex items-center justify-center mx-auto">
               <img 
-                src="/logo.png?v=2" 
+                src="/logo.png?v=3" 
                 alt="NoteBase Logo" 
                 className="w-full h-full object-contain"
               />
@@ -2742,7 +2912,7 @@ export default function AdminPage() {
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 py-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <Link href="/" className="flex items-center space-x-2.5">
-          <img src="/logo.png?v=2" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+          <img src="/logo.png?v=3" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
           <span className="text-lg font-black text-slate-900 tracking-tight">
             Note<span className="text-indigo-600">Base</span>
           </span>
@@ -2783,7 +2953,7 @@ export default function AdminPage() {
             <Link href="/" className="flex items-center space-x-3 group">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
-                  src="/logo.png?v=2" 
+                  src="/logo.png?v=3" 
                   alt="NoteBase Logo" 
                   className="w-10 h-10 object-contain" 
                 />
@@ -2893,6 +3063,31 @@ export default function AdminPage() {
                     : 'bg-amber-100 text-amber-800'
                 }`}>
                   {liveOpenStudentIssuesCount}
+                </span>
+              )}
+            </button>
+
+            {/* 2D. Talking Coordinator */}
+            <button
+              type="button"
+              onClick={() => selectAdminNav('Talking Coordinator')}
+              className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl transition-all cursor-pointer text-left ${
+                activeNav === 'Talking Coordinator'
+                  ? 'bg-[#3b49df] text-white font-bold shadow-md shadow-indigo-100'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <span className="flex items-center space-x-3.5">
+                <MessageSquare className="w-4 h-4" />
+                <span>Talking Coordinator</span>
+              </span>
+              {coordinatorMessages.filter((m) => m.sender_role === 'coordinator' && !m.is_seen).length > 0 && (
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  activeNav === 'Talking Coordinator'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-emerald-100 text-emerald-800'
+                }`}>
+                  {coordinatorMessages.filter((m) => m.sender_role === 'coordinator' && !m.is_seen).length}
                 </span>
               )}
             </button>
@@ -6085,6 +6280,402 @@ create policy "Deny anon for coordinator_login_logs" on public.coordinator_login
                     <p className="text-sm font-bold text-slate-700">No coordinator login logs found</p>
                     <p className="text-xs text-slate-400">
                       Whenever any coordinator logs in, the latest 10 login entries will appear here.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* =================================================================
+            VIEW 12: TALKING COORDINATOR (Admin <-> Coordinator Direct Messaging & Seen Tracking)
+           ================================================================= */}
+        {activeNav === 'Talking Coordinator' && (() => {
+          const TALK_MESSAGES_SQL = `-- Run in Supabase Dashboard -> SQL Editor
+create table if not exists public.coordinator_messages (
+  id text primary key,
+  year text not null,
+  branch text not null,
+  coordinator_id text,
+  coordinator_name text not null default '',
+  sender_role text not null default 'admin',
+  sender_name text not null default 'Administrator',
+  message text not null,
+  is_seen boolean not null default false,
+  seen_at timestamp with time zone,
+  seen_by_coordinator_id text,
+  seen_by_coordinator_name text,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+create index if not exists idx_coordinator_messages_target on public.coordinator_messages(year, branch, created_at desc);
+
+alter table public.coordinator_messages enable row level security;
+drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
+create policy "Allow all for coordinator_messages" on public.coordinator_messages for all using (true) with check (true);`;
+
+          const availableTalkBranches =
+            talkTargetYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
+          const matchingTargetCoordinators = coordinators.filter(
+            (c) => c.year === talkTargetYear && isBranchMatch(c.branch, talkTargetBranch)
+          );
+
+          const filteredMessages = coordinatorMessages.filter((msg) => {
+            if (talkFilterYear !== 'All' && msg.year !== talkFilterYear) return false;
+            if (talkFilterStatus === 'Seen' && !msg.is_seen) return false;
+            if (talkFilterStatus === 'Unseen' && msg.is_seen) return false;
+            return true;
+          });
+
+          const totalSentByAdmin = coordinatorMessages.filter((m) => m.sender_role === 'admin').length;
+          const totalSeenCount = coordinatorMessages.filter((m) => m.is_seen).length;
+          const totalUnseenAdmin = coordinatorMessages.filter((m) => m.sender_role === 'admin' && !m.is_seen).length;
+
+          return (
+            <div className="space-y-6 animate-in fade-in duration-200">
+              {/* Missing Table Notice */}
+              {coordinatorMessagesTableMissing && (
+                <div className="bg-white rounded-3xl border border-red-200 p-5 sm:p-6 shadow-xs space-y-3 text-xs text-red-800">
+                  <div className="font-bold flex items-center space-x-2 text-sm text-red-900">
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>Supabase Table &quot;coordinator_messages&quot; Missing</span>
+                  </div>
+                  <p>
+                    Run the SQL below in your Supabase Dashboard &rarr; <strong>SQL Editor</strong> so messages, Seen status, and Admin-only permanent delete work in the database:
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(TALK_MESSAGES_SQL);
+                      showToast('📋 Talking Coordinator table SQL copied to clipboard!', 'success');
+                    }}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Talking Coordinator Table SQL</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Card 1: Send Message to Year + Branch Coordinator */}
+              <div className="bg-white rounded-3xl border border-slate-100/90 p-5 sm:p-8 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                  <div className="flex items-center space-x-3">
+                    <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                      <MessageSquare className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h2 className="text-lg font-bold text-slate-900">
+                        Talking Coordinator
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        Select a Year &amp; Branch to message its Coordinator directly. See live Seen receipts and manage permanent deletion.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 self-start sm:self-auto">
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
+                      {totalSentByAdmin} Sent
+                    </span>
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      {totalSeenCount} Seen
+                    </span>
+                    <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                      {totalUnseenAdmin} Pending
+                    </span>
+                  </div>
+                </div>
+
+                <form onSubmit={handleSendCoordinatorMessage} className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {/* Year Select */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-700 block">
+                        Select Year <span className="text-red-500">*</span>
+                      </label>
+                      <select
+                        value={talkTargetYear}
+                        onChange={(e) => {
+                          const nextYear = e.target.value as YearOption;
+                          setTalkTargetYear(nextYear);
+                          const nextBranches =
+                            nextYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
+                          if (!nextBranches.includes(talkTargetBranch as any)) {
+                            setTalkTargetBranch(nextBranches[0] as BranchOption);
+                          }
+                        }}
+                        className="w-full h-11 px-3.5 rounded-2xl border border-slate-200 bg-white text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      >
+                        {YEARS.map((yr) => (
+                          <option key={yr} value={yr}>
+                            {yr}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Branch Select */}
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-700 block">
+                        Select {talkTargetYear === '1st Year' ? 'Group' : 'Branch'}{' '}
+                        <span className="text-red-500">*</span>
+                      </label>
+                      <select
+                        value={talkTargetBranch}
+                        onChange={(e) => setTalkTargetBranch(e.target.value as BranchOption)}
+                        className="w-full h-11 px-3.5 rounded-2xl border border-slate-200 bg-white text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                      >
+                        {availableTalkBranches.map((br) => (
+                          <option key={br} value={br}>
+                            {br}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Live Target Coordinator Info */}
+                  <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center space-x-2">
+                      <Users className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span className="font-semibold text-slate-700">
+                        Target Coordinator ({talkTargetYear} • {talkTargetBranch}):
+                      </span>
+                    </div>
+                    {matchingTargetCoordinators.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {matchingTargetCoordinators.map((c) => (
+                          <span
+                            key={c.id}
+                            className={`px-2.5 py-0.5 rounded-full font-bold border text-[11px] ${
+                              c.status === 'Inactive'
+                                ? 'bg-slate-100 text-slate-500 border-slate-200'
+                                : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                            }`}
+                          >
+                            {c.name} {c.status === 'Inactive' ? '(Inactive)' : ''}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-amber-700 font-semibold">
+                        No coordinator registered for this selection yet (message will still be queued in DB)
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Message Input */}
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-slate-700 block">
+                      Message for Coordinator <span className="text-red-500">*</span>
+                    </label>
+                    <textarea
+                      rows={3}
+                      maxLength={2000}
+                      value={talkMessageText}
+                      onChange={(e) => setTalkMessageText(e.target.value)}
+                      placeholder={`Write a direct message for ${talkTargetYear} • ${talkTargetBranch} coordinator...`}
+                      className="w-full p-4 rounded-2xl border border-slate-200 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 resize-y"
+                    />
+                  </div>
+
+                  {coordinatorMessagesError && !coordinatorMessagesTableMissing && (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-100 text-xs text-red-700 flex items-center space-x-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{coordinatorMessagesError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={isSendingCoordinatorMessage || !talkMessageText.trim()}
+                      className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
+                    >
+                      {isSendingCoordinatorMessage ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Sending Message...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4" />
+                          <span>Send Message to Coordinator</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Card 2: Message History, Seen Status & Admin-Only Permanent Deletion */}
+              <div className="bg-white rounded-3xl border border-slate-100/90 p-5 sm:p-8 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-5">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      Messages &amp; Seen Status ({filteredMessages.length})
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Only Admin can permanently delete messages from the database.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={talkFilterYear}
+                      onChange={(e) => setTalkFilterYear(e.target.value as 'All' | YearOption)}
+                      className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    >
+                      <option value="All">All Years</option>
+                      {YEARS.map((yr) => (
+                        <option key={yr} value={yr}>
+                          {yr}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={talkFilterStatus}
+                      onChange={(e) => setTalkFilterStatus(e.target.value as 'All' | 'Unseen' | 'Seen')}
+                      className="h-9 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                    >
+                      <option value="All">All Status</option>
+                      <option value="Unseen">Unseen Only</option>
+                      <option value="Seen">Seen Only</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => syncCoordinatorMessages(true)}
+                      disabled={isLoadingCoordinatorMessages}
+                      className="h-9 inline-flex items-center space-x-1.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCoordinatorMessages ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+
+                    {totalSeenCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBulkCoordinatorMessages('seen')}
+                        className="h-9 inline-flex items-center space-x-1.5 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Seen</span>
+                      </button>
+                    )}
+
+                    {coordinatorMessages.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBulkCoordinatorMessages('all')}
+                        className="h-9 inline-flex items-center space-x-1.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete All</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isLoadingCoordinatorMessages && coordinatorMessages.length === 0 ? (
+                  <div className="py-12 text-center text-xs text-slate-400 font-medium">
+                    Loading coordinator messages from database...
+                  </div>
+                ) : filteredMessages.length > 0 ? (
+                  <div className="space-y-3">
+                    {filteredMessages.map((msg) => {
+                      const isFromAdmin = msg.sender_role === 'admin';
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
+                            isFromAdmin
+                              ? 'border-slate-200/80 bg-slate-50/50 hover:bg-white'
+                              : 'border-indigo-200/80 bg-indigo-50/30 hover:bg-white'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span
+                                className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                                  isFromAdmin
+                                    ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                                    : 'bg-purple-100 text-purple-800 border-purple-200'
+                                }`}
+                              >
+                                {isFromAdmin ? 'Admin → Coordinator' : `Reply: ${msg.sender_name}`}
+                              </span>
+                              <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-white text-slate-700 border border-slate-200">
+                                {msg.year} • {msg.branch}
+                              </span>
+                              {msg.coordinator_name && (
+                                <span className="text-[11px] font-semibold text-slate-600">
+                                  ({msg.coordinator_name})
+                                </span>
+                              )}
+                              <span className="text-[11px] text-slate-400">
+                                {new Date(msg.created_at).toLocaleString()}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isFromAdmin ? (
+                                msg.is_seen ? (
+                                  <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    <CheckCheck className="w-3.5 h-3.5" />
+                                    <span>
+                                      Seen by {msg.seen_by_coordinator_name || msg.coordinator_name || 'Coordinator'}
+                                      {msg.seen_at ? ` • ${new Date(msg.seen_at).toLocaleString()}` : ''}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                                    <AlertCircle className="w-3.5 h-3.5" />
+                                    <span>Unseen</span>
+                                  </span>
+                                )
+                              ) : msg.is_seen ? (
+                                <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  <CheckCheck className="w-3.5 h-3.5" />
+                                  <span>Read</span>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleMarkCoordinatorReplySeen(msg.id)}
+                                  disabled={isBusyMessageId === msg.id}
+                                  className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-60"
+                                >
+                                  <CheckCheck className="w-3.5 h-3.5" />
+                                  <span>Mark Seen</span>
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSingleCoordinatorMessage(msg)}
+                                title="Delete message permanently from database"
+                                className="w-8 h-8 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <p className="text-xs sm:text-sm text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                            {msg.message}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="py-12 text-center space-y-1.5">
+                    <p className="text-sm font-bold text-slate-700">No messages found</p>
+                    <p className="text-xs text-slate-400">
+                      Select a Year and Branch above to send your first message to a Coordinator.
                     </p>
                   </div>
                 )}

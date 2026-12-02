@@ -44,7 +44,9 @@ import {
   MoreVertical,
   Send,
   Loader2,
-  MessageSquareWarning
+  MessageSquareWarning,
+  MessageSquare,
+  CheckCheck
 } from 'lucide-react';
 import { 
   getDocumentsFor, 
@@ -58,7 +60,7 @@ import {
   deleteCustomUploadedDocument, 
   YEAR_SEMESTER_MAP 
 } from '../../../data/notesData';
-import { BranchOption, NoteDocument, SemesterOption, YearOption, CoordinatorIssue } from '../../../types';
+import { BranchOption, NoteDocument, SemesterOption, YearOption, CoordinatorIssue, CoordinatorMessage } from '../../../types';
 import { isSupabaseConfigured, getSupabaseCredentials } from '../../../lib/supabase';
 import { 
   insertDocumentToSupabase, 
@@ -280,8 +282,17 @@ function DashboardContent() {
   const coordinatorDisplayName = verifiedSession?.name || 'Coordinator';
 
   // Left sidebar active navigation tab & mobile drawer state
-  const [activeNav, setActiveNav] = useState<'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues'>('Dashboard');
+  const [activeNav, setActiveNav] = useState<'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues' | 'Talking Admin'>('Dashboard');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+
+  // Admin <-> Coordinator Direct Messages State (Stored in Supabase; only Admin can permanently delete)
+  const [adminMessages, setAdminMessages] = useState<CoordinatorMessage[]>([]);
+  const [isLoadingAdminMessages, setIsLoadingAdminMessages] = useState(false);
+  const [adminMessagesError, setAdminMessagesError] = useState<string | null>(null);
+  const [adminMessagesTableMissing, setAdminMessagesTableMissing] = useState(false);
+  const [replyToAdminText, setReplyToAdminText] = useState('');
+  const [isSendingAdminReply, setIsSendingAdminReply] = useState(false);
+  const [markingSeenId, setMarkingSeenId] = useState<string | null>(null);
 
   // Coordinator Issues State (Stored in Supabase; only Admin can resolve/delete)
   const [myIssues, setMyIssues] = useState<CoordinatorIssue[]>([]);
@@ -299,6 +310,7 @@ function DashboardContent() {
     lectures: false,
     subjects: false,
     issues: false,
+    adminMessages: false,
     status: false,
   });
   const inFlightSectionsRef = useRef<Set<string>>(new Set());
@@ -388,6 +400,98 @@ function DashboardContent() {
       showToast('Network error while submitting issue.');
     } finally {
       setIsSubmittingIssue(false);
+    }
+  };
+
+  // Admin <-> Coordinator Messages Handlers
+  const fetchAdminMessages = useCallback(async (force = false, silent = false) => {
+    if (!force && loadedSectionsRef.current.adminMessages) return;
+    if (inFlightSectionsRef.current.has('adminMessages')) return;
+    inFlightSectionsRef.current.add('adminMessages');
+    if (!silent) {
+      setIsLoadingAdminMessages(true);
+      setAdminMessagesError(null);
+    }
+    try {
+      const res = await fetch('/api/coordinator-messages', { cache: 'no-store' });
+      const data = await res.json();
+      if (res.ok && data?.success && Array.isArray(data.messages)) {
+        loadedSectionsRef.current.adminMessages = true;
+        setAdminMessages(data.messages);
+        setAdminMessagesTableMissing(false);
+        setAdminMessagesError(null);
+      } else if (!silent) {
+        setAdminMessagesTableMissing(Boolean(data?.tableMissing));
+        setAdminMessagesError(data?.error || 'Could not load messages from Admin.');
+      }
+    } catch {
+      if (!silent) {
+        setAdminMessagesError('Unable to reach server to load messages.');
+      }
+    } finally {
+      inFlightSectionsRef.current.delete('adminMessages');
+      if (!silent) {
+        setIsLoadingAdminMessages(false);
+      }
+    }
+  }, []);
+
+  const handleMarkAdminMessageSeen = async (msgId: string) => {
+    if (!msgId || markingSeenId) return;
+    setMarkingSeenId(msgId);
+    try {
+      const res = await fetch('/api/coordinator-messages', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: msgId }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data.message) {
+        setAdminMessages((prev) =>
+          prev.map((m) => (m.id === msgId ? data.message : m))
+        );
+        showToast('✅ Marked as Seen! Admin can now see that you viewed this message.');
+      } else {
+        showToast(data?.error || 'Could not mark message as Seen.');
+      }
+    } catch {
+      showToast('Network error while updating message status.');
+    } finally {
+      setMarkingSeenId(null);
+    }
+  };
+
+  const handleSendReplyToAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSendingAdminReply) return;
+    const cleanText = replyToAdminText.trim();
+    if (!cleanText) {
+      showToast('Please write a message before sending.');
+      return;
+    }
+
+    setIsSendingAdminReply(true);
+    setAdminMessagesError(null);
+    try {
+      const res = await fetch('/api/coordinator-messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: cleanText }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.success && data.message) {
+        setAdminMessages((prev) => [data.message, ...prev]);
+        setReplyToAdminText('');
+        showToast('✅ Message sent to Admin and saved in database!');
+      } else {
+        setAdminMessagesError(data?.error || 'Failed to send message.');
+        showToast(data?.error || 'Failed to send message.');
+      }
+    } catch {
+      setAdminMessagesError('Network error while sending message.');
+      showToast('Network error while sending message.');
+    } finally {
+      setIsSendingAdminReply(false);
     }
   };
 
@@ -832,6 +936,9 @@ function DashboardContent() {
   // Strict per-tab data loader: loads ONLY the data needed by the currently tapped Coordinator section
   useEffect(() => {
     if (!authChecked || !verifiedSession) return;
+    if (!loadedSectionsRef.current.adminMessages && activeNav !== 'Talking Admin') {
+      fetchAdminMessages(false, true);
+    }
     if (activeNav === 'Dashboard') {
       syncDashboardCounts();
     } else if (activeNav === 'Upload') {
@@ -848,6 +955,8 @@ function DashboardContent() {
       syncCoordinatorSubjects();
     } else if (activeNav === 'Issues') {
       fetchMyIssues();
+    } else if (activeNav === 'Talking Admin') {
+      fetchAdminMessages();
     }
   }, [
     authChecked,
@@ -859,7 +968,13 @@ function DashboardContent() {
     syncDocumentsByType,
     syncCoordinatorLectures,
     fetchMyIssues,
+    fetchAdminMessages,
   ]);
+
+  const unseenAdminMessagesCount = useMemo(
+    () => adminMessages.filter((m) => m.sender_role === 'admin' && !m.is_seen).length,
+    [adminMessages]
+  );
 
   // Statistics (uses lightweight server counts until full tab list is loaded, then stays exact)
   const notesCount = loadedFlags.notes
@@ -1498,7 +1613,7 @@ function DashboardContent() {
   };
 
   // Navigation handlers
-  const navigateToSection = (section: 'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues') => {
+  const navigateToSection = (section: 'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues' | 'Talking Admin') => {
     setActiveNav(section);
     setIsMobileSidebarOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1593,7 +1708,7 @@ function DashboardContent() {
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <Link href="/" className="flex items-center space-x-2.5">
-          <img src="/logo.png?v=2" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+          <img src="/logo.png?v=3" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
           <span className="text-lg font-extrabold tracking-tight text-slate-900">
             Note<span className="bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 bg-clip-text text-transparent">Base</span>
           </span>
@@ -1632,7 +1747,7 @@ function DashboardContent() {
             <Link href="/" className="flex items-center space-x-3 group">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
-                  src="/logo.png?v=2" 
+                  src="/logo.png?v=3" 
                   alt="NoteBase Logo" 
                   className="w-10 h-10 object-contain"
                 />
@@ -1751,6 +1866,30 @@ function DashboardContent() {
                     : 'bg-amber-100 text-amber-800'
                 }`}>
                   {myIssues.filter((i) => i.status === 'Open').length}
+                </span>
+              )}
+            </button>
+
+            {/* 9. Talk to Admin (Messages from Admin + Seen Confirmation) */}
+            <button
+              onClick={() => navigateToSection('Talking Admin')}
+              className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all cursor-pointer ${
+                activeNav === 'Talking Admin'
+                  ? 'bg-[#3b49df] text-white shadow-md'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center space-x-3.5">
+                <MessageSquare className="w-5 h-5" />
+                <span>Talk to Admin</span>
+              </span>
+              {unseenAdminMessagesCount > 0 && (
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  activeNav === 'Talking Admin'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-red-100 text-red-700'
+                }`}>
+                  {unseenAdminMessagesCount}
                 </span>
               )}
             </button>
@@ -3020,6 +3159,184 @@ function DashboardContent() {
                   </p>
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* =================================================================
+            VIEW 8: TALK TO ADMIN (Receive Admin Messages, Mark Seen, Reply)
+           ================================================================= */}
+        {activeNav === 'Talking Admin' && (
+          <div className="space-y-6 animate-in fade-in duration-200">
+            {/* Header & Admin Messages List */}
+            <div className="bg-white rounded-3xl border border-slate-100/90 p-5 sm:p-8 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                <div className="flex items-center space-x-3">
+                  <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                    <MessageSquare className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-bold text-slate-900">
+                      Messages with Admin
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Read messages from Super Admin for {yearParam} • {branchParam} and click <strong className="text-slate-600">Seen</strong> to confirm you read them.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center space-x-2 self-start sm:self-auto">
+                  <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
+                    {unseenAdminMessagesCount} Unseen
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => fetchAdminMessages(true)}
+                    disabled={isLoadingAdminMessages}
+                    className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingAdminMessages ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              </div>
+
+              {adminMessagesTableMissing && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-start space-x-2.5">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    The <code className="font-mono font-bold">coordinator_messages</code> table has not been created in Supabase yet. Ask the Super Admin to run its table SQL in Supabase SQL Editor.
+                  </span>
+                </div>
+              )}
+
+              {adminMessagesError && !adminMessagesTableMissing && (
+                <div className="flex items-center space-x-2 text-xs text-red-700 bg-red-50 p-3 rounded-xl border border-red-100">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{adminMessagesError}</span>
+                </div>
+              )}
+
+              {/* Messages Feed */}
+              {isLoadingAdminMessages && adminMessages.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400 font-medium">
+                  Loading messages from database...
+                </div>
+              ) : adminMessages.length > 0 ? (
+                <div className="space-y-3">
+                  {adminMessages.map((msg) => {
+                    const isFromAdmin = msg.sender_role === 'admin';
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
+                          isFromAdmin && !msg.is_seen
+                            ? 'border-indigo-200 bg-indigo-50/40'
+                            : isFromAdmin
+                            ? 'border-slate-200/80 bg-slate-50/50'
+                            : 'border-emerald-200/70 bg-emerald-50/30'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                                isFromAdmin
+                                  ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                                  : 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                              }`}
+                            >
+                              {isFromAdmin ? 'From Admin' : `You (${msg.sender_name || coordinatorDisplayName})`}
+                            </span>
+                            <span className="text-[11px] text-slate-400 font-medium">
+                              {new Date(msg.created_at).toLocaleString()}
+                            </span>
+                          </div>
+
+                          {isFromAdmin && (
+                            msg.is_seen ? (
+                              <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                <CheckCheck className="w-3.5 h-3.5" />
+                                <span>
+                                  Seen{msg.seen_at ? ` • ${new Date(msg.seen_at).toLocaleString()}` : ''}
+                                </span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleMarkAdminMessageSeen(msg.id)}
+                                disabled={markingSeenId === msg.id}
+                                className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
+                              >
+                                {markingSeenId === msg.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <CheckCheck className="w-3.5 h-3.5" />
+                                )}
+                                <span>{markingSeenId === msg.id ? 'Marking...' : 'Seen'}</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+
+                        <p className="text-xs sm:text-sm text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+                          {msg.message}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="py-10 text-center space-y-1.5">
+                  <p className="text-sm font-bold text-slate-700">No messages from Admin yet</p>
+                  <p className="text-xs text-slate-400">
+                    Whenever Admin sends a message for {yearParam} • {branchParam}, it will appear here so you can mark it Seen or reply.
+                  </p>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-400 pt-1">
+                Note: Only Super Admin can permanently delete messages from the database.
+              </p>
+            </div>
+
+            {/* Reply / Message to Admin Form */}
+            <div className="bg-white rounded-3xl border border-slate-100/90 p-5 sm:p-8 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-4">
+              <div>
+                <h4 className="text-base font-bold text-slate-900">Send a Message / Reply to Admin</h4>
+                <p className="text-xs text-slate-400">
+                  Write directly to the Super Admin on behalf of {yearParam} • {branchParam}.
+                </p>
+              </div>
+              <form onSubmit={handleSendReplyToAdmin} className="space-y-3">
+                <textarea
+                  rows={3}
+                  maxLength={2000}
+                  value={replyToAdminText}
+                  onChange={(e) => setReplyToAdminText(e.target.value)}
+                  placeholder="Write your reply or message to Admin..."
+                  className="w-full p-4 rounded-2xl border border-slate-200 text-sm font-medium text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 resize-y"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={isSendingAdminReply || !replyToAdminText.trim()}
+                    className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
+                  >
+                    {isSendingAdminReply ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Sending...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        <span>Send Message to Admin</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         )}

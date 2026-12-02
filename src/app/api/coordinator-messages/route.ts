@@ -1,0 +1,506 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
+import {
+  getAdminSession,
+  isSafeCredentialInput,
+  verifyActiveCoordinatorSession,
+  verifyActiveStaffSession,
+} from '@/lib/serverAuth';
+import { isBranchMatch } from '@/lib/coordinatorService';
+
+export const dynamic = 'force-dynamic';
+
+const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
+
+function resolveClient(req: NextRequest) {
+  const isAdmin = Boolean(getAdminSession(req));
+  const customUrl = isAdmin ? req.headers.get('x-supabase-url') || undefined : undefined;
+  const customKey = isAdmin
+    ? req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined
+    : undefined;
+  return getSupabaseClient(customUrl, customKey);
+}
+
+function isMissingMessagesTableError(error: any): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || '');
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    (msg.includes('coordinator_messages') && (msg.includes('does not exist') || msg.includes('schema cache')))
+  );
+}
+
+/**
+ * GET /api/coordinator-messages
+ * Admin sees all Admin <-> Coordinator messages; Coordinator sees only their own (year, branch) messages.
+ */
+export async function GET(req: NextRequest) {
+  try {
+    const adminSession = getAdminSession(req);
+    const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
+    if (!adminSession && !coordSession) {
+      return NextResponse.json(
+        { success: false, error: 'Unauthorized. Staff sign-in required.' },
+        { status: 401 }
+      );
+    }
+
+    const client = resolveClient(req);
+    if (!client) {
+      return NextResponse.json(
+        { success: false, error: 'Supabase database is not configured.' },
+        { status: 503 }
+      );
+    }
+
+    const { searchParams } = new URL(req.url);
+    const filterYear = searchParams.get('year');
+    const filterBranch = searchParams.get('branch');
+
+    const { data, error } = await fetchAllRowsPaginated(() => {
+      let query = client
+        .from('coordinator_messages')
+        .select(
+          'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, created_at'
+        )
+        .order('created_at', { ascending: false });
+
+      if (adminSession) {
+        if (filterYear && ALLOWED_YEARS.has(filterYear)) {
+          query = query.eq('year', filterYear);
+        }
+      } else if (coordSession?.year) {
+        query = query.eq('year', coordSession.year);
+      }
+
+      return query;
+    });
+
+    if (error) {
+      if (isMissingMessagesTableError(error)) {
+        return NextResponse.json(
+          {
+            success: false,
+            tableMissing: true,
+            error:
+              'Table "coordinator_messages" does not exist in Supabase yet. Copy & run the table SQL in Supabase SQL Editor.',
+          },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+
+    let messages = data || [];
+    if (!adminSession && coordSession) {
+      messages = messages.filter(
+        (m: any) =>
+          m.year === coordSession.year &&
+          coordSession.branch &&
+          isBranchMatch(m.branch, coordSession.branch)
+      );
+    } else if (adminSession && filterBranch) {
+      messages = messages.filter((m: any) => isBranchMatch(m.branch, filterBranch));
+    }
+
+    return NextResponse.json({
+      success: true,
+      messages,
+    });
+  } catch (err: any) {
+    console.error('API /api/coordinator-messages GET error:', err);
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Failed to load messages.' },
+      { status: 500 }
+    );
+  }
+}
+
+/**
+ * POST /api/coordinator-messages
+ * Admin sends a message to a selected Year + Branch coordinator; Coordinator can reply to Admin within their own scope.
+ */
+export async function POST(req: NextRequest) {
+  try {
+
+    const staff = await verifyActiveStaffSession(req);
+    if (!staff) {
+      return NextResponse.json(
+        { success: false, error: 'Unauthorized. Staff sign-in required.' },
+        { status: 401 }
+      );
+    }
+
+    const body = await req.json();
+    const rawMessage = typeof body?.message === 'string' ? body.message.trim() : '';
+    if (!rawMessage) {
+      return NextResponse.json(
+        { success: false, error: 'Please enter a message before sending.' },
+        { status: 400 }
+      );
+    }
+    if (rawMessage.length > 2000) {
+      return NextResponse.json(
+        { success: false, error: 'Message is too long (maximum 2000 characters).' },
+        { status: 400 }
+      );
+    }
+
+    const client = resolveClient(req);
+    if (!client) {
+      return NextResponse.json(
+        { success: false, error: 'Supabase database is not configured.' },
+        { status: 503 }
+      );
+    }
+
+    let targetYear = '';
+    let targetBranch = '';
+    let coordinatorId: string | null = null;
+    let coordinatorName = '';
+    let senderRole: 'admin' | 'coordinator' = 'admin';
+    let senderName = 'Administrator';
+
+    if (staff.role === 'admin') {
+      const reqYear = typeof body?.year === 'string' ? body.year.trim() : '';
+      const reqBranch = typeof body?.branch === 'string' ? body.branch.trim() : '';
+
+      if (!ALLOWED_YEARS.has(reqYear)) {
+        return NextResponse.json(
+          { success: false, error: 'Please select a valid Year.' },
+          { status: 400 }
+        );
+      }
+      if (!isSafeCredentialInput(reqBranch, 100)) {
+        return NextResponse.json(
+          { success: false, error: 'Please select a valid Branch / Group.' },
+          { status: 400 }
+        );
+      }
+
+      targetYear = reqYear;
+      targetBranch = reqBranch;
+      senderRole = 'admin';
+      senderName = 'Administrator';
+
+      // Resolve coordinator identity from DB if registered for this Year + Branch
+      const suppliedCoordId =
+        typeof body?.coordinator_id === 'string' && body.coordinator_id.trim()
+          ? body.coordinator_id.trim()
+          : null;
+      const suppliedCoordName =
+        typeof body?.coordinator_name === 'string' ? body.coordinator_name.trim().slice(0, 120) : '';
+
+      if (suppliedCoordId && suppliedCoordName) {
+        coordinatorId = suppliedCoordId;
+        coordinatorName = suppliedCoordName;
+      } else {
+        try {
+          const { data: coords } = await client
+            .from('coordinators')
+            .select('id, name, branch, status')
+            .eq('year', targetYear);
+          const matched = (coords || []).filter(
+            (c: any) => c.status !== 'Inactive' && isBranchMatch(c.branch, targetBranch)
+          );
+          if (matched.length > 0) {
+            coordinatorId = matched.map((c: any) => c.id).join(',');
+            coordinatorName = matched.map((c: any) => c.name).join(', ');
+          } else {
+            coordinatorName = suppliedCoordName || `${targetBranch} Coordinator`;
+          }
+        } catch {
+          coordinatorName = suppliedCoordName || `${targetBranch} Coordinator`;
+        }
+      }
+    } else {
+      // Strictly bind Coordinator replies to verified session (Year + Branch)
+      targetYear = String(staff.year || '').trim();
+      targetBranch = String(staff.branch || '').trim();
+      if (!targetYear || !targetBranch) {
+        return NextResponse.json(
+          { success: false, error: 'Coordinator session is missing Year or Branch scope.' },
+          { status: 403 }
+        );
+      }
+      coordinatorId = staff.id;
+      coordinatorName = staff.name || 'Coordinator';
+      senderRole = 'coordinator';
+      senderName = coordinatorName;
+    }
+
+    const row = {
+      id: `cmsg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      year: targetYear,
+      branch: targetBranch,
+      coordinator_id: coordinatorId,
+      coordinator_name: coordinatorName,
+      sender_role: senderRole,
+      sender_name: senderName,
+      message: rawMessage,
+      is_seen: false,
+      seen_at: null,
+      seen_by_coordinator_id: null,
+      seen_by_coordinator_name: null,
+      created_at: new Date().toISOString(),
+    };
+
+    const { data, error } = await client
+      .from('coordinator_messages')
+      .insert(row)
+      .select()
+      .single();
+
+    if (error) {
+      if (isMissingMessagesTableError(error)) {
+        return NextResponse.json(
+          {
+            success: false,
+            tableMissing: true,
+            error:
+              'Table "coordinator_messages" does not exist in Supabase yet. Copy & run the table SQL in Supabase SQL Editor.',
+          },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+
+    return NextResponse.json({ success: true, message: data || row }, { status: 201 });
+  } catch (err: any) {
+    console.error('API /api/coordinator-messages POST error:', err);
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Failed to send message.' },
+      { status: 500 }
+    );
+  }
+}
+
+/**
+ * PATCH /api/coordinator-messages
+ * Marks an Admin message as "Seen" by the matching Coordinator (updating seen_at and coordinator details for Admin).
+ */
+export async function PATCH(req: NextRequest) {
+  try {
+
+    const staff = await verifyActiveStaffSession(req);
+    if (!staff) {
+      return NextResponse.json(
+        { success: false, error: 'Unauthorized. Staff sign-in required.' },
+        { status: 401 }
+      );
+    }
+
+    const body = await req.json();
+    const id = typeof body?.id === 'string' ? body.id.trim() : '';
+    if (!id) {
+      return NextResponse.json({ success: false, error: 'Missing message ID.' }, { status: 400 });
+    }
+
+    const client = resolveClient(req);
+    if (!client) {
+      return NextResponse.json(
+        { success: false, error: 'Supabase database is not configured.' },
+        { status: 503 }
+      );
+    }
+
+    const { data: existing, error: lookupError } = await client
+      .from('coordinator_messages')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (lookupError) {
+      if (isMissingMessagesTableError(lookupError)) {
+        return NextResponse.json(
+          {
+            success: false,
+            tableMissing: true,
+            error: 'Table "coordinator_messages" does not exist in Supabase yet.',
+          },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json({ success: false, error: lookupError.message }, { status: 500 });
+    }
+
+    if (!existing) {
+      return NextResponse.json({ success: false, error: 'Message not found.' }, { status: 404 });
+    }
+
+    if (staff.role === 'coordinator') {
+      if (
+        existing.year !== staff.year ||
+        !staff.branch ||
+        !isBranchMatch(existing.branch, staff.branch)
+      ) {
+        return NextResponse.json(
+          { success: false, error: 'Forbidden: This message belongs to another branch/year.' },
+          { status: 403 }
+        );
+      }
+      if (existing.sender_role !== 'admin') {
+        return NextResponse.json(
+          { success: false, error: 'Only Admin messages can be marked as Seen by Coordinator.' },
+          { status: 400 }
+        );
+      }
+
+      if (existing.is_seen) {
+        return NextResponse.json({ success: true, message: existing });
+      }
+
+      const updates = {
+        is_seen: true,
+        seen_at: new Date().toISOString(),
+        seen_by_coordinator_id: staff.id,
+        seen_by_coordinator_name: staff.name || 'Coordinator',
+      };
+
+      const { data: updated, error: updateErr } = await client
+        .from('coordinator_messages')
+        .update(updates)
+        .eq('id', id)
+        .select()
+        .single();
+
+      if (updateErr) {
+        return NextResponse.json({ success: false, error: updateErr.message }, { status: 500 });
+      }
+      return NextResponse.json({ success: true, message: updated });
+    }
+
+    // Admin marking a coordinator reply as seen
+    if (existing.sender_role !== 'coordinator') {
+      return NextResponse.json(
+        { success: false, error: 'Admin can only mark Coordinator replies as seen.' },
+        { status: 400 }
+      );
+    }
+
+    const updates = {
+      is_seen: true,
+      seen_at: existing.seen_at || new Date().toISOString(),
+    };
+
+    const { data: updated, error: updateErr } = await client
+      .from('coordinator_messages')
+      .update(updates)
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (updateErr) {
+      return NextResponse.json({ success: false, error: updateErr.message }, { status: 500 });
+    }
+
+    return NextResponse.json({ success: true, message: updated });
+  } catch (err: any) {
+    console.error('API /api/coordinator-messages PATCH error:', err);
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Failed to update message status.' },
+      { status: 500 }
+    );
+  }
+}
+
+/**
+ * DELETE /api/coordinator-messages
+ * STRICTLY ADMIN-ONLY: Permanently deletes message(s) from the database.
+ */
+export async function DELETE(req: NextRequest) {
+  try {
+
+    const adminSession = getAdminSession(req);
+    if (!adminSession) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Forbidden. Only Super Admin can permanently delete messages.',
+        },
+        { status: 403 }
+      );
+    }
+
+    const client = resolveClient(req);
+    if (!client) {
+      return NextResponse.json(
+        { success: false, error: 'Supabase database is not configured.' },
+        { status: 503 }
+      );
+    }
+
+    const { searchParams } = new URL(req.url);
+    const id = searchParams.get('id');
+    const scope = searchParams.get('scope');
+    const year = searchParams.get('year');
+
+    if (id) {
+      const { data: deletedRows, error } = await client
+        .from('coordinator_messages')
+        .delete()
+        .eq('id', id)
+        .select('id');
+
+      if (error) {
+        if (isMissingMessagesTableError(error)) {
+          return NextResponse.json({ success: false, tableMissing: true, error: error.message }, { status: 503 });
+        }
+        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      }
+      return NextResponse.json({
+        success: true,
+        deletedCount: deletedRows?.length || 0,
+      });
+    }
+
+    if (scope === 'seen') {
+      let query = client.from('coordinator_messages').delete().eq('is_seen', true);
+      if (year && ALLOWED_YEARS.has(year)) {
+        query = query.eq('year', year);
+      }
+      const { data: deletedRows, error } = await query.select('id');
+      if (error) {
+        if (isMissingMessagesTableError(error)) {
+          return NextResponse.json({ success: false, tableMissing: true, error: error.message }, { status: 503 });
+        }
+        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      }
+      return NextResponse.json({
+        success: true,
+        deletedCount: deletedRows?.length || 0,
+      });
+    }
+
+    if (scope === 'all') {
+      let query = client.from('coordinator_messages').delete().neq('id', '');
+      if (year && ALLOWED_YEARS.has(year)) {
+        query = query.eq('year', year);
+      }
+      const { data: deletedRows, error } = await query.select('id');
+      if (error) {
+        if (isMissingMessagesTableError(error)) {
+          return NextResponse.json({ success: false, tableMissing: true, error: error.message }, { status: 503 });
+        }
+        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      }
+      return NextResponse.json({
+        success: true,
+        deletedCount: deletedRows?.length || 0,
+      });
+    }
+
+    return NextResponse.json(
+      { success: false, error: 'Missing message ID or valid delete scope.' },
+      { status: 400 }
+    );
+  } catch (err: any) {
+    console.error('API /api/coordinator-messages DELETE error:', err);
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Failed to delete message(s).' },
+      { status: 500 }
+    );
+  }
+}

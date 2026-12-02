@@ -225,6 +225,25 @@ create table if not exists public.coordinator_login_logs (
 
 create index if not exists idx_coordinator_login_logs_time on public.coordinator_login_logs(logged_in_at desc);
 
+-- 5D. Coordinator Messages Table (Admin <-> Coordinator direct communication & Seen tracking)
+create table if not exists public.coordinator_messages (
+  id text primary key,
+  year text not null,
+  branch text not null,
+  coordinator_id text,
+  coordinator_name text not null default '',
+  sender_role text not null default 'admin',
+  sender_name text not null default 'Administrator',
+  message text not null,
+  is_seen boolean not null default false,
+  seen_at timestamp with time zone,
+  seen_by_coordinator_id text,
+  seen_by_coordinator_name text,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+create index if not exists idx_coordinator_messages_target on public.coordinator_messages(year, branch, created_at desc);
+
 
 -- =====================================================================
 -- 6. PERMISSIONS & ROW LEVEL SECURITY (RLS) POLICIES
@@ -243,6 +262,7 @@ alter table public.admin_credentials enable row level security;
 alter table public.coordinator_issues enable row level security;
 alter table public.student_issues enable row level security;
 alter table public.coordinator_login_logs enable row level security;
+alter table public.coordinator_messages enable row level security;
 
 -- Notes Policies (clean drop & recreate)
 drop policy if exists "Allow all for notes" on public.notes;
@@ -312,6 +332,10 @@ create policy "Allow all for student_issues" on public.student_issues for all us
 drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
 create policy "Allow all for coordinator_login_logs" on public.coordinator_login_logs for all using (true) with check (true);
 
+-- Coordinator Messages Policies
+drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
+create policy "Allow all for coordinator_messages" on public.coordinator_messages for all using (true) with check (true);
+
 -- Grant public API permissions to Supabase roles
 grant usage on schema public to anon, authenticated, service_role;
 grant all on all tables in schema public to anon, authenticated, service_role;
@@ -336,6 +360,8 @@ grant all on all routines in schema public to anon, authenticated, service_role;
 -- create policy "Deny anon for student_issues" on public.student_issues for all to anon, authenticated using (false) with check (false);
 -- drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
 -- create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);
+-- drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
+-- create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);
 --
 -- -- 7B. Allow public read-only SELECT on student curriculum tables (all writes strictly via service_role)
 -- drop policy if exists "Allow all for notes" on public.notes;
