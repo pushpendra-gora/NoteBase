@@ -128,7 +128,7 @@ export async function POST(req: NextRequest) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return NextResponse.json({ success: false, error: 'Invalid request payload.' }, { status: 400 });
     }
-    const { action, id, password, currentPassword, newPassword } = body;
+    const { action, id, newId, password, currentPassword, newPassword } = body;
 
     // 1. ACTION: LOGIN
     if (action === 'login') {
@@ -198,8 +198,8 @@ export async function POST(req: NextRequest) {
       return response;
     }
 
-    // 2. ACTION: CHANGE PASSWORD (Requires active verified admin session)
-    if (action === 'change-password') {
+    // 2. ACTION: UPDATE PROFILE / CHANGE ADMIN ID & PASSWORD (Requires active verified admin session)
+    if (action === 'change-password' || action === 'update-profile') {
       const session = getAdminSession(req);
       if (!session) {
         return NextResponse.json(
@@ -208,9 +208,26 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (!isSafeCredentialInput(currentPassword, 128) || !isSafeCredentialInput(newPassword, 128) || newPassword.trim().length < 6) {
+      if (!isSafeCredentialInput(currentPassword, 128)) {
         return NextResponse.json(
-          { success: false, error: 'Valid current password and new password (min 6 chars) are required.' },
+          { success: false, error: 'Current password is required to update Admin account credentials.' },
+          { status: 400 }
+        );
+      }
+
+      const cleanNewId = typeof newId === 'string' ? newId.trim() : '';
+      const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
+
+      if (typeof newId === 'string' && (!isSafeCredentialInput(newId, 64) || cleanNewId.length < 3)) {
+        return NextResponse.json(
+          { success: false, error: 'Admin ID must be between 3 and 64 characters.' },
+          { status: 400 }
+        );
+      }
+
+      if (cleanNewPassword.length > 0 && (!isSafeCredentialInput(newPassword, 128) || cleanNewPassword.length < 6)) {
+        return NextResponse.json(
+          { success: false, error: 'New password must be at least 6 characters long.' },
           { status: 400 }
         );
       }
@@ -224,28 +241,99 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const hashedNewPassword = hashPassword(newPassword.trim());
+      const targetId = cleanNewId || creds.id;
+      const isIdChanging = targetId !== creds.id;
+      const isPassChanging = cleanNewPassword.length > 0;
+
+      if (!isIdChanging && !isPassChanging) {
+        return NextResponse.json(
+          { success: false, error: 'Please enter a new Admin ID or a new password (min 6 chars).' },
+          { status: 400 }
+        );
+      }
+
       const client = getSupabaseClient();
       if (!client) {
         return NextResponse.json(
-          { success: false, error: 'Supabase database is not configured on the server. Cannot update Admin password.' },
+          { success: false, error: 'Supabase database is not configured on the server. Cannot update Admin credentials.' },
           { status: 503 }
         );
       }
 
-      const { error: updateErr } = await client
+      if (isIdChanging) {
+        const { data: collision, error: collisionErr } = await client
+          .from('admin_credentials')
+          .select('id')
+          .eq('id', targetId)
+          .limit(1)
+          .maybeSingle();
+
+        if (collisionErr) {
+          return NextResponse.json({ success: false, error: collisionErr.message }, { status: 500 });
+        }
+        if (collision) {
+          return NextResponse.json(
+            { success: false, error: `Admin ID "${targetId}" is already in use.` },
+            { status: 409 }
+          );
+        }
+      }
+
+      const { data: existingRow, error: lookupErr } = await client
         .from('admin_credentials')
-        .upsert(
-          {
-            id: creds.id,
-            password: hashedNewPassword,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'id' }
-        );
-      if (updateErr) {
+        .select('id')
+        .eq('id', creds.id)
+        .limit(1)
+        .maybeSingle();
+
+      if (lookupErr) {
+        return NextResponse.json({ success: false, error: lookupErr.message }, { status: 500 });
+      }
+
+      const hashedNewPassword = isPassChanging ? hashPassword(cleanNewPassword) : null;
+      const nowIso = new Date().toISOString();
+
+      let dbError: any = null;
+      let affectedRowCount = 0;
+      if (existingRow) {
+        const updatePayload: Record<string, any> = { updated_at: nowIso };
+        if (isIdChanging) updatePayload.id = targetId;
+        if (hashedNewPassword) updatePayload.password = hashedNewPassword;
+
+        const { data: updatedRows, error: updateErr } = await client
+          .from('admin_credentials')
+          .update(updatePayload)
+          .eq('id', creds.id)
+          .select('id');
+        dbError = updateErr;
+        affectedRowCount = Array.isArray(updatedRows) ? updatedRows.length : 0;
+      } else {
+        const { data: insertedRows, error: insertErr } = await client
+          .from('admin_credentials')
+          .insert({
+            id: targetId,
+            password: hashedNewPassword || creds.password,
+            updated_at: nowIso,
+          })
+          .select('id');
+        dbError = insertErr;
+        affectedRowCount = Array.isArray(insertedRows) ? insertedRows.length : 0;
+      }
+
+      if (dbError) {
         return NextResponse.json(
-          { success: false, error: updateErr.message },
+          { success: false, error: dbError.message },
+          { status: 500 }
+        );
+      }
+
+      if (affectedRowCount === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Database update did not modify any row in admin_credentials. Please verify Supabase RLS policies or SUPABASE_SERVICE_ROLE_KEY.',
+          },
           { status: 500 }
         );
       }
@@ -254,14 +342,22 @@ export async function POST(req: NextRequest) {
         revokeSessionToken(session.jti, session.exp);
       }
 
+      const successMessage =
+        isIdChanging && isPassChanging
+          ? 'Admin ID and password updated successfully in database.'
+          : isIdChanging
+          ? 'Admin ID updated successfully in database.'
+          : 'Admin password updated successfully in database.';
+
       const response = NextResponse.json({
         success: true,
-        message: 'Admin password updated successfully in database.',
+        adminId: targetId,
+        message: successMessage,
       });
 
       response.cookies.set({
         name: ADMIN_COOKIE_NAME,
-        value: createSignedSessionToken('admin', { id: creds.id }),
+        value: createSignedSessionToken('admin', { id: targetId }),
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
@@ -299,8 +395,8 @@ export async function POST(req: NextRequest) {
 export async function GET(req: NextRequest) {
   const session = getAdminSession(req);
   if (session) {
-    await getAdminServerCredentials(session.id).catch(() => {});
-    return NextResponse.json({ authenticated: true, adminId: session.id });
+    const creds = await getAdminServerCredentials(session.id).catch(() => null);
+    return NextResponse.json({ authenticated: true, adminId: creds?.id || session.id });
   }
   return NextResponse.json({ authenticated: false });
 }

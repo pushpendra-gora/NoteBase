@@ -16,6 +16,7 @@ import {
   Check, 
   Search, 
   Eye, 
+  EyeOff,
   Edit3, 
   Trash2, 
   Plus, 
@@ -292,7 +293,9 @@ function DashboardContent() {
   const [adminMessagesTableMissing, setAdminMessagesTableMissing] = useState(false);
   const [replyToAdminText, setReplyToAdminText] = useState('');
   const [isSendingAdminReply, setIsSendingAdminReply] = useState(false);
-  const [markingSeenId, setMarkingSeenId] = useState<string | null>(null);
+  const autoMarkingSeenRef = useRef<Set<string>>(new Set());
+  const lastMessagesRefreshRef = useRef<number>(0);
+  const [isSyncingSeenStatus, setIsSyncingSeenStatus] = useState(false);
 
   // Coordinator Issues State (Stored in Supabase; only Admin can resolve/delete)
   const [myIssues, setMyIssues] = useState<CoordinatorIssue[]>([]);
@@ -437,30 +440,42 @@ function DashboardContent() {
     }
   }, []);
 
-  const handleMarkAdminMessageSeen = async (msgId: string) => {
-    if (!msgId || markingSeenId) return;
-    setMarkingSeenId(msgId);
+  const autoMarkAdminMessagesSeen = useCallback(async (idsToMark: string[]) => {
+    const freshIds = idsToMark.filter((id) => id && !autoMarkingSeenRef.current.has(id));
+    if (freshIds.length === 0) return;
+
+    freshIds.forEach((id) => autoMarkingSeenRef.current.add(id));
+    setIsSyncingSeenStatus(true);
     try {
       const res = await fetch('/api/coordinator-messages', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: msgId, portal: 'coordinator' }),
+        body: JSON.stringify({ ids: freshIds, portal: 'coordinator' }),
       });
       const data = await res.json();
-      if (res.ok && data?.success && data.message) {
+      if (res.ok && data?.success) {
+        const updatedList: CoordinatorMessage[] = Array.isArray(data.messages) ? data.messages : [];
+        const updatedMap = new Map(updatedList.map((m) => [m.id, m]));
+        const fallbackSeenAt = new Date().toISOString();
         setAdminMessages((prev) =>
-          prev.map((m) => (m.id === msgId ? data.message : m))
+          prev.map((m) => {
+            const updatedRow = updatedMap.get(m.id);
+            if (updatedRow) return updatedRow;
+            if (freshIds.includes(m.id) && !m.is_seen) {
+              return { ...m, is_seen: true, seen_at: m.seen_at || fallbackSeenAt };
+            }
+            return m;
+          })
         );
-        showToast('✅ Marked as Seen! Admin can now see that you viewed this message.');
       } else {
-        showToast(data?.error || 'Could not mark message as Seen.');
+        freshIds.forEach((id) => autoMarkingSeenRef.current.delete(id));
       }
     } catch {
-      showToast('Network error while updating message status.');
+      freshIds.forEach((id) => autoMarkingSeenRef.current.delete(id));
     } finally {
-      setMarkingSeenId(null);
+      setIsSyncingSeenStatus(false);
     }
-  };
+  }, []);
 
   const handleSendReplyToAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -523,9 +538,12 @@ function DashboardContent() {
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showStorageModal, setShowStorageModal] = useState(false);
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
+  const [profileNameInput, setProfileNameInput] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentCoordPassword, setShowCurrentCoordPassword] = useState(false);
+  const [showNewCoordPassword, setShowNewCoordPassword] = useState(false);
   const [passwordError, setPasswordError] = useState('');
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
@@ -977,6 +995,46 @@ function DashboardContent() {
     [adminMessages]
   );
 
+  // Automatically mark unseen Admin messages as Seen in DB when Coordinator views "Talk to Admin"
+  useEffect(() => {
+    if (!authChecked || !verifiedSession || activeNav !== 'Talking Admin') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+    const unseenIds = adminMessages
+      .filter((m) => m.sender_role === 'admin' && !m.is_seen && !autoMarkingSeenRef.current.has(m.id))
+      .map((m) => m.id);
+    if (unseenIds.length > 0) {
+      autoMarkAdminMessagesSeen(unseenIds);
+    }
+  }, [authChecked, verifiedSession, activeNav, adminMessages, autoMarkAdminMessagesSeen]);
+
+  // Refresh & auto-mark Admin messages when returning to visible "Talk to Admin" tab
+  useEffect(() => {
+    if (!authChecked || !verifiedSession || activeNav !== 'Talking Admin') return;
+
+    const handleTabReturn = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const unseenIds = adminMessages
+        .filter((m) => m.sender_role === 'admin' && !m.is_seen && !autoMarkingSeenRef.current.has(m.id))
+        .map((m) => m.id);
+      if (unseenIds.length > 0) {
+        autoMarkAdminMessagesSeen(unseenIds);
+      }
+      const now = Date.now();
+      if (now - lastMessagesRefreshRef.current >= 4000) {
+        lastMessagesRefreshRef.current = now;
+        fetchAdminMessages(true, true);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleTabReturn);
+    window.addEventListener('focus', handleTabReturn);
+    return () => {
+      document.removeEventListener('visibilitychange', handleTabReturn);
+      window.removeEventListener('focus', handleTabReturn);
+    };
+  }, [authChecked, verifiedSession, activeNav, adminMessages, autoMarkAdminMessagesSeen, fetchAdminMessages]);
+
   // Statistics (uses lightweight server counts until full tab list is loaded, then stays exact)
   const notesCount = loadedFlags.notes
     ? files.filter((f) => f.type === 'Notes').length
@@ -1365,27 +1423,44 @@ function DashboardContent() {
     }
   };
 
-  // Handle Password Change (Processed securely on server via PATCH /api/coordinator/auth)
+  // Handle Profile Name & Password Change (Processed securely on server via PATCH /api/coordinator/auth)
   const handleChangePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isUpdatingPassword) return;
     setPasswordError('');
 
+    const cleanName = profileNameInput.trim();
     const cleanCurrent = currentPassword.trim();
     const cleanNew = newPassword.trim();
     const cleanConfirm = confirmPassword.trim();
+
+    if (cleanName.length < 2 || cleanName.length > 80) {
+      setPasswordError('Coordinator Name must be between 2 and 80 characters.');
+      return;
+    }
 
     if (!cleanCurrent) {
       setPasswordError('Please enter your current password.');
       return;
     }
-    if (cleanNew.length < 6) {
-      setPasswordError('New password must be at least 6 characters long.');
+
+    const isNameChanging = cleanName !== coordinatorDisplayName.trim();
+    const isPasswordChanging = cleanNew.length > 0 || cleanConfirm.length > 0;
+
+    if (!isNameChanging && !isPasswordChanging) {
+      setPasswordError('Please update your Name or enter a New Password.');
       return;
     }
-    if (cleanNew !== cleanConfirm) {
-      setPasswordError('New password and confirm password do not match.');
-      return;
+
+    if (isPasswordChanging) {
+      if (cleanNew.length < 6) {
+        setPasswordError('New password must be at least 6 characters long.');
+        return;
+      }
+      if (cleanNew !== cleanConfirm) {
+        setPasswordError('New password and confirm password do not match.');
+        return;
+      }
     }
 
     setIsUpdatingPassword(true);
@@ -1395,22 +1470,38 @@ function DashboardContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           currentPassword: cleanCurrent,
-          newPassword: cleanNew,
+          newName: cleanName,
+          ...(cleanNew ? { newPassword: cleanNew } : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setPasswordError(data.error || 'Failed to update password.');
+        setPasswordError(data.error || 'Failed to update Coordinator profile.');
         return;
       }
+
+      const updatedName = data.coordinator?.name || cleanName;
+      setVerifiedSession((prev) => (prev ? { ...prev, name: updatedName } : prev));
+      try {
+        const storedRaw = sessionStorage.getItem('notehub_active_coordinator');
+        if (storedRaw) {
+          const parsed = JSON.parse(storedRaw);
+          if (parsed && typeof parsed === 'object') {
+            sessionStorage.setItem(
+              'notehub_active_coordinator',
+              JSON.stringify({ ...parsed, name: updatedName })
+            );
+          }
+        }
+      } catch {}
 
       setShowChangePasswordModal(false);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      showToast('🔐 Password updated successfully in Supabase database!');
+      showToast(`🔐 ${data.message || 'Coordinator profile updated in Supabase database!'}`);
     } catch {
-      setPasswordError('Network error while updating password.');
+      setPasswordError('Network error while updating profile.');
     } finally {
       setIsUpdatingPassword(false);
     }
@@ -1968,20 +2059,27 @@ function DashboardContent() {
                 <div className="absolute right-0 mt-3 w-64 bg-white rounded-3xl shadow-2xl border border-slate-100 p-4 z-40 animate-in fade-in zoom-in-95 duration-150 space-y-3">
                   <div className="border-b border-slate-100 pb-3">
                     <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">Active Coordinator</p>
-                    <p className="text-sm font-bold text-slate-900 mt-0.5">{branchParam}</p>
-                    <p className="text-xs text-indigo-600 font-medium">{yearParam}</p>
+                    <p className="text-sm font-bold text-slate-900 mt-0.5 truncate" title={coordinatorDisplayName}>{coordinatorDisplayName}</p>
+                    <p className="text-xs text-indigo-600 font-medium truncate">{yearParam} • {branchParam}</p>
                   </div>
                   <div className="space-y-1 text-xs font-semibold">
                     <button
                       type="button"
                       onClick={() => {
                         setShowUserMenu(false);
+                        setPasswordError('');
+                        setProfileNameInput(coordinatorDisplayName);
+                        setCurrentPassword('');
+                        setNewPassword('');
+                        setConfirmPassword('');
+                        setShowCurrentCoordPassword(false);
+                        setShowNewCoordPassword(false);
                         setShowChangePasswordModal(true);
                       }}
                       className="w-full flex items-center space-x-2.5 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer text-left"
                     >
                       <Key className="w-3.5 h-3.5 text-slate-500" />
-                      <span>Change Password</span>
+                      <span>Change Name &amp; Password</span>
                     </button>
                     <button
                       type="button"
@@ -3181,7 +3279,7 @@ function DashboardContent() {
                       Messages with Admin
                     </h3>
                     <p className="text-xs text-slate-400">
-                      Read messages from Super Admin for {yearParam} • {branchParam} and click <strong className="text-slate-600">Seen</strong> to confirm you read them.
+                      Messages from Super Admin for {yearParam} • {branchParam} are automatically marked as <strong className="text-slate-600">Seen</strong> when you open them.
                     </p>
                   </div>
                 </div>
@@ -3263,19 +3361,10 @@ function DashboardContent() {
                                 </span>
                               </span>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={() => handleMarkAdminMessageSeen(msg.id)}
-                                disabled={markingSeenId === msg.id}
-                                className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
-                              >
-                                {markingSeenId === msg.id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <CheckCheck className="w-3.5 h-3.5" />
-                                )}
-                                <span>{markingSeenId === msg.id ? 'Marking...' : 'Seen'}</span>
-                              </button>
+                              <span className="inline-flex items-center space-x-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                <Loader2 className={`w-3.5 h-3.5 ${isSyncingSeenStatus ? 'animate-spin' : ''}`} />
+                                <span>{isSyncingSeenStatus ? 'Updating Seen...' : 'Marking Seen...'}</span>
+                              </span>
                             )
                           )}
                         </div>
@@ -3291,7 +3380,7 @@ function DashboardContent() {
                 <div className="py-10 text-center space-y-1.5">
                   <p className="text-sm font-bold text-slate-700">No messages from Admin yet</p>
                   <p className="text-xs text-slate-400">
-                    Whenever Admin sends a message for {yearParam} • {branchParam}, it will appear here so you can mark it Seen or reply.
+                    Whenever Admin sends a message for {yearParam} • {branchParam}, it will appear here and automatically update as Seen when viewed.
                   </p>
                 </div>
               )}
@@ -3588,53 +3677,102 @@ function DashboardContent() {
       />
 
 
-      {/* Change Password Modal */}
+      {/* Change Coordinator Name & Password Modal */}
       {showChangePasswordModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] px-4 overflow-y-auto">
-          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full shadow-2xl border border-slate-100 space-y-5 animate-in fade-in zoom-in-95 duration-150">
+          <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full my-auto shadow-2xl border border-slate-100 space-y-5 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center space-x-2.5 text-slate-900 font-bold text-base">
                 <div className="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
                   <Key className="w-4 h-4" />
                 </div>
-                <span>Change Coordinator Password</span>
+                <div>
+                  <span className="block text-sm font-bold text-slate-900">Change Name &amp; Password</span>
+                  <span className="block text-[11px] font-medium text-slate-400">{yearParam} • {branchParam}</span>
+                </div>
               </div>
-              <button onClick={() => setShowChangePasswordModal(false)} className="text-slate-400 hover:text-slate-700">
+              <button
+                type="button"
+                onClick={() => setShowChangePasswordModal(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleChangePasswordSubmit} className="space-y-4">
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 block">Current Password</label>
+                <label className="text-xs font-semibold text-slate-700 block">
+                  Coordinator Name <span className="text-red-500">*</span>
+                </label>
                 <input
-                  type="password"
-                  placeholder="Enter current password"
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="w-full h-12 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={80}
+                  placeholder="Enter your display name"
+                  value={profileNameInput}
+                  onChange={(e) => setProfileNameInput(e.target.value)}
+                  className="w-full h-11 px-4 rounded-2xl border border-slate-200 text-sm font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-400"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 block">New Password</label>
-                <input
-                  type="password"
-                  placeholder="Enter new password (min. 6 characters)"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full h-12 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                />
+                <label className="text-xs font-semibold text-slate-700 block">
+                  Current Password <span className="text-red-500">*</span>
+                </label>
+                <div className="relative">
+                  <input
+                    type={showCurrentCoordPassword ? 'text' : 'password'}
+                    required
+                    placeholder="Enter current password to verify"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="w-full h-11 pl-4 pr-11 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrentCoordPassword(!showCurrentCoordPassword)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                  >
+                    {showCurrentCoordPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 block">Confirm New Password</label>
+                <label className="text-xs font-semibold text-slate-700 block">
+                  New Password <span className="text-slate-400 font-normal">(Optional)</span>
+                </label>
+                <div className="relative">
+                  <input
+                    type={showNewCoordPassword ? 'text' : 'password'}
+                    placeholder="Leave blank to keep current (min. 6 chars)"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="w-full h-11 pl-4 pr-11 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewCoordPassword(!showNewCoordPassword)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                  >
+                    {showNewCoordPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 block">
+                  Confirm New Password {newPassword.trim().length > 0 && <span className="text-red-500">*</span>}
+                </label>
                 <input
                   type="password"
+                  required={newPassword.trim().length > 0}
                   placeholder="Re-enter new password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  className="w-full h-12 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                  className="w-full h-11 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
                 />
               </div>
 
@@ -3659,7 +3797,7 @@ function DashboardContent() {
                   disabled={isUpdatingPassword}
                   className="px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#3b49df] text-white hover:bg-[#323fc0] shadow-sm cursor-pointer disabled:opacity-60"
                 >
-                  {isUpdatingPassword ? 'Updating...' : 'Update Password'}
+                  {isUpdatingPassword ? 'Updating...' : 'Save Changes'}
                 </button>
               </div>
             </form>

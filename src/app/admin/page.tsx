@@ -144,10 +144,11 @@ export default function AdminPage() {
     return 'admin';
   });
 
-  // Admin Change Password Modal State
+  // Admin Profile / Change ID & Password Modal State
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const [changePasswordForm, setChangePasswordForm] = useState({
+    newAdminId: '',
     currentPassword: '',
     newPassword: '',
     confirmPassword: ''
@@ -892,6 +893,12 @@ export default function AdminPage() {
         if (!active) return;
         if (data && data.authenticated) {
           setIsLoggedIn(true);
+          if (data.adminId) {
+            setStoredAdminId(data.adminId);
+            try {
+              localStorage.setItem('notehub_admin_id', data.adminId);
+            } catch {}
+          }
         }
         setAuthChecked(true);
       })
@@ -1307,6 +1314,25 @@ export default function AdminPage() {
     syncAllSubjects,
     syncDriveRegistry,
   ]);
+
+  // Refresh Talking Coordinator feed when Admin returns to an active visible tab (shows live Seen receipts)
+  useEffect(() => {
+    if (!isLoggedIn || activeNav !== 'Talking Coordinator') return;
+    let lastRefreshAt = Date.now();
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 4000) return;
+      lastRefreshAt = now;
+      syncCoordinatorMessages(true);
+    };
+    window.addEventListener('focus', refreshIfVisible);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      window.removeEventListener('focus', refreshIfVisible);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
+  }, [isLoggedIn, activeNav, syncCoordinatorMessages]);
 
   // Copy SQL to create coordinators table
   const handleCopyCoordinatorsSql = () => {
@@ -2735,28 +2761,43 @@ export default function AdminPage() {
     );
   }
 
-  // Handle Admin Password Change Submit (Processed securely on server without client password storage)
+  // Handle Admin ID & Password Change Submit (Processed securely on server without client password storage)
   const handleAdminPasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordChangeError('');
 
+    const cleanNewId = changePasswordForm.newAdminId.trim();
     const cleanCurrentPass = changePasswordForm.currentPassword.trim();
     const cleanNewPass = changePasswordForm.newPassword.trim();
     const cleanConfirmPass = changePasswordForm.confirmPassword.trim();
+
+    if (cleanNewId.length < 3 || cleanNewId.length > 64) {
+      setPasswordChangeError('Admin ID must be between 3 and 64 characters.');
+      return;
+    }
 
     if (!cleanCurrentPass) {
       setPasswordChangeError('Please enter your current password.');
       return;
     }
 
-    if (cleanNewPass.length < 6) {
-      setPasswordChangeError('New password must be at least 6 characters long.');
+    const isIdChanging = cleanNewId !== storedAdminId.trim();
+    const isPasswordChanging = cleanNewPass.length > 0 || cleanConfirmPass.length > 0;
+
+    if (!isIdChanging && !isPasswordChanging) {
+      setPasswordChangeError('Please enter a new Admin ID or a new password.');
       return;
     }
 
-    if (cleanNewPass !== cleanConfirmPass) {
-      setPasswordChangeError('New password and confirm password do not match.');
-      return;
+    if (isPasswordChanging) {
+      if (cleanNewPass.length < 6) {
+        setPasswordChangeError('New password must be at least 6 characters long.');
+        return;
+      }
+      if (cleanNewPass !== cleanConfirmPass) {
+        setPasswordChangeError('New password and confirm password do not match.');
+        return;
+      }
     }
 
     setIsUpdatingPassword(true);
@@ -2768,25 +2809,39 @@ export default function AdminPage() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          action: 'change-password',
+          action: 'update-profile',
+          newId: cleanNewId,
           currentPassword: cleanCurrentPass,
-          newPassword: cleanNewPass,
+          ...(cleanNewPass ? { newPassword: cleanNewPass } : {}),
         }),
       });
 
       const data = await response.json();
 
       if (!response.ok || !data.success) {
-        setPasswordChangeError(data.error || 'Failed to update password.');
+        setPasswordChangeError(data.error || 'Failed to update Admin credentials.');
         return;
       }
 
+      const nextAdminId = data.adminId || cleanNewId;
+      setStoredAdminId(nextAdminId);
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('notehub_admin_id', nextAdminId);
+        } catch {}
+      }
+
       setIsChangePasswordOpen(false);
-      setChangePasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
-      showToast('🔐 Admin password updated in cloud database successfully!', 'success');
+      setChangePasswordForm({
+        newAdminId: nextAdminId,
+        currentPassword: '',
+        newPassword: '',
+        confirmPassword: '',
+      });
+      showToast(`🔐 ${data.message || 'Admin credentials updated in cloud database!'}`, 'success');
     } catch (err: any) {
-      console.error('Error changing admin password:', err);
-      setPasswordChangeError(err?.message || 'Failed to update password in database.');
+      console.error('Error updating admin credentials:', err);
+      setPasswordChangeError(err?.message || 'Failed to update credentials in database.');
     } finally {
       setIsUpdatingPassword(false);
     }
@@ -3262,8 +3317,8 @@ export default function AdminPage() {
               <div className="text-sm font-bold text-slate-900 truncate max-w-[130px]">
                 Administrator
               </div>
-              <div className="text-xs text-indigo-600 font-medium truncate max-w-[120px]">
-                Super Admin
+              <div className="text-xs text-indigo-600 font-medium truncate max-w-[130px]" title={storedAdminId}>
+                ID: {storedAdminId}
               </div>
             </div>
           </button>
@@ -3340,7 +3395,7 @@ export default function AdminPage() {
                   <div className="border-b border-slate-100 pb-3">
                     <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">System Role</p>
                     <p className="text-sm font-bold text-slate-900 mt-0.5">Administrator</p>
-                    <p className="text-xs text-indigo-600 font-medium">Super Admin Privileges</p>
+                    <p className="text-xs text-indigo-600 font-semibold truncate">ID: {storedAdminId}</p>
                   </div>
                   <div className="space-y-1 text-xs font-semibold">
                     <button
@@ -3348,7 +3403,12 @@ export default function AdminPage() {
                       onClick={() => {
                         setShowProfileMenu(false);
                         setPasswordChangeError('');
-                        setChangePasswordForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+                        setChangePasswordForm({
+                          newAdminId: storedAdminId,
+                          currentPassword: '',
+                          newPassword: '',
+                          confirmPassword: '',
+                        });
                         setShowCurrentPassword(false);
                         setShowNewPassword(false);
                         setIsChangePasswordOpen(true);
@@ -3356,7 +3416,7 @@ export default function AdminPage() {
                       className="w-full flex items-center space-x-2.5 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer text-left"
                     >
                       <Key className="w-3.5 h-3.5 text-slate-500" />
-                      <span>Change Password</span>
+                      <span>Change ID &amp; Password</span>
                     </button>
                     <button
                       type="button"
@@ -7022,11 +7082,11 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
       )}
 
       {/* =================================================================
-          MODAL: ADMIN CHANGE PASSWORD
+          MODAL: ADMIN CHANGE ID & PASSWORD
          ================================================================= */}
       {isChangePasswordOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] px-4 bg-slate-900/40 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-md w-full my-auto p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4">
             
             {/* Header */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -7035,8 +7095,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   <Key className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Change Admin Password</h3>
-                  <p className="text-[11px] text-slate-400">Update super admin portal credentials</p>
+                  <h3 className="text-sm font-bold text-slate-900">Change Admin ID &amp; Password</h3>
+                  <p className="text-[11px] text-slate-400">Update super admin login ID and/or password</p>
                 </div>
               </div>
               <button
@@ -7056,6 +7116,26 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
             )}
 
             <form onSubmit={handleAdminPasswordChange} className="space-y-3.5">
+              {/* Admin ID / Username */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Admin ID / Name <span className="text-red-500">*</span>
+                </label>
+                <div className="relative">
+                  <User className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={64}
+                    value={changePasswordForm.newAdminId}
+                    onChange={(e) => setChangePasswordForm({ ...changePasswordForm, newAdminId: e.target.value })}
+                    placeholder="Enter Admin ID / Username"
+                    className="w-full pl-9 pr-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
+                  />
+                </div>
+              </div>
+
               {/* Current Password */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
@@ -7068,7 +7148,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                     required
                     value={changePasswordForm.currentPassword}
                     onChange={(e) => setChangePasswordForm({ ...changePasswordForm, currentPassword: e.target.value })}
-                    placeholder="Enter current admin password"
+                    placeholder="Enter current admin password to verify"
                     className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
                   />
                   <button
@@ -7084,16 +7164,15 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               {/* New Password */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  New Password <span className="text-red-500">*</span>
+                  New Password <span className="text-slate-400 font-medium">(Optional)</span>
                 </label>
                 <div className="relative">
                   <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type={showNewPassword ? 'text' : 'password'}
-                    required
                     value={changePasswordForm.newPassword}
                     onChange={(e) => setChangePasswordForm({ ...changePasswordForm, newPassword: e.target.value })}
-                    placeholder="At least 6 characters"
+                    placeholder="Leave blank to keep current password (min 6 chars)"
                     className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
                   />
                   <button
@@ -7109,13 +7188,13 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               {/* Confirm New Password */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  Confirm New Password <span className="text-red-500">*</span>
+                  Confirm New Password {changePasswordForm.newPassword.trim().length > 0 && <span className="text-red-500">*</span>}
                 </label>
                 <div className="relative">
                   <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="password"
-                    required
+                    required={changePasswordForm.newPassword.trim().length > 0}
                     value={changePasswordForm.confirmPassword}
                     onChange={(e) => setChangePasswordForm({ ...changePasswordForm, confirmPassword: e.target.value })}
                     placeholder="Re-enter new password"
@@ -7139,7 +7218,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   className="px-5 py-2.5 rounded-xl bg-[#3b49df] hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer flex items-center space-x-1.5"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  <span>{isUpdatingPassword ? 'Updating in Supabase...' : 'Update Password'}</span>
+                  <span>{isUpdatingPassword ? 'Updating in Supabase...' : 'Save Changes'}</span>
                 </button>
               </div>
             </form>

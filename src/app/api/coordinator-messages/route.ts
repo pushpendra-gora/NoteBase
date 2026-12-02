@@ -302,7 +302,7 @@ export async function POST(req: NextRequest) {
 
 /**
  * PATCH /api/coordinator-messages
- * Marks an Admin message as "Seen" by the matching Coordinator (updating seen_at and coordinator details for Admin).
+ * Marks Admin message(s) as "Seen" automatically or individually (updating seen_at and coordinator details in DB).
  */
 export async function PATCH(req: NextRequest) {
   try {
@@ -315,11 +315,6 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const id = typeof body?.id === 'string' ? body.id.trim() : '';
-    if (!id) {
-      return NextResponse.json({ success: false, error: 'Missing message ID.' }, { status: 400 });
-    }
-
     const client = resolveClient(req);
     if (!client) {
       return NextResponse.json(
@@ -328,10 +323,100 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
+    const singleId = typeof body?.id === 'string' ? body.id.trim() : '';
+    const hasBatchIds = Array.isArray(body?.ids);
+    const batchIds: string[] = hasBatchIds
+      ? Array.from(
+          new Set(
+            body.ids
+              .filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
+              .map((item: string) => item.trim())
+          )
+        )
+      : [];
+    const markAllAdminSeen = body?.markAllAdminSeen === true;
+
+    // Coordinator batch or auto-mark-all Seen path
+    if (staff.role === 'coordinator' && (hasBatchIds || markAllAdminSeen)) {
+      if (!staff.year || !staff.branch) {
+        return NextResponse.json(
+          { success: false, error: 'Coordinator session is missing Year or Branch scope.' },
+          { status: 403 }
+        );
+      }
+
+      if (hasBatchIds && batchIds.length === 0 && !markAllAdminSeen) {
+        return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
+      }
+
+      let candidateQuery = client
+        .from('coordinator_messages')
+        .select('*')
+        .eq('year', staff.year)
+        .eq('sender_role', 'admin')
+        .eq('is_seen', false);
+
+      if (!markAllAdminSeen && batchIds.length > 0) {
+        candidateQuery = candidateQuery.in('id', batchIds);
+      }
+
+      const { data: candidates, error: candErr } = await candidateQuery;
+      if (candErr) {
+        if (isMissingMessagesTableError(candErr)) {
+          return NextResponse.json(
+            {
+              success: false,
+              tableMissing: true,
+              error: 'Table "coordinator_messages" does not exist in Supabase yet.',
+            },
+            { status: 503 }
+          );
+        }
+        return NextResponse.json({ success: false, error: candErr.message }, { status: 500 });
+      }
+
+      const pendingIds = (candidates || [])
+        .filter((m: any) => staff.branch && isBranchMatch(m.branch, staff.branch))
+        .map((m: any) => m.id);
+
+      if (pendingIds.length === 0) {
+        return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
+      }
+
+      const updates = {
+        is_seen: true,
+        seen_at: new Date().toISOString(),
+        seen_by_coordinator_id: staff.id,
+        seen_by_coordinator_name: staff.name || 'Coordinator',
+      };
+
+      const { data: updatedRows, error: batchUpdateErr } = await client
+        .from('coordinator_messages')
+        .update(updates)
+        .in('id', pendingIds)
+        .eq('is_seen', false)
+        .select();
+
+      if (batchUpdateErr) {
+        return NextResponse.json({ success: false, error: batchUpdateErr.message }, { status: 500 });
+      }
+
+      return NextResponse.json({
+        success: true,
+        updatedCount: (updatedRows || []).length,
+        messages: updatedRows || [],
+        message: (updatedRows && updatedRows[0]) || null,
+      });
+    }
+
+    if (!singleId) {
+      return NextResponse.json({ success: false, error: 'Missing message ID.' }, { status: 400 });
+    }
+
     const { data: existing, error: lookupError } = await client
       .from('coordinator_messages')
       .select('*')
-      .eq('id', id)
+      .eq('id', singleId)
       .maybeSingle();
 
     if (lookupError) {
@@ -384,12 +469,21 @@ export async function PATCH(req: NextRequest) {
       const { data: updated, error: updateErr } = await client
         .from('coordinator_messages')
         .update(updates)
-        .eq('id', id)
+        .eq('id', singleId)
+        .eq('is_seen', false)
         .select()
-        .single();
+        .maybeSingle();
 
       if (updateErr) {
         return NextResponse.json({ success: false, error: updateErr.message }, { status: 500 });
+      }
+      if (!updated) {
+        const { data: refreshed } = await client
+          .from('coordinator_messages')
+          .select('*')
+          .eq('id', singleId)
+          .maybeSingle();
+        return NextResponse.json({ success: true, message: refreshed || existing });
       }
       return NextResponse.json({ success: true, message: updated });
     }
@@ -410,7 +504,7 @@ export async function PATCH(req: NextRequest) {
     const { data: updated, error: updateErr } = await client
       .from('coordinator_messages')
       .update(updates)
-      .eq('id', id)
+      .eq('id', singleId)
       .select()
       .single();
 

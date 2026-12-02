@@ -297,7 +297,7 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
   try {
     const { data, error } = await client
       .from('coordinators')
-      .select('id, status, active_session_id, session_expires_at')
+      .select('id, name, status, active_session_id, session_expires_at')
       .eq('id', payload.id)
       .limit(1)
       .maybeSingle();
@@ -307,12 +307,15 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
         // Fallback check if SQL migration columns haven't been added yet
         const { data: basicCoord, error: basicErr } = await client
           .from('coordinators')
-          .select('id, status')
+          .select('id, name, status')
           .eq('id', payload.id)
           .limit(1)
           .maybeSingle();
         if (basicErr || !basicCoord || basicCoord.status === 'Inactive') return null;
-        return payload;
+        return {
+          ...payload,
+          name: basicCoord.name || payload.name,
+        };
       }
       return null;
     }
@@ -325,7 +328,10 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
     if (data.session_expires_at && new Date(data.session_expires_at).getTime() < Date.now()) {
       return null;
     }
-    return payload;
+    return {
+      ...payload,
+      name: data.name || payload.name,
+    };
   } catch {
     return null;
   }

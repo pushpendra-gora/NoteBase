@@ -334,11 +334,34 @@ export async function PATCH(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { currentPassword, newPassword } = body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ success: false, error: 'Invalid request payload.' }, { status: 400 });
+    }
+    const { currentPassword, newPassword, newName } = body;
 
-    if (!currentPassword || !newPassword || newPassword.trim().length < 6) {
+    if (!isSafeCredentialInput(currentPassword, 128)) {
       return NextResponse.json(
-        { success: false, error: 'Current password and new password (min 6 chars) are required.' },
+        { success: false, error: 'Current password is required to update profile settings.' },
+        { status: 400 }
+      );
+    }
+
+    const cleanNewName = typeof newName === 'string' ? newName.trim() : '';
+    const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
+
+    if (typeof newName === 'string' && (!isSafeCredentialInput(newName, 80) || cleanNewName.length < 2)) {
+      return NextResponse.json(
+        { success: false, error: 'Coordinator Name must be between 2 and 80 characters.' },
+        { status: 400 }
+      );
+    }
+
+    if (
+      cleanNewPassword.length > 0 &&
+      (!isSafeCredentialInput(newPassword, 128) || cleanNewPassword.length < 6)
+    ) {
+      return NextResponse.json(
+        { success: false, error: 'New password must be at least 6 characters long.' },
         { status: 400 }
       );
     }
@@ -353,7 +376,7 @@ export async function PATCH(req: NextRequest) {
 
     const { data, error } = await client
       .from('coordinators')
-      .select('id, password')
+      .select('id, name, initials, password')
       .eq('id', session.id)
       .limit(1)
       .single();
@@ -372,14 +395,57 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const { error: updateErr } = await client
+    const currentDbName = (data.name || session.name || 'Coordinator').trim();
+    const isNameChanging = Boolean(cleanNewName && cleanNewName !== currentDbName);
+    const isPasswordChanging = cleanNewPassword.length > 0;
+
+    if (!isNameChanging && !isPasswordChanging) {
+      return NextResponse.json(
+        { success: false, error: 'Please enter a new Name or a new password (min 6 chars).' },
+        { status: 400 }
+      );
+    }
+
+    const finalName = isNameChanging ? cleanNewName : currentDbName;
+    const finalInitials = isNameChanging
+      ? finalName
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((part: string) => part[0])
+          .join('')
+          .toUpperCase()
+          .slice(0, 2) || 'CO'
+      : data.initials || 'CO';
+
+    const updatePayload: Record<string, any> = {};
+    if (isNameChanging) {
+      updatePayload.name = finalName;
+      updatePayload.initials = finalInitials;
+    }
+    if (isPasswordChanging) {
+      updatePayload.password = hashPassword(cleanNewPassword);
+    }
+
+    const { data: updatedRows, error: updateErr } = await client
       .from('coordinators')
-      .update({ password: hashPassword(newPassword.trim()) })
-      .eq('id', session.id);
+      .update(updatePayload)
+      .eq('id', session.id)
+      .select('id, name, initials');
 
     if (updateErr) {
       return NextResponse.json(
         { success: false, error: updateErr.message },
+        { status: 500 }
+      );
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'Database update did not modify coordinator record. Please verify Supabase RLS policies or SUPABASE_SERVICE_ROLE_KEY.',
+        },
         { status: 500 }
       );
     }
@@ -405,10 +471,25 @@ export async function PATCH(req: NextRequest) {
       // Ignore gracefully if optional session columns haven't been migrated yet
     }
 
-    const response = NextResponse.json({ success: true });
+    const response = NextResponse.json({
+      success: true,
+      coordinator: {
+        id: data.id,
+        name: finalName,
+        initials: finalInitials,
+        year: session.year,
+        branch: session.branch,
+      },
+      message:
+        isNameChanging && isPasswordChanging
+          ? 'Coordinator name and password updated in Supabase database.'
+          : isNameChanging
+          ? 'Coordinator name updated in Supabase database.'
+          : 'Password updated successfully in Supabase database.',
+    });
     setCoordinatorCookie(response, {
       id: session.id,
-      name: session.name,
+      name: finalName,
       branch: session.branch,
       year: session.year,
       jti: rotatedSessionId,
