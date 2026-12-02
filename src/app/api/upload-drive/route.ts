@@ -3,6 +3,7 @@ import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
   createSignedSessionToken,
   isValidGoogleScriptUrl,
+  revokeSessionToken,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -54,7 +55,18 @@ export async function POST(req: NextRequest) {
     if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
     }
-    const { action, scriptUrl, driveId, fileName, mimeType, fileSize, folderId, fileId, origin } = parsed.body;
+    const {
+      action,
+      scriptUrl,
+      driveId,
+      fileName,
+      mimeType,
+      fileSize,
+      folderId,
+      fileId,
+      origin,
+      uploadInitToken,
+    } = parsed.body;
 
     const client = getSupabaseClient();
     const multiState = await loadMultiDriveState(client);
@@ -208,12 +220,22 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const uploadInitToken =
+        !adminSession && coordSession
+          ? createSignedSessionToken(
+              'coordinator',
+              { id: `upload-init:${coordSession.id}:${selectedDrive?.id || ''}` },
+              3600
+            )
+          : undefined;
+
       // Return ONLY the single-use resumable session URI (never accessToken or webhookUrl!)
       return NextResponse.json({
         success: true,
         uploadUrl,
         driveUsedId: selectedDrive?.id || null,
         driveUsedName: selectedDrive?.name || 'Active Drive',
+        ...(uploadInitToken ? { uploadInitToken } : {}),
       });
     }
 
@@ -229,6 +251,113 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Coordinators can only finalize brand-new files they just initiated via action === 'init'
+      if (!adminSession && coordSession) {
+        const initPayload =
+          typeof uploadInitToken === 'string' && uploadInitToken.trim()
+            ? verifySignedSessionToken(uploadInitToken.trim(), 'coordinator')
+            : null;
+        if (
+          !initPayload ||
+          initPayload.id !== `upload-init:${coordSession.id}:${selectedDrive?.id || ''}`
+        ) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. Invalid or expired upload initialization token.' },
+            { status: 403 }
+          );
+        }
+
+        if (!client) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. Unable to verify file ownership on database.' },
+            { status: 403 }
+          );
+        }
+
+        const [existingNotes, existingPyqs, existingLectures] = await Promise.all([
+          client
+            .from('notes')
+            .select('id')
+            .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
+            .limit(1),
+          client
+            .from('pyqs')
+            .select('id')
+            .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
+            .limit(1),
+          client
+            .from('lectures')
+            .select('id')
+            .ilike('link', `%${cleanFileId}%`)
+            .limit(1),
+        ]);
+
+        if (
+          existingNotes.error ||
+          existingPyqs.error ||
+          existingLectures.error ||
+          (existingNotes.data && existingNotes.data.length > 0) ||
+          (existingPyqs.data && existingPyqs.data.length > 0) ||
+          (existingLectures.data && existingLectures.data.length > 0)
+        ) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. Cannot finalize an already registered Google Drive file.' },
+            { status: 403 }
+          );
+        }
+
+        // Verify via Drive API metadata that the file was created after this upload session initialized
+        const metaTokenRes = await fetch(targetScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'getTokenAndFolder',
+            folderId: targetFolderId || '',
+          }),
+          redirect: 'follow',
+        });
+        const metaTokenText = await metaTokenRes.text();
+        let metaTokenJson: any = null;
+        try {
+          metaTokenJson = JSON.parse(metaTokenText);
+        } catch {}
+
+        if (!metaTokenJson?.success || !metaTokenJson?.accessToken) {
+          return NextResponse.json(
+            { success: false, error: 'Unable to verify Google Drive file ownership during finalize.' },
+            { status: 502 }
+          );
+        }
+
+        const driveMetaRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?fields=id,createdTime`,
+          {
+            headers: {
+              Authorization: `Bearer ${metaTokenJson.accessToken}`,
+            },
+          }
+        );
+        if (!driveMetaRes.ok) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. Unable to verify uploaded Google Drive file metadata.' },
+            { status: 403 }
+          );
+        }
+        const driveMeta = await driveMetaRes.json().catch(() => null);
+        const createdMs = driveMeta?.createdTime ? Date.parse(driveMeta.createdTime) : NaN;
+        const initMs = typeof initPayload.iat === 'number' ? initPayload.iat * 1000 : NaN;
+        if (!Number.isFinite(createdMs) || !Number.isFinite(initMs) || createdMs < initMs - 30_000) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. Cannot finalize a Google Drive file created outside this upload session.' },
+            { status: 403 }
+          );
+        }
+
+        if (initPayload.jti) {
+          revokeSessionToken(initPayload.jti, initPayload.exp);
+        }
+      }
+
       const finRes = await fetch(targetScriptUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -239,10 +368,32 @@ export async function POST(req: NextRequest) {
         redirect: 'follow',
       });
       const finText = await finRes.text();
+      if (isGoogleLoginHtml(finText)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Google Apps Script requires authorization: set "Who has access" to "Anyone" and deploy.',
+          },
+          { status: 403 }
+        );
+      }
+
       let finJson: any = null;
       try {
         finJson = JSON.parse(finText);
       } catch {}
+
+      if (!finRes.ok || !finJson || finJson.success !== true) {
+        const errDetail = String(finJson?.error || finText.slice(0, 200) || `HTTP ${finRes.status}`);
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Google Drive finalize failed: ${errDetail}`,
+          },
+          { status: 502 }
+        );
+      }
 
       const rollbackToken =
         !adminSession && coordSession
@@ -253,20 +404,12 @@ export async function POST(req: NextRequest) {
             )
           : undefined;
 
-      if (finJson?.success && finJson?.fileUrl) {
-        return NextResponse.json({
-          ...finJson,
-          driveUsedId: selectedDrive?.id || null,
-          driveUsedName: selectedDrive?.name || 'Active Drive',
-          ...(rollbackToken ? { rollbackToken } : {}),
-        });
-      }
-
       return NextResponse.json({
         success: true,
-        fileId: cleanFileId,
-        fileUrl: `https://drive.google.com/file/d/${cleanFileId}/view?usp=sharing`,
-        downloadUrl: `https://drive.google.com/uc?export=download&id=${cleanFileId}`,
+        fileId: finJson.fileId || cleanFileId,
+        fileName: finJson.fileName,
+        fileUrl: finJson.fileUrl || `https://drive.google.com/file/d/${cleanFileId}/view?usp=sharing`,
+        downloadUrl: finJson.downloadUrl || `https://drive.google.com/uc?export=download&id=${cleanFileId}`,
         driveUsedId: selectedDrive?.id || null,
         driveUsedName: selectedDrive?.name || 'Active Drive',
         ...(rollbackToken ? { rollbackToken } : {}),
@@ -316,8 +459,14 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
-    const { fileUrl, filePath, fileId, scriptUrl, rollbackToken } = body;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid JSON request payload.' },
+        { status: 400 }
+      );
+    }
+    const { fileUrl, filePath, fileId, scriptUrl, rollbackToken } = parsed.body;
     const candidate = fileUrl || filePath || (fileId ? `gdrive://${fileId}` : '');
     const client = getSupabaseClient();
 
@@ -330,6 +479,9 @@ export async function DELETE(req: NextRequest) {
       const hasValidRollback = Boolean(
         rollbackPayload && targetId && rollbackPayload.id === `rollback:${coordSession.id}:${targetId}`
       );
+      if (hasValidRollback && rollbackPayload?.jti) {
+        revokeSessionToken(rollbackPayload.jti, rollbackPayload.exp);
+      }
 
       if (!hasValidRollback) {
         if (!targetId || !client) {

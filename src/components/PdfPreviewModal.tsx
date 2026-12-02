@@ -597,9 +597,6 @@ export default function PdfPreviewModal({
 
   return (
     <div
-      onTouchStart={fileCategory === 'html' ? undefined : handlePdfTouchStart}
-      onTouchMove={fileCategory === 'html' ? undefined : handlePdfTouchMove}
-      onTouchEnd={fileCategory === 'html' ? undefined : handlePdfTouchEnd}
       className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-5 md:p-8 animate-in fade-in duration-200 overflow-hidden ${
         fileCategory === 'html' ? '' : 'select-none'
       }`}
@@ -703,6 +700,9 @@ export default function PdfPreviewModal({
         {/* FILE VIEWER BODY (PDF, Image, or Sandboxed HTML strictly inside the 4-sided border) */}
         <div
           ref={pdfContainerRef}
+          onTouchStart={fileCategory === 'html' ? undefined : handlePdfTouchStart}
+          onTouchMove={fileCategory === 'html' ? undefined : handlePdfTouchMove}
+          onTouchEnd={fileCategory === 'html' ? undefined : handlePdfTouchEnd}
           className={`flex-1 min-h-0 w-full bg-slate-100 relative overflow-hidden flex flex-col ${
             fileCategory === 'html' ? '' : 'select-none'
           }`}

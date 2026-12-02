@@ -83,6 +83,7 @@ public class MainActivity extends AppCompatActivity {
     private long lastBackPressTime = 0L;
     private long pdfSessionToken = 0L;
     private boolean hasRetriedOfflineCache = false;
+    private boolean hasMainFrameError = false;
     private boolean networkCallbackRegistered = false;
     private Runnable pendingStorageAction;
 
@@ -184,6 +185,7 @@ public class MainActivity extends AppCompatActivity {
         btnRetryConnection.setOnClickListener(v -> {
             offlineErrorLayout.setVisibility(View.GONE);
             hasRetriedOfflineCache = false;
+            hasMainFrameError = false;
             updateWebViewCacheMode(isDeviceOnline());
             String currentUrl = webView.getUrl();
             if (currentUrl != null && currentUrl.startsWith(BASE_ORIGIN)) {
@@ -250,6 +252,9 @@ public class MainActivity extends AppCompatActivity {
                     try {
                         Intent intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
                         if (intent != null) {
+                            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                            intent.setComponent(null);
+                            intent.setSelector(null);
                             try {
                                 startActivity(intent);
                                 return true;
@@ -268,7 +273,10 @@ public class MainActivity extends AppCompatActivity {
                 String path = Uri.parse(url).getPath();
                 String lowerPath = path != null ? path.toLowerCase(java.util.Locale.US) : "";
                 if (isMainFrame && (url.contains("export=download") || lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf"))) {
-                    String mime = resolveDownloadMimeType(url, lowerPath.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/pdf");
+                    String defaultMime = lowerPath.endsWith(".apk")
+                            ? "application/vnd.android.package-archive"
+                            : (lowerPath.endsWith(".pdf") ? "application/pdf" : null);
+                    String mime = resolveDownloadMimeType(url, defaultMime);
                     downloadFile(url, webView.getSettings().getUserAgentString(), null, mime);
                     return true;
                 }
@@ -286,6 +294,9 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progressBar.setVisibility(View.VISIBLE);
+                if (url == null || (!url.startsWith("chrome-error:") && !url.startsWith("about:blank"))) {
+                    hasMainFrameError = false;
+                }
                 super.onPageStarted(view, url, favicon);
             }
 
@@ -298,8 +309,11 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 progressBar.setVisibility(View.GONE);
-                hasRetriedOfflineCache = false;
-                offlineErrorLayout.setVisibility(View.GONE);
+                boolean isErrorUrl = url != null && url.startsWith("chrome-error:");
+                if (!hasMainFrameError && !isErrorUrl) {
+                    hasRetriedOfflineCache = false;
+                    offlineErrorLayout.setVisibility(View.GONE);
+                }
                 dismissSplashOverlay();
                 super.onPageFinished(view, url);
             }
@@ -308,6 +322,7 @@ public class MainActivity extends AppCompatActivity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request != null && request.isForMainFrame()) {
+                    hasMainFrameError = true;
                     if (!hasRetriedOfflineCache) {
                         hasRetriedOfflineCache = true;
                         webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
@@ -649,7 +664,15 @@ public class MainActivity extends AppCompatActivity {
                     if (offlineErrorLayout != null && offlineErrorLayout.getVisibility() == View.VISIBLE) {
                         offlineErrorLayout.setVisibility(View.GONE);
                         hasRetriedOfflineCache = false;
-                        webView.loadUrl(APP_URL);
+                        hasMainFrameError = false;
+                        String currentUrl = webView != null ? webView.getUrl() : null;
+                        if (webView != null) {
+                            if (currentUrl != null && currentUrl.startsWith(BASE_ORIGIN)) {
+                                webView.reload();
+                            } else {
+                                webView.loadUrl(APP_URL);
+                            }
+                        }
                     } else if (webView != null) {
                         webView.evaluateJavascript("window.dispatchEvent(new Event('online'));", null);
                     }
@@ -811,8 +834,11 @@ public class MainActivity extends AppCompatActivity {
                 fileName = URLUtil.guessFileName(url, contentDisposition, mime);
             }
 
-            fileName = PdfCacheManager.sanitizeDownloadFilename(fileName);
-            request.setMimeType(resolveDownloadMimeType(fileName, mime));
+            String originalMime = (mimetype != null && !mimetype.trim().isEmpty() && !mimetype.equals("application/octet-stream"))
+                    ? mimetype
+                    : mime;
+            fileName = PdfCacheManager.sanitizeDownloadFilename(fileName, originalMime);
+            request.setMimeType(resolveDownloadMimeType(fileName, originalMime));
             request.setTitle(fileName);
             request.setDescription("Saving NoteBase document to your device...");
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -900,6 +926,15 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
+    private void runIoSafe(Runnable task) {
+        if (task == null || ioExecutor.isShutdown() || isFinishing() || isDestroyed()) {
+            return;
+        }
+        try {
+            ioExecutor.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {}
+    }
+
     /**
      * Native Android JavascriptInterface bridging offline PDF cache, PdfRenderer zoom viewer,
      * offline Downloads export, and native YouTube launcher to the NoteBase web UI.
@@ -944,7 +979,7 @@ public class MainActivity extends AppCompatActivity {
                                 if (token != pdfSessionToken || isFinishing() || isDestroyed()) return;
                                 long fileBytes = pdfFile != null && pdfFile.exists() ? pdfFile.length() : 0L;
                                 if (pdfCacheManager != null) {
-                                    ioExecutor.execute(() -> pdfCacheManager.savePdfMeta(docId, pageCount, fileBytes));
+                                    runIoSafe(() -> pdfCacheManager.savePdfMeta(docId, pageCount, fileBytes));
                                 }
                                 pdfNativeContainer.setVisibility(View.VISIBLE);
                                 if (webView != null) {
@@ -1019,8 +1054,13 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void removeCachedPdf(String docId) {
             if (pdfCacheManager != null) {
-                ioExecutor.execute(() -> pdfCacheManager.removePdf(docId));
+                runIoSafe(() -> pdfCacheManager.removePdf(docId));
             }
+        }
+
+        @JavascriptInterface
+        public boolean needsStoragePermission() {
+            return !hasLegacyWritePermission();
         }
 
         @JavascriptInterface
@@ -1032,7 +1072,7 @@ public class MainActivity extends AppCompatActivity {
                 });
                 return;
             }
-            ioExecutor.execute(() -> {
+            runIoSafe(() -> {
                 boolean exportedOffline = pdfCacheManager != null
                         && pdfCacheManager.isCached(docId)
                         && pdfCacheManager.copyCachedToDownloads(docId, filename);
@@ -1056,7 +1096,7 @@ public class MainActivity extends AppCompatActivity {
             if (pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) return false;
             if (!hasLegacyWritePermission()) {
                 runOnUiThread(() -> {
-                    pendingStorageAction = () -> ioExecutor.execute(() -> saveBase64ToDownloads(base64Data, filename, mimeType));
+                    pendingStorageAction = () -> runIoSafe(() -> saveBase64ToDownloads(base64Data, filename, mimeType));
                     storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
                 });
                 return false;
@@ -1065,7 +1105,7 @@ public class MainActivity extends AppCompatActivity {
                 byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
                 boolean ok = pdfCacheManager.saveBytesToDownloads(decoded, filename, mimeType);
                 if (ok) {
-                    String safeName = PdfCacheManager.sanitizeDownloadFilename(filename);
+                    String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
                     runOnUiThread(() -> Toast.makeText(MainActivity.this, "Saved " + safeName + " to Downloads", Toast.LENGTH_LONG).show());
                 }
                 return ok;

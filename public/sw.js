@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'notebase-shell-v9';
+const CACHE_VERSION = 'notebase-shell-v10';
 const SHELL_URLS = ['/', '/results', '/logo.png?v=4', '/favicon.ico?v=4'];
 const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results']);
 
@@ -74,14 +74,16 @@ self.addEventListener('fetch', (event) => {
             if (exact) return exact;
             const shell = await cache.match(fallbackPath, { ignoreSearch: true });
             if (shell) return shell;
+            return (
+              (await cache.match('/')) ||
+              new Response('Offline - Please reconnect to load NoteBase.', {
+                status: 503,
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+              })
+            );
           }
-          return (
-            (await cache.match('/')) ||
-            new Response('Offline - Please reconnect to load NoteBase.', {
-              status: 503,
-              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-            })
-          );
+          // Non-public portal routes (/admin, /coordinator/*) must fail as network errors offline so native/browser offline UI triggers
+          return Response.error();
         }
       })
     );

@@ -998,6 +998,8 @@ export default function AdminPage() {
   const [showCoordPassword, setShowCoordPassword] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
+  const [isSavingMaterialEdit, setIsSavingMaterialEdit] = useState(false);
+  const [isSavingAdminSubjectEdit, setIsSavingAdminSubjectEdit] = useState(false);
   const [toast, setToast] = useState<{ message: string; type?: 'success' | 'info' | 'error' } | null>(null);
 
   // Server Env Health & Test States (zero credentials stored or shown in client)
@@ -1712,7 +1714,7 @@ export default function AdminPage() {
 
   const handleSaveMaterialEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingMaterial) return;
+    if (!editingMaterial || isSavingMaterialEdit) return;
     if (!editMaterialName.trim()) {
       showToast('Note name cannot be empty', 'error');
       return;
@@ -1721,79 +1723,84 @@ export default function AdminPage() {
     const targetId = editingMaterial.id;
     const targetType = editingMaterial.type;
 
-    if (targetType === 'Lectures') {
-      const ok = await updateLectureInSupabase(targetId, rawNewName, editingMaterial.link);
-      if (!ok) {
-        showToast('Failed to update lecture name on server.', 'error');
+    setIsSavingMaterialEdit(true);
+    try {
+      if (targetType === 'Lectures') {
+        const ok = await updateLectureInSupabase(targetId, rawNewName, editingMaterial.link);
+        if (!ok) {
+          showToast('Failed to update lecture name on server.', 'error');
+          return;
+        }
+        setMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: rawNewName } : m)));
+        setRecentMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: rawNewName } : m)));
+        if (typeof window !== 'undefined') {
+          try {
+            const raw = localStorage.getItem('notehub_custom_lectures');
+            if (raw) {
+              const lecs = JSON.parse(raw);
+              localStorage.setItem(
+                'notehub_custom_lectures',
+                JSON.stringify(lecs.map((l: any) => (l.id === targetId ? { ...l, title: rawNewName } : l)))
+              );
+            }
+          } catch {}
+        }
+        showToast(`Lecture renamed to "${rawNewName}"`, 'success');
+        setEditingMaterial(null);
         return;
       }
-      setMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: rawNewName } : m)));
-      setRecentMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: rawNewName } : m)));
+
+      const isPdfDoc = isPdfFile(editingMaterial.fileName);
+      const dbTitle = isPdfDoc
+        ? rawNewName.replace(/\.pdf$/i, '')
+        : resolveDocumentFilename(rawNewName, editingMaterial.fileName);
+      const displayFileName = resolveDocumentFilename(dbTitle, editingMaterial.fileName);
+
+      try {
+        const creds = getSupabaseCredentials();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (creds.url && creds.key) {
+          headers['x-supabase-url'] = creds.url;
+          headers['x-supabase-key'] = creds.key;
+        }
+        const res = await fetch('/api/documents', {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({
+            id: targetId,
+            title: dbTitle,
+            type: targetType === 'PYQs' ? 'PYQ' : 'Notes',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.success) {
+          showToast(data?.error || 'Failed to rename document on server.', 'error');
+          return;
+        }
+      } catch {
+        showToast('Network error while renaming document on server.', 'error');
+        return;
+      }
+
+      setMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: displayFileName } : m)));
+      setRecentMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: displayFileName } : m)));
+
       if (typeof window !== 'undefined') {
         try {
-          const raw = localStorage.getItem('notehub_custom_lectures');
+          const raw = localStorage.getItem('notehub_custom_documents');
           if (raw) {
-            const lecs = JSON.parse(raw);
-            localStorage.setItem(
-              'notehub_custom_lectures',
-              JSON.stringify(lecs.map((l: any) => (l.id === targetId ? { ...l, title: rawNewName } : l)))
-            );
+            const docs: NoteDocument[] = JSON.parse(raw);
+            const updated = docs.map((d) => (d.id === targetId ? { ...d, title: dbTitle } : d));
+            localStorage.setItem('notehub_custom_documents', JSON.stringify(updated));
           }
         } catch {}
       }
-      showToast(`Lecture renamed to "${rawNewName}"`, 'success');
+
+      showToast(`Material renamed to "${displayFileName}"`, 'success');
       setEditingMaterial(null);
-      return;
+    } finally {
+      setIsSavingMaterialEdit(false);
     }
-
-    const isPdfDoc = isPdfFile(editingMaterial.fileName);
-    const dbTitle = isPdfDoc
-      ? rawNewName.replace(/\.pdf$/i, '')
-      : resolveDocumentFilename(rawNewName, editingMaterial.fileName);
-    const displayFileName = resolveDocumentFilename(dbTitle, editingMaterial.fileName);
-
-    try {
-      const creds = getSupabaseCredentials();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (creds.url && creds.key) {
-        headers['x-supabase-url'] = creds.url;
-        headers['x-supabase-key'] = creds.key;
-      }
-      const res = await fetch('/api/documents', {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify({
-          id: targetId,
-          title: dbTitle,
-          type: targetType === 'PYQs' ? 'PYQ' : 'Notes',
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success) {
-        showToast(data?.error || 'Failed to rename document on server.', 'error');
-        return;
-      }
-    } catch {
-      showToast('Network error while renaming document on server.', 'error');
-      return;
-    }
-
-    setMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: displayFileName } : m)));
-    setRecentMaterials((prev) => prev.map((m) => (m.id === targetId ? { ...m, fileName: displayFileName } : m)));
-
-    if (typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('notehub_custom_documents');
-        if (raw) {
-          const docs: NoteDocument[] = JSON.parse(raw);
-          const updated = docs.map((d) => (d.id === targetId ? { ...d, title: dbTitle } : d));
-          localStorage.setItem('notehub_custom_documents', JSON.stringify(updated));
-        }
-      } catch {}
-    }
-
-    showToast(`Material renamed to "${displayFileName}"`, 'success');
-    setEditingMaterial(null);
   };
 
   // =========================================================================
@@ -1874,7 +1881,7 @@ export default function AdminPage() {
 
   const handleAdminSaveSubjectEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingAdminSubject) return;
+    if (!editingAdminSubject || isSavingAdminSubjectEdit) return;
     const newTitle = editAdminSubjTitle.trim();
     const newCode = editAdminSubjCode.trim() || editingAdminSubject.code;
     if (!newTitle) {
@@ -1882,31 +1889,36 @@ export default function AdminPage() {
       return;
     }
 
-    const oldTitle = editingAdminSubject.title;
-    const ok = await updateSubjectInSupabase(subjYear, subjBranch, subjSemester, oldTitle, newTitle, newCode);
-    if (!ok) {
-      showToast('Failed to update subject on server database.', 'error');
-      return;
+    setIsSavingAdminSubjectEdit(true);
+    try {
+      const oldTitle = editingAdminSubject.title;
+      const ok = await updateSubjectInSupabase(subjYear, subjBranch, subjSemester, oldTitle, newTitle, newCode);
+      if (!ok) {
+        showToast('Failed to update subject on server database.', 'error');
+        return;
+      }
+
+      updateSubjectFor(subjYear, subjBranch, subjSemester, oldTitle, {
+        title: newTitle,
+        code: newCode
+      });
+
+      // Update materials list state in memory if subject was renamed
+      if (oldTitle !== newTitle) {
+        const renameMatch = (m: AdminMaterial) =>
+          m.year === subjYear && m.branch === subjBranch && m.semester === subjSemester && m.subject === oldTitle
+            ? { ...m, subject: newTitle }
+            : m;
+        setMaterials((prev) => prev.map(renameMatch));
+        setRecentMaterials((prev) => prev.map(renameMatch));
+      }
+
+      setEditingAdminSubject(null);
+      setAdminSubjectsVersion((v) => v + 1);
+      showToast(`✅ Subject updated to "${newTitle}" in Supabase & Coordinator portals!`, 'success');
+    } finally {
+      setIsSavingAdminSubjectEdit(false);
     }
-
-    updateSubjectFor(subjYear, subjBranch, subjSemester, oldTitle, {
-      title: newTitle,
-      code: newCode
-    });
-
-    // Update materials list state in memory if subject was renamed
-    if (oldTitle !== newTitle) {
-      const renameMatch = (m: AdminMaterial) =>
-        m.year === subjYear && m.branch === subjBranch && m.semester === subjSemester && m.subject === oldTitle
-          ? { ...m, subject: newTitle }
-          : m;
-      setMaterials((prev) => prev.map(renameMatch));
-      setRecentMaterials((prev) => prev.map(renameMatch));
-    }
-
-    setEditingAdminSubject(null);
-    setAdminSubjectsVersion((v) => v + 1);
-    showToast(`✅ Subject updated to "${newTitle}" in Supabase & Coordinator portals!`, 'success');
   };
 
   const handleAdminDeleteSubject = (title: string) => {
@@ -2125,11 +2137,6 @@ export default function AdminPage() {
     const finalFileName = resolveDocumentFilename(cleanTitle, selectedUploadFile?.name);
     const finalType: 'Notes' | 'PYQ' = uploadType === 'PYQ' ? 'PYQ' : 'Notes';
     const calculatedSize = selectedUploadFile ? formatFileSize(selectedUploadFile.size) : '';
-    const realPageCount =
-      selectedUploadFile && isPdfFile(selectedUploadFile.name, selectedUploadFile.type)
-        ? await extractPdfPageCount(selectedUploadFile)
-        : 0;
-
     const uploadStartedAt = Date.now();
     setIsUploadingMaterial(true);
     setAdminUploadProgress(
@@ -2138,13 +2145,17 @@ export default function AdminPage() {
             percent: 1,
             loadedBytes: 0,
             totalBytes: selectedUploadFile.size,
-            stageLabel: 'Starting upload...',
+            stageLabel: 'Preparing file...',
             startedAt: uploadStartedAt,
           }
         : null
     );
 
     try {
+      const realPageCount =
+        selectedUploadFile && isPdfFile(selectedUploadFile.name, selectedUploadFile.type)
+          ? await extractPdfPageCount(selectedUploadFile)
+          : 0;
       let uploadedFileUrl: string | undefined = undefined;
       let uploadedFilePath: string | undefined = undefined;
 
@@ -6840,8 +6851,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           MODAL: EDIT NOTE NAME
          ================================================================= */}
       {editingMaterial && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-150">
+          <div className="my-auto bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
             
             {/* Header */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -6941,16 +6952,18 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
+                  disabled={isSavingMaterialEdit}
                   onClick={() => setEditingMaterial(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#3b49df] hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                  disabled={isSavingMaterialEdit}
+                  className="px-5 py-2 rounded-xl bg-[#3b49df] hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                 >
-                  Save Name
+                  {isSavingMaterialEdit ? 'Saving...' : 'Save Name'}
                 </button>
               </div>
             </form>
@@ -6962,8 +6975,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           MODAL: ADD / EDIT COORDINATOR (With Password & Login Credentials)
          ================================================================= */}
       {isAddCoordOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-150">
+          <div className="my-auto bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
             
             {/* Header */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -7285,8 +7298,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           MODAL: EDIT SUBJECT (Syncs to Supabase & Coordinator Portals)
          ================================================================= */}
       {editingAdminSubject && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-150">
+          <div className="my-auto bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center space-x-2.5">
                 <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -7337,17 +7350,19 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               <div className="flex items-center justify-end space-x-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
+                  disabled={isSavingAdminSubjectEdit}
                   onClick={() => setEditingAdminSubject(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-[#3b49df] hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer flex items-center space-x-1.5"
+                  disabled={isSavingAdminSubjectEdit}
+                  className="px-5 py-2 rounded-xl bg-[#3b49df] hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer flex items-center space-x-1.5 disabled:opacity-60"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  <span>Save Changes</span>
+                  <span>{isSavingAdminSubjectEdit ? 'Saving...' : 'Save Changes'}</span>
                 </button>
               </div>
             </form>

@@ -191,9 +191,18 @@ function getSigningSecret(): string | null {
   const serverSecrets = [
     process.env.SUPABASE_SERVICE_ROLE_KEY || '',
     process.env.ADMIN_DEFAULT_PASSWORD || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL || process.env.GDRIVE_WEBHOOK_URL || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 || process.env.GDRIVE_WEBHOOK_URL_2 || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 || process.env.GDRIVE_WEBHOOK_URL_3 || '',
+    process.env.GOOGLE_DRIVE_WEBHOOK_URL ||
+      process.env.GDRIVE_WEBHOOK_URL ||
+      process.env.GOOGLE_DRIVE_1_WEBHOOK_URL ||
+      '',
+    process.env.GOOGLE_DRIVE_2_WEBHOOK_URL ||
+      process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 ||
+      process.env.GDRIVE_WEBHOOK_URL_2 ||
+      '',
+    process.env.GOOGLE_DRIVE_3_WEBHOOK_URL ||
+      process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 ||
+      process.env.GDRIVE_WEBHOOK_URL_3 ||
+      '',
     process.env.SUPABASE_URL || '',
   ].map((s) => s.trim());
 
@@ -397,15 +406,8 @@ export async function verifyActiveAdminSession(req: NextRequest): Promise<Sessio
 
     if (!data) return null;
 
-    if (data.active_session_id) {
-      if (!payload.jti || data.active_session_id !== payload.jti) {
-        return null;
-      }
-    } else if (data.updated_at && typeof payload.iat === 'number') {
-      const updatedSec = Math.floor(new Date(data.updated_at).getTime() / 1000);
-      if (Number.isFinite(updatedSec) && payload.iat < updatedSec - 2) {
-        return null;
-      }
+    if (!payload.jti || !data.active_session_id || data.active_session_id !== payload.jti) {
+      return null;
     }
 
     return payload;

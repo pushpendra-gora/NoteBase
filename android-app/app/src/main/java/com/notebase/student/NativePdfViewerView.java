@@ -94,6 +94,7 @@ public class NativePdfViewerView extends View {
 
     // High-res re-render debouncer after pinch settles
     private final Runnable settledRerenderRunnable = this::invalidate;
+    private final Runnable cachePressureRetryRunnable = this::invalidate;
 
     // Guards against stale callbacks when switching/closing documents
     private volatile long documentGeneration = 0L;
@@ -305,6 +306,10 @@ public class NativePdfViewerView extends View {
                 int[] widths = new int[count];
                 int[] heights = new int[count];
                 for (int i = 0; i < count; i++) {
+                    if (gen != documentGeneration || isViewDestroyed) {
+                        closeQuietly(rendererLock, renderer, pfd);
+                        return;
+                    }
                     PdfRenderer.Page page = renderer.openPage(i);
                     widths[i] = Math.max(1, page.getWidth());
                     heights[i] = Math.max(1, page.getHeight());
@@ -353,6 +358,7 @@ public class NativePdfViewerView extends View {
         documentGeneration++;
         mainHandler.removeCallbacks(hideHudRunnable);
         mainHandler.removeCallbacks(settledRerenderRunnable);
+        mainHandler.removeCallbacks(cachePressureRetryRunnable);
         scroller.forceFinished(true);
 
         final PdfRenderer rendererToClose = this.pdfRenderer;
@@ -409,14 +415,19 @@ public class NativePdfViewerView extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        if (w > 0 && w != lastLayoutWidth && pageCount > 0) {
-            if (oldw > 0 && w != oldw) {
-                inFlightKeys.clear();
-                bitmapCache.evictAll();
+        if (w > 0 && pageCount > 0) {
+            boolean widthChanged = w != lastLayoutWidth;
+            if (widthChanged) {
+                if (oldw > 0 && w != oldw) {
+                    inFlightKeys.clear();
+                    bitmapCache.evictAll();
+                }
+                recomputePageLayout(w);
             }
-            recomputePageLayout(w);
-            clampOffsets();
-            invalidate();
+            if (widthChanged || h != oldh) {
+                clampOffsets();
+                invalidate();
+            }
         }
     }
 
@@ -566,10 +577,18 @@ public class NativePdfViewerView extends View {
             // only request new high-res tiles after gesture settles (or if page has no bitmap at all)
             boolean cachePressured = (android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs) < 1500L;
             String desiredKey = i + "_" + desiredTier;
-            if (bmp == null && !cachePressured) {
-                requestPageRender(i, 1);
-            } else if (!isScaling && !cachePressured && bitmapCache.get(desiredKey) == null) {
-                requestPageRender(i, desiredTier);
+            if (bmp == null) {
+                if (!cachePressured) {
+                    requestPageRender(i, 1);
+                } else {
+                    scheduleCachePressureRetry();
+                }
+            } else if (!isScaling && bitmapCache.get(desiredKey) == null) {
+                if (!cachePressured) {
+                    requestPageRender(i, desiredTier);
+                } else {
+                    scheduleCachePressureRetry();
+                }
             }
         }
 
@@ -649,7 +668,11 @@ public class NativePdfViewerView extends View {
         try {
             renderExecutor.execute(() -> {
             if (gen != documentGeneration || pdfRenderer != renderer) {
-                mainHandler.post(() -> inFlightKeys.remove(key));
+                mainHandler.post(() -> {
+                    if (gen == documentGeneration) {
+                        inFlightKeys.remove(key);
+                    }
+                });
                 return;
             }
             Bitmap bmp = null;
@@ -683,7 +706,9 @@ public class NativePdfViewerView extends View {
 
             final Bitmap rendered = bmp;
             mainHandler.post(() -> {
-                inFlightKeys.remove(key);
+                if (gen == documentGeneration) {
+                    inFlightKeys.remove(key);
+                }
                 if (gen == documentGeneration && rendered != null && !rendered.isRecycled()) {
                     bitmapCache.put(key, rendered);
                     invalidate();
@@ -693,8 +718,17 @@ public class NativePdfViewerView extends View {
             });
         });
         } catch (java.util.concurrent.RejectedExecutionException e) {
-            inFlightKeys.remove(key);
+            if (gen == documentGeneration) {
+                inFlightKeys.remove(key);
+            }
         }
+    }
+
+    private void scheduleCachePressureRetry() {
+        long elapsed = android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs;
+        long delayMs = Math.max(50L, 1520L - elapsed);
+        mainHandler.removeCallbacks(cachePressureRetryRunnable);
+        mainHandler.postDelayed(cachePressureRetryRunnable, delayMs);
     }
 
     private void triggerHud() {

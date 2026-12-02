@@ -420,10 +420,22 @@ export async function POST(req: NextRequest) {
       if (session?.id) {
         const client = getSupabaseClient();
         if (client) {
-          const { error: logoutErr } = await client
+          const nowIso = new Date().toISOString();
+          let query = client
             .from('admin_credentials')
-            .update({ active_session_id: null })
+            .update({ active_session_id: null, updated_at: nowIso })
             .eq('id', session.id);
+          if (session.jti) {
+            query = query.eq('active_session_id', session.jti);
+          }
+          let { error: logoutErr } = await query;
+          if (logoutErr && isMissingSessionColumnError(logoutErr)) {
+            const fallbackRes = await client
+              .from('admin_credentials')
+              .update({ updated_at: nowIso })
+              .eq('id', session.id);
+            logoutErr = fallbackRes.error;
+          }
           if (logoutErr && !isMissingSessionColumnError(logoutErr) && !isMissingAdminTableError(logoutErr)) {
             console.warn('Admin logout DB revocation warning:', logoutErr.message);
           }

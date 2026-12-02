@@ -154,7 +154,12 @@ export function updateSubjectFor(
       if (raw) {
         const customDocs: NoteDocument[] = JSON.parse(raw);
         const docsUpdated = customDocs.map((d) =>
-          d.subject === oldTitle ? { ...d, subject: updatedSubj.title! } : d
+          d.year === year &&
+          d.branch === branch &&
+          d.semester === semester &&
+          d.subject === oldTitle
+            ? { ...d, subject: updatedSubj.title! }
+            : d
         );
         localStorage.setItem('notehub_custom_documents', JSON.stringify(docsUpdated));
       }

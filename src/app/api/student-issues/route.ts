@@ -113,7 +113,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid JSON request payload.' },
+        { status: 400 }
+      );
+    }
+    const body = parsed.body;
     const studentName = String(body?.student_name || '').trim();
     const year = String(body?.year || '').trim();
     const branch = String(body?.branch || '').trim();

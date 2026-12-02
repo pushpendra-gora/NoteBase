@@ -39,9 +39,18 @@ async function getEdgeSigningSecret(): Promise<string | null> {
   const serverSecrets = [
     process.env.SUPABASE_SERVICE_ROLE_KEY || '',
     process.env.ADMIN_DEFAULT_PASSWORD || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL || process.env.GDRIVE_WEBHOOK_URL || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 || process.env.GDRIVE_WEBHOOK_URL_2 || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 || process.env.GDRIVE_WEBHOOK_URL_3 || '',
+    process.env.GOOGLE_DRIVE_WEBHOOK_URL ||
+      process.env.GDRIVE_WEBHOOK_URL ||
+      process.env.GOOGLE_DRIVE_1_WEBHOOK_URL ||
+      '',
+    process.env.GOOGLE_DRIVE_2_WEBHOOK_URL ||
+      process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 ||
+      process.env.GDRIVE_WEBHOOK_URL_2 ||
+      '',
+    process.env.GOOGLE_DRIVE_3_WEBHOOK_URL ||
+      process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 ||
+      process.env.GDRIVE_WEBHOOK_URL_3 ||
+      '',
     process.env.SUPABASE_URL || '',
   ].map((s) => s.trim());
 
@@ -117,6 +126,9 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
   const supabaseKey = (
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_KEY ||
+    process.env.SUPABASE_KEY ||
     ''
   ).trim();
   if (!supabaseUrl || !supabaseKey) return false;

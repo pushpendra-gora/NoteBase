@@ -123,14 +123,18 @@ export async function DELETE(req: NextRequest) {
   if (session?.jti) {
     revokeSessionToken(session.jti, session.exp);
   }
-  if (session?.id) {
+  if (session?.id && session?.jti) {
     const client = getSupabaseClient();
     if (client) {
-      const { error: logoutErr } = await client
+      let { error: logoutErr } = await client
         .from('coordinators')
         .update({ active_session_id: null, session_expires_at: null })
-        .eq('id', session.id);
-      if (logoutErr && !isMissingSessionColumnError(logoutErr)) {
+        .eq('id', session.id)
+        .eq('active_session_id', session.jti);
+      if (logoutErr && isMissingSessionColumnError(logoutErr)) {
+        logoutErr = null;
+      }
+      if (logoutErr) {
         const errRes = NextResponse.json(
           { success: false, error: logoutErr.message },
           { status: 500, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }

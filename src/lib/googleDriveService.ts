@@ -373,6 +373,7 @@ export async function uploadPdfToGoogleDrive(
           action: 'finalize',
           fileId: uploadedDriveFileId,
           driveId: initData.driveUsedId || driveId || undefined,
+          uploadInitToken: initData.uploadInitToken || undefined,
         }),
       });
       const finData = await finRes.json().catch(() => ({}));

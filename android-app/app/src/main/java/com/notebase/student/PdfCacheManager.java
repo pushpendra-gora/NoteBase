@@ -247,23 +247,38 @@ public class PdfCacheManager {
             }
         };
 
-        downloadExecutor.execute(() -> {
-            try {
-                File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, fanoutCallback);
-                if (result != null && result.exists() && hasPdfHeader(result)) {
-                    evictIfExceedsCap();
-                    postSuccess(fanoutCallback, result, false);
-                } else {
-                    postFallback(fanoutCallback, "Remote response was not a direct PDF binary");
-                }
-            } catch (Exception e) {
-                postFallback(fanoutCallback, e.getMessage() != null ? e.getMessage() : "Download error");
-            } finally {
-                synchronized (pendingDownloads) {
-                    pendingDownloads.remove(docId);
-                }
+        if (downloadExecutor.isShutdown()) {
+            synchronized (pendingDownloads) {
+                pendingDownloads.remove(docId);
             }
-        });
+            postFallback(fanoutCallback, "Downloader shut down");
+            return;
+        }
+
+        try {
+            downloadExecutor.execute(() -> {
+                try {
+                    File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, fanoutCallback);
+                    if (result != null && result.exists() && hasPdfHeader(result)) {
+                        evictIfExceedsCap();
+                        postSuccess(fanoutCallback, result, false);
+                    } else {
+                        postFallback(fanoutCallback, "Remote response was not a direct PDF binary");
+                    }
+                } catch (Exception e) {
+                    postFallback(fanoutCallback, e.getMessage() != null ? e.getMessage() : "Download error");
+                } finally {
+                    synchronized (pendingDownloads) {
+                        pendingDownloads.remove(docId);
+                    }
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            synchronized (pendingDownloads) {
+                pendingDownloads.remove(docId);
+            }
+            postFallback(fanoutCallback, "Download executor unavailable");
+        }
     }
 
     private File downloadToCacheBlocking(String docId, String originalUrl, String primaryUrl, LoadCallback callback) {
@@ -511,6 +526,11 @@ public class PdfCacheManager {
             long len = f.length();
             if (f.delete()) {
                 totalBytes -= len;
+                File meta = new File(f.getParentFile(), f.getName().replaceFirst("\\.pdf$", ".meta"));
+                if (meta.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    meta.delete();
+                }
             }
         }
     }
@@ -538,7 +558,10 @@ public class PdfCacheManager {
 
             try (InputStream in = new FileInputStream(cached);
                  OutputStream out = resolver.openOutputStream(itemUri)) {
-                if (out == null) return false;
+                if (out == null) {
+                    resolver.delete(itemUri, null, null);
+                    return false;
+                }
                 byte[] buf = new byte[16 * 1024];
                 int n;
                 while ((n = in.read(buf)) != -1) {
@@ -585,7 +608,7 @@ public class PdfCacheManager {
             return false;
         }
 
-        String safeName = sanitizeDownloadFilename(desiredFileName);
+        String safeName = sanitizeDownloadFilename(desiredFileName, mimeType);
         String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
                 ? mimeType.split(";")[0].trim()
                 : "application/octet-stream";
@@ -601,7 +624,10 @@ public class PdfCacheManager {
             if (itemUri == null) return false;
 
             try (OutputStream out = resolver.openOutputStream(itemUri)) {
-                if (out == null) return false;
+                if (out == null) {
+                    resolver.delete(itemUri, null, null);
+                    return false;
+                }
                 out.write(data);
                 out.flush();
             } catch (IOException e) {
@@ -632,6 +658,10 @@ public class PdfCacheManager {
     }
 
     public static String sanitizeDownloadFilename(String rawName) {
+        return sanitizeDownloadFilename(rawName, null);
+    }
+
+    public static String sanitizeDownloadFilename(String rawName, String mimeType) {
         String name = (rawName == null || rawName.trim().isEmpty()) ? "NoteBase_Document.pdf" : rawName.trim();
         name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
         String lower = name.toLowerCase(Locale.US);
@@ -645,9 +675,25 @@ public class PdfCacheManager {
                 || lower.endsWith(".htm")
                 || lower.endsWith(".apk");
         if (!hasKnownExt) {
-            name = name + ".pdf";
+            String ext = inferExtensionFromMime(mimeType);
+            if (lower.endsWith(".bin") && name.length() > 4) {
+                name = name.substring(0, name.length() - 4);
+            }
+            name = name + ext;
         }
         return name;
+    }
+
+    private static String inferExtensionFromMime(String mimeType) {
+        if (mimeType == null) return ".pdf";
+        String m = mimeType.split(";")[0].trim().toLowerCase(Locale.US);
+        if ("image/png".equals(m)) return ".png";
+        if ("image/jpeg".equals(m) || "image/jpg".equals(m)) return ".jpg";
+        if ("image/webp".equals(m)) return ".webp";
+        if ("image/gif".equals(m)) return ".gif";
+        if ("text/html".equals(m)) return ".html";
+        if ("application/vnd.android.package-archive".equals(m)) return ".apk";
+        return ".pdf";
     }
 
     /**
@@ -662,7 +708,13 @@ public class PdfCacheManager {
         }
         String driveId = extractGoogleDriveFileId(rawUrl);
 
-        downloadExecutor.execute(() -> {
+        if (downloadExecutor.isShutdown()) {
+            mainHandler.post(() -> callback.onError("Download executor unavailable"));
+            return;
+        }
+
+        try {
+            downloadExecutor.execute(() -> {
             String[] candidates = driveId != null
                     ? new String[]{
                             resolvedUrl,
@@ -772,6 +824,9 @@ public class PdfCacheManager {
             }
             mainHandler.post(() -> callback.onError("Direct Google Drive asset fetch failed"));
         });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            mainHandler.post(() -> callback.onError("Download executor unavailable"));
+        }
     }
 
     public void shutdown() {

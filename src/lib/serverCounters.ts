@@ -89,7 +89,7 @@ function isValidSnapshot(raw: any): raw is MaterialCountsSnapshot {
 export async function recomputeAndSaveMaterialCounts(
   client: SupabaseClient,
   adminId?: string
-): Promise<{ snapshot: MaterialCountsSnapshot; columnMissing: boolean; error?: string }> {
+): Promise<{ snapshot: MaterialCountsSnapshot; columnMissing: boolean; savedToColumn: boolean; error?: string }> {
   const targetRow = await resolveTargetAdminRow(client, adminId);
   const targetAdminId = targetRow.id;
 
@@ -108,7 +108,16 @@ export async function recomputeAndSaveMaterialCounts(
       ]),
     ]);
 
-  const coreError = notesTotal.error || pyqsTotal.error || coordsTotal.error;
+  const yearError = yearResults.find((r) => r.error)?.error;
+  const coreError =
+    notesTotal.error ||
+    pyqsTotal.error ||
+    lecsTotal.error ||
+    coordsTotal.error ||
+    openIssuesTotal.error ||
+    openStudentIssuesTotal.error ||
+    yearError;
+
   const notes = notesTotal.count ?? 0;
   const pyqs = pyqsTotal.count ?? 0;
   const lectures = lecsTotal.count ?? 0;
@@ -139,7 +148,17 @@ export async function recomputeAndSaveMaterialCounts(
     updatedAt: new Date().toISOString(),
   };
 
+  if (coreError) {
+    return {
+      snapshot,
+      columnMissing: false,
+      savedToColumn: false,
+      error: coreError.message,
+    };
+  }
+
   let columnMissing = false;
+  let savedToColumn = false;
   try {
     const { error: saveErr } = await client
       .from('admin_credentials')
@@ -150,6 +169,8 @@ export async function recomputeAndSaveMaterialCounts(
       if (msg.includes('material_counts') || saveErr.code === '42703' || saveErr.code === 'PGRST204') {
         columnMissing = true;
       }
+    } else {
+      savedToColumn = true;
     }
   } catch {
     columnMissing = true;
@@ -158,7 +179,7 @@ export async function recomputeAndSaveMaterialCounts(
   return {
     snapshot,
     columnMissing,
-    error: coreError ? coreError.message : undefined,
+    savedToColumn,
   };
 }
 
@@ -194,7 +215,7 @@ export async function readMaterialCounts(
   const computed = await recomputeAndSaveMaterialCounts(client, adminId);
   return {
     snapshot: computed.snapshot,
-    fromCounterColumn: !computed.columnMissing,
+    fromCounterColumn: !computed.columnMissing && computed.savedToColumn,
     columnMissing: computed.columnMissing,
     error: computed.error,
   };
@@ -295,7 +316,11 @@ export async function adjustMaterialCounts(
         }
         const { data: casRows, error: casErr } = await updateQuery.select('id');
         if (casErr) {
-          return;
+          const msg = String(casErr.message || '').toLowerCase();
+          if (msg.includes('material_counts') || casErr.code === '42703' || casErr.code === 'PGRST204') {
+            return;
+          }
+          break;
         }
         if (Array.isArray(casRows) && casRows.length > 0) {
           return;

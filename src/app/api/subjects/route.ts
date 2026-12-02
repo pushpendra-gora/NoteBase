@@ -211,6 +211,25 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
     }
 
+    if (oldTitle !== newTitle) {
+      const { data: duplicateRows } = await client
+        .from('subjects')
+        .select('id')
+        .eq('year', year)
+        .eq('branch', branch)
+        .eq('semester', semester)
+        .eq('title', newTitle)
+        .neq('id', existingSubj.id)
+        .limit(1);
+
+      if (duplicateRows && duplicateRows.length > 0) {
+        return NextResponse.json(
+          { success: false, error: `Subject "${newTitle}" already exists for ${year} / ${branch} / ${semester}.` },
+          { status: 409 }
+        );
+      }
+    }
+
     const { data: updatedRows, error } = await client
       .from('subjects')
       .update({ title: newTitle, code: newCode })
@@ -286,16 +305,20 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
     }
 
-    const { error } = await client
+    const { data: deletedRows, error } = await client
       .from('subjects')
       .delete()
       .eq('year', year)
       .eq('branch', branch)
       .eq('semester', semester)
-      .eq('title', title);
+      .eq('title', title)
+      .select('id');
 
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+    if (!deletedRows || deletedRows.length === 0) {
+      return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
     }
 
     return NextResponse.json({ success: true });

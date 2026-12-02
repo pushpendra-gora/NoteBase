@@ -51,7 +51,7 @@ export async function GET(req: NextRequest) {
       if (semester && semester !== 'All') q = q.eq('semester', semester);
       if (subject && subject !== 'All') q = q.eq('subject', subject);
       if (search) {
-        const clean = search.replace(/[%_,().:*\\]/g, ' ').replace(/\s+/g, ' ').trim();
+        const clean = search.replace(/[%_,().:*\\"]/g, ' ').replace(/\s+/g, ' ').trim();
         if (clean) {
           q = q.or(`title.ilike.%${clean}%,subject.ilike.%${clean}%,owner.ilike.%${clean}%`);
         }

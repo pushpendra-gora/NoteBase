@@ -325,17 +325,19 @@ function ResultsContent() {
       const savedSubjs = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
       if (savedSubjs) {
         const parsed = JSON.parse(savedSubjs);
-        if (Array.isArray(parsed)) setCloudSubjects(parsed);
+        setCloudSubjects(Array.isArray(parsed) ? parsed : []);
+      } else {
+        setCloudSubjects([]);
       }
       const savedActive = localStorage.getItem(`notebase_active_subj_${year}_${branch}_${semester}`);
-      if (savedActive) setSelectedSubject(savedActive);
+      setSelectedSubject(savedActive || '');
 
       if (type === 'Lectures') {
         const rawLecs = localStorage.getItem('notehub_custom_lectures');
+        const grouped: Record<string, LectureItem[]> = {};
         if (rawLecs) {
           const parsedLecs: any[] = JSON.parse(rawLecs);
           if (Array.isArray(parsedLecs)) {
-            const grouped: Record<string, LectureItem[]> = {};
             for (const item of parsedLecs) {
               if (item && item.year === year && item.branch === branch && item.semester === semester && item.subject) {
                 if (!grouped[item.subject]) grouped[item.subject] = [];
@@ -350,9 +352,9 @@ function ResultsContent() {
                 });
               }
             }
-            setSubjectLecturesCache(grouped);
           }
         }
+        setSubjectLecturesCache(grouped);
       } else if (type) {
         const docsKey = `notebase_docs_${year}_${branch}_${semester}_${type}`;
         const initial: Record<string, NoteDocument[]> = {};
@@ -370,7 +372,7 @@ function ResultsContent() {
             }
           }
         }
-        if (Object.keys(initial).length > 0) setSubjectDocsCache(initial);
+        setSubjectDocsCache(initial);
       }
     } catch {}
   }, [year, branch, semester, type]);
@@ -384,7 +386,7 @@ function ResultsContent() {
     }
 
     const local = getSubjectsFor(year, branch, semester);
-    let hasCached = cloudSubjects.length > 0 || (local && local.length > 0);
+    let hasCached = Boolean(local && local.length > 0);
     if (!hasCached && typeof window !== 'undefined') {
       try {
         hasCached = Boolean(localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`));
@@ -392,6 +394,8 @@ function ResultsContent() {
     }
     if (!hasCached) {
       setIsLoadingSubjects(true);
+    } else {
+      setIsLoadingSubjects(false);
     }
 
     if (isOffline) {
@@ -970,6 +974,9 @@ function ResultsContent() {
             if (saved) {
               setDownloadSuccess(true);
               setTimeout(() => setDownloadSuccess(false), 2500);
+              return;
+            }
+            if ((bridge as any).needsStoragePermission?.()) {
               return;
             }
           } catch {}
