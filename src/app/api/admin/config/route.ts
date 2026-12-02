@@ -79,6 +79,18 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const action = String(body?.action || '').trim();
     const state = await loadMultiDriveState(client, adminSession.id);
+    const targetAdminRowId = state.resolvedAdminRowId;
+
+    if (!targetAdminRowId) {
+      return NextResponse.json(
+        {
+          success: false,
+          error:
+            'Admin credentials row not found in Supabase. Please sign out, sign back in, or run supabase-schema.sql.',
+        },
+        { status: 404 }
+      );
+    }
 
     // 1. Switch which Drive receives all new uploads
     if (action === 'set-active') {
@@ -91,13 +103,14 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const { error } = await client
+      const { data: updatedRows, error } = await client
         .from('admin_credentials')
         .update({
           active_drive_id: target.id,
           updated_at: new Date().toISOString(),
         })
-        .eq('id', adminSession.id || 'admin');
+        .eq('id', targetAdminRowId)
+        .select('id');
 
       if (error) {
         if (isMissingMultiDriveColumnError(error)) {
@@ -111,6 +124,12 @@ export async function POST(req: NextRequest) {
           );
         }
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      }
+      if (!updatedRows || updatedRows.length === 0) {
+        return NextResponse.json(
+          { success: false, error: 'Could not update active drive in admin_credentials.' },
+          { status: 404 }
+        );
       }
 
       return NextResponse.json({
@@ -172,10 +191,11 @@ export async function POST(req: NextRequest) {
         updatePayload.active_drive_id = newId;
       }
 
-      const { error } = await client
+      const { data: updatedRows, error } = await client
         .from('admin_credentials')
         .update(updatePayload)
-        .eq('id', adminSession.id || 'admin');
+        .eq('id', targetAdminRowId)
+        .select('id');
 
       if (error) {
         if (isMissingMultiDriveColumnError(error)) {
@@ -189,6 +209,12 @@ export async function POST(req: NextRequest) {
           );
         }
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      }
+      if (!updatedRows || updatedRows.length === 0) {
+        return NextResponse.json(
+          { success: false, error: 'Could not save new drive to admin_credentials.' },
+          { status: 404 }
+        );
       }
 
       return NextResponse.json({
@@ -238,13 +264,20 @@ export async function POST(req: NextRequest) {
         updatePayload.gdrive_folder_id = null;
       }
 
-      const { error } = await client
+      const { data: updatedRows, error } = await client
         .from('admin_credentials')
         .update(updatePayload)
-        .eq('id', adminSession.id || 'admin');
+        .eq('id', targetAdminRowId)
+        .select('id');
 
       if (error) {
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      }
+      if (!updatedRows || updatedRows.length === 0) {
+        return NextResponse.json(
+          { success: false, error: 'Could not update drives in admin_credentials.' },
+          { status: 404 }
+        );
       }
 
       return NextResponse.json({

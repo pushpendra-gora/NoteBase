@@ -7,11 +7,11 @@ export const metadata: Metadata = {
   description: 'Instant access to verified handwritten notes, PYQs, and lectures on NoteBase.',
   icons: {
     icon: [
-      { url: '/favicon.ico?v=3', sizes: 'any' },
-      { url: '/icon.png?v=3', type: 'image/png' },
+      { url: '/favicon.ico?v=4', sizes: 'any' },
+      { url: '/icon.png?v=4', type: 'image/png' },
     ],
-    shortcut: '/favicon.ico?v=3',
-    apple: '/icon.png?v=3',
+    shortcut: '/favicon.ico?v=4',
+    apple: '/icon.png?v=4',
   },
 };
 
@@ -32,9 +32,9 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
-        <link rel="icon" href="/favicon.ico?v=3" sizes="any" />
-        <link rel="icon" href="/icon.png?v=3" type="image/png" />
-        <link rel="apple-touch-icon" href="/icon.png?v=3" />
+        <link rel="icon" href="/favicon.ico?v=4" sizes="any" />
+        <link rel="icon" href="/icon.png?v=4" type="image/png" />
+        <link rel="apple-touch-icon" href="/icon.png?v=4" />
       </head>
       <body className="min-h-screen bg-slate-50 text-slate-800 antialiased selection:bg-slate-200">
         <ServiceWorkerRegistrar />

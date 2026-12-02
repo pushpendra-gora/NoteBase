@@ -23,6 +23,7 @@ export interface MultiDriveState {
   activeDriveId: string | null;
   nextEnvSlotNumber: number;
   schemaNeedsMigration: boolean;
+  resolvedAdminRowId: string | null;
 }
 
 export function extractGoogleDriveFileId(rawUrl?: string | null): string | null {
@@ -146,12 +147,13 @@ export async function loadMultiDriveState(
   const drives: ServerDriveEntry[] = [...envDrives];
   let activeDriveId: string | null = null;
   let schemaNeedsMigration = false;
+  let resolvedAdminRowId: string | null = null;
 
   if (client) {
     try {
       const { data, error } = await queryAdminDriveRow(
         client,
-        'active_drive_id, gdrive_drives, gdrive_webhook, gdrive_folder_id',
+        'id, active_drive_id, gdrive_drives, gdrive_webhook, gdrive_folder_id',
         targetAdminId
       );
 
@@ -163,9 +165,12 @@ export async function loadMultiDriveState(
         // Fallback read of legacy columns only
         const legacy = await queryAdminDriveRow(
           client,
-          'gdrive_webhook, gdrive_folder_id',
+          'id, gdrive_webhook, gdrive_folder_id',
           targetAdminId
         );
+        if (legacy.data?.id) {
+          resolvedAdminRowId = String(legacy.data.id);
+        }
         const legacyUrl = normalizeValidWebhook(legacy.data?.gdrive_webhook);
         if (legacyUrl && !drives.some((d) => d.id === 'drive_1' || d.webhookUrl === legacyUrl)) {
           drives.unshift({
@@ -177,6 +182,9 @@ export async function loadMultiDriveState(
           });
         }
       } else if (data) {
+        if (data.id) {
+          resolvedAdminRowId = String(data.id);
+        }
         if (typeof data.active_drive_id === 'string' && data.active_drive_id.trim()) {
           activeDriveId = data.active_drive_id.trim();
         }
@@ -224,6 +232,7 @@ export async function loadMultiDriveState(
     activeDriveId: activeDrive?.id || null,
     nextEnvSlotNumber: Math.max(maxSlotNumber + 1, drives.length + 1),
     schemaNeedsMigration,
+    resolvedAdminRowId,
   };
 }
 
