@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import {
@@ -8,11 +9,14 @@ import {
   getClientIp,
   hashPassword,
   isLoginRateLimited,
+  isMissingSessionColumnError,
   isSafeCredentialInput,
   recordFailedLoginAttempt,
   resetLoginRateLimit,
   revokeSessionToken,
+  safeReadJsonBody,
   timingSafeEqualString,
+  verifyActiveAdminSession,
   verifyPassword,
 } from '@/lib/serverAuth';
 
@@ -124,11 +128,11 @@ async function getAdminServerCredentials(targetId?: string): Promise<{ id: strin
  */
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid request payload.' }, { status: 400 });
     }
-    const { action, id, newId, password, currentPassword, newPassword } = body;
+    const { action, id, newId, password, currentPassword, newPassword } = parsed.body;
 
     // 1. ACTION: LOGIN
     if (action === 'login') {
@@ -179,6 +183,18 @@ export async function POST(req: NextRequest) {
 
       resetLoginRateLimit(ipKey);
 
+      const newSessionJti = crypto.randomBytes(16).toString('hex');
+      const client = getSupabaseClient();
+      if (client) {
+        const { error: sessErr } = await client
+          .from('admin_credentials')
+          .update({ active_session_id: newSessionJti })
+          .eq('id', creds.id);
+        if (sessErr && !isMissingSessionColumnError(sessErr) && !isMissingAdminTableError(sessErr)) {
+          return NextResponse.json({ success: false, error: sessErr.message }, { status: 500 });
+        }
+      }
+
       // Login success: Set signed secure session cookie
       const response = NextResponse.json({
         success: true,
@@ -187,7 +203,7 @@ export async function POST(req: NextRequest) {
 
       response.cookies.set({
         name: ADMIN_COOKIE_NAME,
-        value: createSignedSessionToken('admin', { id: creds.id }),
+        value: createSignedSessionToken('admin', { id: creds.id, jti: newSessionJti }),
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
@@ -200,7 +216,7 @@ export async function POST(req: NextRequest) {
 
     // 2. ACTION: UPDATE PROFILE / CHANGE ADMIN ID & PASSWORD (Requires active verified admin session)
     if (action === 'change-password' || action === 'update-profile') {
-      const session = getAdminSession(req);
+      const session = await verifyActiveAdminSession(req);
       if (!session) {
         return NextResponse.json(
           { success: false, error: 'Unauthorized. Please sign in as Admin first.' },
@@ -218,7 +234,7 @@ export async function POST(req: NextRequest) {
       const cleanNewId = typeof newId === 'string' ? newId.trim() : '';
       const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
 
-      if (typeof newId === 'string' && (!isSafeCredentialInput(newId, 64) || cleanNewId.length < 3)) {
+      if (cleanNewId.length > 0 && (!isSafeCredentialInput(newId, 64) || cleanNewId.length < 3)) {
         return NextResponse.json(
           { success: false, error: 'Admin ID must be between 3 and 64 characters.' },
           { status: 400 }
@@ -292,30 +308,57 @@ export async function POST(req: NextRequest) {
 
       const hashedNewPassword = isPassChanging ? hashPassword(cleanNewPassword) : null;
       const nowIso = new Date().toISOString();
+      const rotatedJti = crypto.randomBytes(16).toString('hex');
 
       let dbError: any = null;
       let affectedRowCount = 0;
       if (existingRow) {
-        const updatePayload: Record<string, any> = { updated_at: nowIso };
+        const updatePayload: Record<string, any> = {
+          updated_at: nowIso,
+          active_session_id: rotatedJti,
+        };
         if (isIdChanging) updatePayload.id = targetId;
         if (hashedNewPassword) updatePayload.password = hashedNewPassword;
 
-        const { data: updatedRows, error: updateErr } = await client
+        let { data: updatedRows, error: updateErr } = await client
           .from('admin_credentials')
           .update(updatePayload)
           .eq('id', creds.id)
           .select('id');
+
+        if (updateErr && isMissingSessionColumnError(updateErr)) {
+          const { active_session_id: _omitSid, ...fallbackPayload } = updatePayload;
+          const fallbackRes = await client
+            .from('admin_credentials')
+            .update(fallbackPayload)
+            .eq('id', creds.id)
+            .select('id');
+          updatedRows = fallbackRes.data;
+          updateErr = fallbackRes.error;
+        }
         dbError = updateErr;
         affectedRowCount = Array.isArray(updatedRows) ? updatedRows.length : 0;
       } else {
-        const { data: insertedRows, error: insertErr } = await client
+        const insertPayload: Record<string, any> = {
+          id: targetId,
+          password: hashedNewPassword || creds.password,
+          updated_at: nowIso,
+          active_session_id: rotatedJti,
+        };
+        let { data: insertedRows, error: insertErr } = await client
           .from('admin_credentials')
-          .insert({
-            id: targetId,
-            password: hashedNewPassword || creds.password,
-            updated_at: nowIso,
-          })
+          .insert(insertPayload)
           .select('id');
+
+        if (insertErr && isMissingSessionColumnError(insertErr)) {
+          const { active_session_id: _omitSid, ...fallbackInsert } = insertPayload;
+          const fallbackRes = await client
+            .from('admin_credentials')
+            .insert(fallbackInsert)
+            .select('id');
+          insertedRows = fallbackRes.data;
+          insertErr = fallbackRes.error;
+        }
         dbError = insertErr;
         affectedRowCount = Array.isArray(insertedRows) ? insertedRows.length : 0;
       }
@@ -357,7 +400,7 @@ export async function POST(req: NextRequest) {
 
       response.cookies.set({
         name: ADMIN_COOKIE_NAME,
-        value: createSignedSessionToken('admin', { id: targetId }),
+        value: createSignedSessionToken('admin', { id: targetId, jti: rotatedJti }),
         httpOnly: true,
         secure: process.env.NODE_ENV === 'production',
         sameSite: 'lax',
@@ -373,6 +416,18 @@ export async function POST(req: NextRequest) {
       const session = getAdminSession(req);
       if (session?.jti) {
         revokeSessionToken(session.jti, session.exp);
+      }
+      if (session?.id) {
+        const client = getSupabaseClient();
+        if (client) {
+          const { error: logoutErr } = await client
+            .from('admin_credentials')
+            .update({ active_session_id: null })
+            .eq('id', session.id);
+          if (logoutErr && !isMissingSessionColumnError(logoutErr) && !isMissingAdminTableError(logoutErr)) {
+            console.warn('Admin logout DB revocation warning:', logoutErr.message);
+          }
+        }
       }
       const response = NextResponse.json({ success: true });
       response.cookies.delete(ADMIN_COOKIE_NAME);
@@ -393,10 +448,12 @@ export async function POST(req: NextRequest) {
  * GET handler to check session status (also ensures any legacy plaintext admin password in DB is upgraded to scrypt$)
  */
 export async function GET(req: NextRequest) {
-  const session = getAdminSession(req);
+  const session = await verifyActiveAdminSession(req);
   if (session) {
     const creds = await getAdminServerCredentials(session.id).catch(() => null);
     return NextResponse.json({ authenticated: true, adminId: creds?.id || session.id });
   }
-  return NextResponse.json({ authenticated: false });
+  const res = NextResponse.json({ authenticated: false });
+  res.cookies.delete(ADMIN_COOKIE_NAME);
+  return res;
 }

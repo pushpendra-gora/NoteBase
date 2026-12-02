@@ -72,7 +72,11 @@ function isValidSnapshot(raw: any): raw is MaterialCountsSnapshot {
       typeof raw === 'object' &&
       typeof raw.notes === 'number' &&
       typeof raw.pyqs === 'number' &&
+      typeof raw.lectures === 'number' &&
       typeof raw.totalFiles === 'number' &&
+      typeof raw.coordinators === 'number' &&
+      typeof raw.openIssues === 'number' &&
+      typeof raw.openStudentIssues === 'number' &&
       raw.years &&
       typeof raw.years === 'object'
   );
@@ -221,68 +225,85 @@ export async function adjustMaterialCounts(
 
   const run = async () => {
     try {
-      const targetRow = await resolveTargetAdminRow(client, adminId);
-      const targetAdminId = targetRow.id;
+      const MAX_RETRIES = 3;
+      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        const targetRow = await resolveTargetAdminRow(client, adminId);
+        const targetAdminId = targetRow.id;
 
-      if (targetRow.error) {
-        return;
-      }
+        if (targetRow.error) {
+          return;
+        }
 
-      if (!isValidSnapshot(targetRow.material_counts)) {
-        await recomputeAndSaveMaterialCounts(client, targetAdminId);
-        return;
-      }
+        if (!isValidSnapshot(targetRow.material_counts)) {
+          await recomputeAndSaveMaterialCounts(client, targetAdminId);
+          return;
+        }
 
-      const curr = targetRow.material_counts;
-      const notes = Math.max(0, (curr.notes || 0) + (delta.notes || 0));
-      const pyqs = Math.max(0, (curr.pyqs || 0) + (delta.pyqs || 0));
-      const lectures = Math.max(0, (curr.lectures || 0) + (delta.lectures || 0));
-      const coordinators = Math.max(0, (curr.coordinators || 0) + (delta.coordinators || 0));
-      const openIssues = Math.max(0, (curr.openIssues || 0) + (delta.openIssues || 0));
-      const openStudentIssues = Math.max(0, (curr.openStudentIssues || 0) + (delta.openStudentIssues || 0));
+        const curr = targetRow.material_counts;
+        const notes = Math.max(0, (curr.notes || 0) + (delta.notes || 0));
+        const pyqs = Math.max(0, (curr.pyqs || 0) + (delta.pyqs || 0));
+        const lectures = Math.max(0, (curr.lectures || 0) + (delta.lectures || 0));
+        const coordinators = Math.max(0, (curr.coordinators || 0) + (delta.coordinators || 0));
+        const openIssues = Math.max(0, (curr.openIssues || 0) + (delta.openIssues || 0));
+        const openStudentIssues = Math.max(0, (curr.openStudentIssues || 0) + (delta.openStudentIssues || 0));
 
-      const years: MaterialCountsSnapshot['years'] = {
-        '1st Year': curr.years?.['1st Year'] || 0,
-        '2nd Year': curr.years?.['2nd Year'] || 0,
-        '3rd Year': curr.years?.['3rd Year'] || 0,
-        '4th Year': curr.years?.['4th Year'] || 0,
-      };
+        const years: MaterialCountsSnapshot['years'] = {
+          '1st Year': curr.years?.['1st Year'] || 0,
+          '2nd Year': curr.years?.['2nd Year'] || 0,
+          '3rd Year': curr.years?.['3rd Year'] || 0,
+          '4th Year': curr.years?.['4th Year'] || 0,
+        };
 
-      const bucket = normalizeYearBucket(delta.year);
-      if (bucket && delta.yearDelta) {
-        years[bucket] = Math.max(0, years[bucket] + delta.yearDelta);
-      }
+        const bucket = normalizeYearBucket(delta.year);
+        if (bucket && delta.yearDelta) {
+          years[bucket] = Math.max(0, years[bucket] + delta.yearDelta);
+        }
 
-      const prevBucket = normalizeYearBucket(delta.prevYear);
-      if (prevBucket && delta.prevYearDelta) {
-        years[prevBucket] = Math.max(0, years[prevBucket] + delta.prevYearDelta);
-      }
+        const prevBucket = normalizeYearBucket(delta.prevYear);
+        if (prevBucket && delta.prevYearDelta) {
+          years[prevBucket] = Math.max(0, years[prevBucket] + delta.prevYearDelta);
+        }
 
-      if (Array.isArray(delta.yearAdjustments)) {
-        for (const adj of delta.yearAdjustments) {
-          const b = normalizeYearBucket(adj.year);
-          if (b && adj.delta) {
-            years[b] = Math.max(0, years[b] + adj.delta);
+        if (Array.isArray(delta.yearAdjustments)) {
+          for (const adj of delta.yearAdjustments) {
+            const b = normalizeYearBucket(adj.year);
+            if (b && adj.delta) {
+              years[b] = Math.max(0, years[b] + adj.delta);
+            }
           }
+        }
+
+        const updated: MaterialCountsSnapshot = {
+          notes,
+          pyqs,
+          lectures,
+          totalFiles: notes + pyqs + lectures,
+          coordinators,
+          openIssues,
+          openStudentIssues,
+          years,
+          updatedAt: new Date().toISOString(),
+        };
+
+        // Optimistic compare-and-swap via updatedAt so concurrent serverless writes never drop deltas
+        let updateQuery = client
+          .from('admin_credentials')
+          .update({ material_counts: updated })
+          .eq('id', targetAdminId);
+        if (curr.updatedAt) {
+          updateQuery = updateQuery.eq('material_counts->>updatedAt', curr.updatedAt);
+        }
+        const { data: casRows, error: casErr } = await updateQuery.select('id');
+        if (casErr) {
+          return;
+        }
+        if (Array.isArray(casRows) && casRows.length > 0) {
+          return;
         }
       }
 
-      const updated: MaterialCountsSnapshot = {
-        notes,
-        pyqs,
-        lectures,
-        totalFiles: notes + pyqs + lectures,
-        coordinators,
-        openIssues,
-        openStudentIssues,
-        years,
-        updatedAt: new Date().toISOString(),
-      };
-
-      await client
-        .from('admin_credentials')
-        .update({ material_counts: updated })
-        .eq('id', targetAdminId);
+      // If concurrent contention exhausted retries, recompute exact totals from DB
+      await recomputeAndSaveMaterialCounts(client, adminId);
     } catch {
       // Non-fatal counter update
     }

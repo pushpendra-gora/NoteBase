@@ -2,8 +2,9 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
   createSignedSessionToken,
-  getAdminSession,
   isValidGoogleScriptUrl,
+  safeReadJsonBody,
+  verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
   verifySignedSessionToken,
 } from '@/lib/serverAuth';
@@ -40,7 +41,7 @@ function isOldScriptError(text: string): boolean {
 
 export async function POST(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json(
@@ -49,19 +50,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
-    const { action, scriptUrl, driveId, fileName, mimeType, fileSize, folderId, fileId, origin } = body || {};
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const { action, scriptUrl, driveId, fileName, mimeType, fileSize, folderId, fileId, origin } = parsed.body;
 
     const client = getSupabaseClient();
     const multiState = await loadMultiDriveState(client);
 
-    // Pick targeted Drive if Admin is testing a specific slot; otherwise use the Admin-selected Active Drive
+    // For finalize (both Admin & Coordinator), honor server-registered driveId so mid-upload drive switches never break permissions
+    const canPickRegisteredDrive = Boolean(driveId && (adminSession || action === 'finalize'));
     const selectedDrive =
-      adminSession && driveId
-        ? multiState.drives.find((d) => d.id === String(driveId).trim()) || null
+      canPickRegisteredDrive
+        ? multiState.drives.find((d) => d.id === String(driveId).trim()) || multiState.activeDrive
         : multiState.activeDrive;
 
-    if (adminSession && driveId && !selectedDrive) {
+    if (adminSession && driveId && !multiState.drives.some((d) => d.id === String(driveId).trim())) {
       return NextResponse.json(
         { success: false, error: 'Selected Google Drive slot is not configured on the server.' },
         { status: 404 }
@@ -302,7 +307,7 @@ export async function GET() {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json(

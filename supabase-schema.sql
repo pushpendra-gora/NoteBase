@@ -162,6 +162,7 @@ alter table public.admin_credentials add column if not exists gdrive_folder_id t
 alter table public.admin_credentials add column if not exists active_drive_id text;
 alter table public.admin_credentials add column if not exists gdrive_drives jsonb default '[]'::jsonb;
 alter table public.admin_credentials add column if not exists material_counts jsonb;
+alter table public.admin_credentials add column if not exists active_session_id text;
 
 -- Seed initial admin with scrypt-hashed default password strictly if table is empty (so customized Admin IDs are never duplicated)
 insert into public.admin_credentials (id, password)

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession } from '@/lib/serverAuth';
+import { safeReadJsonBody, verifyActiveAdminSession } from '@/lib/serverAuth';
 import {
   loadMultiDriveState,
   normalizeValidWebhook,
@@ -25,7 +25,7 @@ function isMissingMultiDriveColumnError(error: any): boolean {
  * Admin-only: Returns safe multi-drive summary (NEVER exposes secret webhook URLs or Folder IDs).
  */
 export async function GET(req: NextRequest) {
-  const adminSession = getAdminSession(req);
+  const adminSession = await verifyActiveAdminSession(req);
   if (!adminSession) {
     return NextResponse.json(
       { success: false, error: 'Unauthorized. Admin sign-in required.' },
@@ -59,7 +59,7 @@ export async function GET(req: NextRequest) {
  * Admin-only: Switch active upload drive, add a new drive to server vault, or remove a DB drive.
  */
 export async function POST(req: NextRequest) {
-  const adminSession = getAdminSession(req);
+  const adminSession = await verifyActiveAdminSession(req);
   if (!adminSession) {
     return NextResponse.json(
       { success: false, error: 'Unauthorized. Admin sign-in required.' },
@@ -76,7 +76,11 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const body = await req.json();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
     const action = String(body?.action || '').trim();
     const state = await loadMultiDriveState(client, adminSession.id);
     const targetAdminRowId = state.resolvedAdminRowId;
@@ -271,6 +275,16 @@ export async function POST(req: NextRequest) {
         .select('id');
 
       if (error) {
+        if (isMissingMultiDriveColumnError(error)) {
+          return NextResponse.json(
+            {
+              success: false,
+              schemaNeedsMigration: true,
+              error: 'Run the Multi-Drive SQL update in Supabase SQL Editor first to remove custom drives.',
+            },
+            { status: 400 }
+          );
+        }
         return NextResponse.json({ success: false, error: error.message }, { status: 500 });
       }
       if (!updatedRows || updatedRows.length === 0) {

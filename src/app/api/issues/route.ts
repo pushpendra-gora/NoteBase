@@ -1,13 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, verifyActiveCoordinatorSession, verifyActiveStaffSession } from '@/lib/serverAuth';
+import {
+  safeReadJsonBody,
+  verifyActiveAdminSession,
+  verifyActiveCoordinatorSession,
+  verifyActiveStaffSession,
+} from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin
     ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
@@ -32,7 +36,7 @@ function isMissingIssuesTableError(error: any): boolean {
 export async function GET(req: NextRequest) {
   try {
     const portalHint = new URL(req.url).searchParams.get('portal');
-    const adminSession = portalHint === 'coordinator' ? null : getAdminSession(req);
+    const adminSession = portalHint === 'coordinator' ? null : await verifyActiveAdminSession(req);
     const coordSession =
       portalHint === 'admin'
         ? null
@@ -46,7 +50,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -117,7 +121,11 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
     const portalHint =
       typeof body?.portal === 'string'
         ? body.portal
@@ -126,7 +134,7 @@ export async function POST(req: NextRequest) {
       portalHint === 'coordinator'
         ? await verifyActiveCoordinatorSession(req)
         : portalHint === 'admin'
-        ? getAdminSession(req)
+        ? await verifyActiveAdminSession(req)
         : await verifyActiveStaffSession(req);
     if (!staff) {
       return NextResponse.json(
@@ -135,8 +143,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const subject = String(body?.subject || '').trim();
-    const description = String(body?.description || '').trim();
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
 
     if (!subject) {
       return NextResponse.json(
@@ -151,7 +159,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, staff.role === 'admin');
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -230,24 +238,28 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can resolve or update issues.' },
         { status: 401 }
       );
     }
 
-    const body = await req.json();
-    const id = String(body?.id || '').trim();
-    const status = body?.status === 'Resolved' ? 'Resolved' : body?.status === 'Open' ? 'Open' : null;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const status = body.status === 'Resolved' ? 'Resolved' : body.status === 'Open' ? 'Open' : null;
     const adminReply =
-      typeof body?.admin_reply === 'string' ? body.admin_reply.trim() || null : undefined;
+      typeof body.admin_reply === 'string' ? body.admin_reply.trim() || null : undefined;
 
     if (!id) {
       return NextResponse.json({ success: false, error: 'Issue ID is required.' }, { status: 400 });
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -255,22 +267,41 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const { data: existingIssue } = status
-      ? await client.from('coordinator_issues').select('status').eq('id', id).limit(1).maybeSingle()
-      : { data: null };
+    const { data: existingIssue, error: lookupErr } = await client
+      .from('coordinator_issues')
+      .select('id, status')
+      .eq('id', id)
+      .limit(1)
+      .maybeSingle();
 
+    if (lookupErr) {
+      if (isMissingIssuesTableError(lookupErr)) {
+        return NextResponse.json(
+          { success: false, tableMissing: true, error: 'Table coordinator_issues is missing.' },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json({ success: false, error: lookupErr.message }, { status: 500 });
+    }
+    if (!existingIssue) {
+      return NextResponse.json({ success: false, error: 'Issue not found.' }, { status: 404 });
+    }
+
+    const isStatusTransition = Boolean(status && existingIssue.status !== status);
     const updatePayload: Record<string, any> = {
       updated_at: new Date().toISOString(),
     };
     if (status) updatePayload.status = status;
     if (adminReply !== undefined) updatePayload.admin_reply = adminReply;
 
-    const { data, error } = await client
+    let query = client
       .from('coordinator_issues')
       .update(updatePayload)
-      .eq('id', id)
-      .select()
-      .single();
+      .eq('id', id);
+    if (isStatusTransition) {
+      query = query.eq('status', existingIssue.status);
+    }
+    const { data: updatedRows, error } = await query.select();
 
     if (error) {
       if (isMissingIssuesTableError(error)) {
@@ -282,13 +313,27 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    if (status && existingIssue && existingIssue.status !== status) {
+    if (!updatedRows || updatedRows.length === 0) {
+      // Another concurrent call already transitioned status; fetch latest row without double-updating counter
+      const { data: currentRow } = await client
+        .from('coordinator_issues')
+        .select('*')
+        .eq('id', id)
+        .limit(1)
+        .maybeSingle();
+      if (!currentRow) {
+        return NextResponse.json({ success: false, error: 'Issue not found.' }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, issue: currentRow });
+    }
+
+    if (isStatusTransition && status) {
       await adjustMaterialCounts(client, {
         openIssues: status === 'Resolved' ? -1 : 1,
       });
     }
 
-    return NextResponse.json({ success: true, issue: data });
+    return NextResponse.json({ success: true, issue: updatedRows[0] });
   } catch (err: any) {
     console.error('API /api/issues PATCH error:', err);
     return NextResponse.json(
@@ -304,7 +349,7 @@ export async function PATCH(req: NextRequest) {
  */
 export async function DELETE(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can delete issues.' },
         { status: 401 }
@@ -322,7 +367,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },

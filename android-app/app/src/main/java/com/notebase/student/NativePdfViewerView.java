@@ -64,8 +64,9 @@ public class NativePdfViewerView extends View {
     private final float pageGapPx;
 
     // Document metadata owned on UI thread once loaded
-    private ParcelFileDescriptor fileDescriptor;
-    private PdfRenderer pdfRenderer;
+    private final Object rendererLock = new Object();
+    private volatile ParcelFileDescriptor fileDescriptor;
+    private volatile PdfRenderer pdfRenderer;
     private int pageCount = 0;
     private int[] pageNaturalWidths = new int[0];
     private int[] pageNaturalHeights = new int[0];
@@ -95,9 +96,10 @@ public class NativePdfViewerView extends View {
     private final Runnable settledRerenderRunnable = this::invalidate;
 
     // Guards against stale callbacks when switching/closing documents
-    private long documentGeneration = 0L;
+    private volatile long documentGeneration = 0L;
     private volatile boolean isViewDestroyed = false;
     private boolean touchMoved = false;
+    private volatile long lastCacheEvictionMs = 0L;
 
     public NativePdfViewerView(Context context) {
         super(context);
@@ -113,6 +115,13 @@ public class NativePdfViewerView extends View {
             @Override
             protected int sizeOf(String key, Bitmap bitmap) {
                 return Math.max(1, bitmap.getByteCount() / 1024);
+            }
+
+            @Override
+            protected void entryRemoved(boolean evicted, String key, Bitmap oldValue, Bitmap newValue) {
+                if (evicted) {
+                    lastCacheEvictionMs = android.os.SystemClock.uptimeMillis();
+                }
             }
         };
 
@@ -325,7 +334,7 @@ public class NativePdfViewerView extends View {
                     if (listener != null) listener.onOpened(count);
                 });
             } catch (Exception e) {
-                closeQuietly(renderer, pfd);
+                closeQuietly(rendererLock, renderer, pfd);
                 mainHandler.post(() -> {
                     if (gen == documentGeneration && listener != null) {
                         listener.onOpenFailed(e.getMessage() != null ? e.getMessage() : "Unable to parse PDF");
@@ -370,31 +379,31 @@ public class NativePdfViewerView extends View {
     }
 
     public void destroy() {
-        isViewDestroyed = true;
         closeDocumentInternal(false);
-        renderExecutor.shutdownNow();
+        isViewDestroyed = true;
+        renderExecutor.shutdown();
     }
 
     private void closeQuietlyOnExecutor(PdfRenderer r, ParcelFileDescriptor pfd) {
         if (r == null && pfd == null) return;
-        if (isViewDestroyed || renderExecutor.isShutdown()) {
-            closeQuietly(r, pfd);
-            return;
+        if (!renderExecutor.isShutdown()) {
+            try {
+                renderExecutor.execute(() -> closeQuietly(rendererLock, r, pfd));
+                return;
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {}
         }
-        try {
-            renderExecutor.execute(() -> closeQuietly(r, pfd));
-        } catch (java.util.concurrent.RejectedExecutionException e) {
-            closeQuietly(r, pfd);
-        }
+        new Thread(() -> closeQuietly(rendererLock, r, pfd), "pdf-close").start();
     }
 
-    private static void closeQuietly(PdfRenderer r, ParcelFileDescriptor pfd) {
-        try {
-            if (r != null) r.close();
-        } catch (Exception ignored) {}
-        try {
-            if (pfd != null) pfd.close();
-        } catch (Exception ignored) {}
+    private static void closeQuietly(Object lock, PdfRenderer r, ParcelFileDescriptor pfd) {
+        synchronized (lock) {
+            try {
+                if (r != null) r.close();
+            } catch (Exception ignored) {}
+            try {
+                if (pfd != null) pfd.close();
+            } catch (Exception ignored) {}
+        }
     }
 
     @Override
@@ -555,16 +564,19 @@ public class NativePdfViewerView extends View {
 
             // While actively pinching, reuse cached bitmaps for 60fps zero-flicker scaling;
             // only request new high-res tiles after gesture settles (or if page has no bitmap at all)
+            boolean cachePressured = (android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs) < 1500L;
             String desiredKey = i + "_" + desiredTier;
-            if (bmp == null) {
+            if (bmp == null && !cachePressured) {
                 requestPageRender(i, 1);
-            } else if (!isScaling && bitmapCache.get(desiredKey) == null) {
+            } else if (!isScaling && !cachePressured && bitmapCache.get(desiredKey) == null) {
                 requestPageRender(i, desiredTier);
             }
         }
 
-        // Pre-render 1 upcoming page cleanly only at base zoom and when cache has headroom
-        if (!isScaling && desiredTier == 1 && firstVisiblePage > 0 && firstVisiblePage < pageCount) {
+        // Pre-render 1 upcoming page cleanly only at base zoom and when cache has ample headroom
+        boolean cacheHeadroomOk = bitmapCache.size() < (bitmapCache.maxSize() * 3) / 4
+                && (android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs) >= 1500L;
+        if (!isScaling && desiredTier == 1 && cacheHeadroomOk && firstVisiblePage > 0 && firstVisiblePage < pageCount) {
             String nextKey = firstVisiblePage + "_1";
             if (bitmapCache.get(nextKey) == null) {
                 requestPageRender(firstVisiblePage, 1);
@@ -643,11 +655,17 @@ public class NativePdfViewerView extends View {
             Bitmap bmp = null;
             PdfRenderer.Page page = null;
             try {
-                // PdfRenderer strictly requires ARGB_8888 (RGB_565 throws IllegalArgumentException)
-                bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
-                bmp.eraseColor(Color.WHITE);
-                page = renderer.openPage(pageIndex);
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                synchronized (rendererLock) {
+                    if (gen != documentGeneration || pdfRenderer != renderer || isViewDestroyed) {
+                        bmp = null;
+                    } else {
+                        // PdfRenderer strictly requires ARGB_8888 (RGB_565 throws IllegalArgumentException)
+                        bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
+                        bmp.eraseColor(Color.WHITE);
+                        page = renderer.openPage(pageIndex);
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    }
+                }
             } catch (Throwable t) {
                 if (bmp != null && !bmp.isRecycled()) {
                     bmp.recycle();
@@ -655,9 +673,11 @@ public class NativePdfViewerView extends View {
                 bmp = null;
             } finally {
                 if (page != null) {
-                    try {
-                        page.close();
-                    } catch (Exception ignored) {}
+                    synchronized (rendererLock) {
+                        try {
+                            page.close();
+                        } catch (Exception ignored) {}
+                    }
                 }
             }
 

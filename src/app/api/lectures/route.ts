@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
+import { safeReadJsonBody, verifyActiveAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin
     ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
@@ -32,7 +31,8 @@ export async function GET(req: NextRequest) {
     const limit = limitParam ? Math.min(100, Math.max(1, parseInt(limitParam, 10) || 20)) : null;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
 
-    const client = resolveClient(req);
+    const isAdmin = Boolean(await verifyActiveAdminSession(req));
+    const client = resolveClient(req, isAdmin);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -86,21 +86,26 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
     }
 
-    const body = await req.json();
-    const id = String(body?.id || `lec-${Date.now()}`).trim();
-    const title = String(body?.title || '').trim();
-    const subject = String(body?.subject || '').trim();
-    const semester = String(body?.semester || '').trim();
-    const year = String(body?.year || '').trim();
-    const branch = String(body?.branch || '').trim();
-    const date = String(body?.date || new Date().toISOString().split('T')[0]).trim();
-    const rawLink = body?.link ? String(body.link).trim() : '';
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
+    const rawId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '';
+    const id = rawId || `lec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+    const semester = typeof body.semester === 'string' ? body.semester.trim() : '';
+    const year = typeof body.year === 'string' ? body.year.trim() : '';
+    const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
+    const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : new Date().toISOString().split('T')[0];
+    const rawLink = typeof body.link === 'string' ? body.link.trim() : '';
 
     if (!title || !subject || !semester || !year || !branch) {
       return NextResponse.json(
@@ -126,17 +131,31 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
     }
 
     const { data: existingLec } = await client
       .from('lectures')
-      .select('id, year')
+      .select('id, year, branch, created_at')
       .eq('id', id)
       .limit(1)
       .maybeSingle();
+
+    if (!adminSession && coordSession && existingLec) {
+      if (
+        existingLec.year !== coordSession.year ||
+        !coordSession.branch ||
+        !existingLec.branch ||
+        !isBranchMatch(existingLec.branch, coordSession.branch)
+      ) {
+        return NextResponse.json(
+          { success: false, error: 'Forbidden. You cannot overwrite lectures belonging to another Year & Branch.' },
+          { status: 403 }
+        );
+      }
+    }
 
     const { error } = await client.from('lectures').upsert({
       id,
@@ -147,7 +166,7 @@ export async function POST(req: NextRequest) {
       branch,
       link: safeLink,
       date,
-      created_at: new Date().toISOString(),
+      created_at: existingLec?.created_at || new Date().toISOString(),
     });
 
     if (error) {
@@ -180,16 +199,20 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
     }
 
-    const body = await req.json();
-    const id = String(body?.id || '').trim();
-    const title = String(body?.title || '').trim();
-    const rawLink = body?.link !== undefined ? String(body.link || '').trim() : undefined;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const rawLink = body.link === null ? '' : typeof body.link === 'string' ? body.link.trim() : undefined;
 
     if (!id || !title) {
       return NextResponse.json({ success: false, error: 'Lecture ID and Title are required.' }, { status: 400 });
@@ -203,7 +226,7 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
     }
@@ -232,9 +255,12 @@ export async function PATCH(req: NextRequest) {
     const updatePayload: Record<string, any> = { title };
     if (rawLink !== undefined) updatePayload.link = safeLink;
 
-    const { error } = await client.from('lectures').update(updatePayload).eq('id', id);
+    const { data: updatedRows, error } = await client.from('lectures').update(updatePayload).eq('id', id).select('id');
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+    if (!updatedRows || updatedRows.length === 0) {
+      return NextResponse.json({ success: false, error: 'Lecture not found.' }, { status: 404 });
     }
 
     return NextResponse.json({ success: true });
@@ -252,7 +278,7 @@ export async function PATCH(req: NextRequest) {
  */
 export async function DELETE(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
@@ -264,19 +290,19 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Lecture ID is required.' }, { status: 400 });
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
     }
 
-    const { data: existingRow } = await client
-      .from('lectures')
-      .select('year, branch')
-      .eq('id', id)
-      .limit(1)
-      .maybeSingle();
-
     if (!adminSession && coordSession) {
+      const { data: existingRow } = await client
+        .from('lectures')
+        .select('year, branch')
+        .eq('id', id)
+        .limit(1)
+        .maybeSingle();
+
       if (
         !existingRow ||
         existingRow.year !== coordSession.year ||
@@ -290,16 +316,20 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    const { error } = await client.from('lectures').delete().eq('id', id);
+    let delQuery = client.from('lectures').delete().eq('id', id);
+    if (!adminSession && coordSession?.year) {
+      delQuery = delQuery.eq('year', coordSession.year);
+    }
+    const { data: deletedRows, error } = await delQuery.select('id, year');
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    if (existingRow) {
+    if (deletedRows && deletedRows.length > 0) {
       await adjustMaterialCounts(client, {
-        lectures: -1,
-        year: existingRow.year || null,
-        yearDelta: -1,
+        lectures: -deletedRows.length,
+        year: deletedRows[0]?.year || null,
+        yearDelta: -deletedRows.length,
       });
     }
 

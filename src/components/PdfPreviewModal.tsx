@@ -809,9 +809,18 @@ export default function PdfPreviewModal({
 
                   {!usingDriveIframeFallbackForImage && (
                     <div
-                      onTouchStart={handlePdfTouchStart}
-                      onTouchMove={handlePdfTouchMove}
-                      onTouchEnd={handlePdfTouchEnd}
+                      onTouchStart={(e) => {
+                        e.stopPropagation();
+                        handlePdfTouchStart(e);
+                      }}
+                      onTouchMove={(e) => {
+                        e.stopPropagation();
+                        handlePdfTouchMove(e);
+                      }}
+                      onTouchEnd={(e) => {
+                        e.stopPropagation();
+                        handlePdfTouchEnd(e);
+                      }}
                       className={`absolute inset-0 z-20 cursor-grab active:cursor-grabbing ${
                         zoomLevel <= 100 ? 'pointer-events-none' : ''
                       }`}
@@ -872,9 +881,18 @@ export default function PdfPreviewModal({
 
                   {/* Web Pinch/Pan Overlay */}
                   <div
-                    onTouchStart={handlePdfTouchStart}
-                    onTouchMove={handlePdfTouchMove}
-                    onTouchEnd={handlePdfTouchEnd}
+                    onTouchStart={(e) => {
+                      e.stopPropagation();
+                      handlePdfTouchStart(e);
+                    }}
+                    onTouchMove={(e) => {
+                      e.stopPropagation();
+                      handlePdfTouchMove(e);
+                    }}
+                    onTouchEnd={(e) => {
+                      e.stopPropagation();
+                      handlePdfTouchEnd(e);
+                    }}
                     className={`absolute inset-0 z-20 cursor-grab active:cursor-grabbing ${
                       zoomLevel <= 100 ? 'pointer-events-none' : ''
                     }`}

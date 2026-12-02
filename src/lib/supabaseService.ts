@@ -163,12 +163,34 @@ export async function fetchAllDocumentsFromSupabase(): Promise<NoteDocument[]> {
  * Inserts or updates a document in its dedicated Supabase table (`notes` or `pyqs`).
  */
 export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boolean> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch('/api/documents', {
+        method: 'POST',
+        headers: getClientApiHeaders(true),
+        body: JSON.stringify(doc),
+      });
+      const json = await res.json();
+      return Boolean(res.ok && json?.success);
+    } catch {
+      return false;
+    }
+  }
+
   const client = getSupabaseClient();
   if (!client) return false;
 
-  const targetTable = doc.type === 'PYQ' ? 'pyqs' : 'notes';
+  const isPyq = doc.type === 'PYQ' || (doc.type as string) === 'PYQs';
+  const targetTable = isPyq ? 'pyqs' : 'notes';
 
   try {
+    const { data: existingDoc } = await client
+      .from(targetTable)
+      .select('id, year')
+      .eq('id', doc.id)
+      .limit(1)
+      .maybeSingle();
+
     const { error } = await client.from(targetTable).upsert({
       id: doc.id,
       title: doc.title,
@@ -182,12 +204,29 @@ export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boole
       owner: doc.owner,
       file_url: doc.file_url,
       file_path: doc.file_path,
-      created_at: new Date().toISOString()
+      created_at: new Date().toISOString(),
     });
 
     if (error) {
       console.error(`Error inserting into ${targetTable}:`, error.message);
       return false;
+    }
+
+    const { adjustMaterialCounts } = await import('./serverCounters');
+    if (!existingDoc) {
+      await adjustMaterialCounts(client, {
+        notes: targetTable === 'notes' ? 1 : 0,
+        pyqs: targetTable === 'pyqs' ? 1 : 0,
+        year: doc.year,
+        yearDelta: 1,
+      });
+    } else if (existingDoc.year !== doc.year) {
+      await adjustMaterialCounts(client, {
+        prevYear: existingDoc.year,
+        prevYearDelta: -1,
+        year: doc.year,
+        yearDelta: 1,
+      });
     }
     return true;
   } catch (err) {
@@ -204,25 +243,58 @@ export async function deleteDocumentFromSupabase(
   _filePath?: string,
   docType?: 'Notes' | 'PYQ'
 ): Promise<boolean> {
+  if (typeof window !== 'undefined') {
+    try {
+      const q = new URLSearchParams({ id });
+      if (docType) q.set('type', docType);
+      const res = await fetch(`/api/documents?${q.toString()}`, {
+        method: 'DELETE',
+        headers: getClientApiHeaders(),
+      });
+      const json = await res.json();
+      return Boolean(res.ok && json?.success);
+    } catch {
+      return false;
+    }
+  }
+
   const client = getSupabaseClient();
   if (!client) return false;
 
   try {
+    let deletedNotesRows: Array<{ id: string; year?: string | null }> = [];
+    let deletedPyqsRows: Array<{ id: string; year?: string | null }> = [];
+
     if (docType === 'Notes') {
-      const { error } = await client.from('notes').delete().eq('id', id);
-      return !error;
-    }
-    if (docType === 'PYQ') {
-      const { error } = await client.from('pyqs').delete().eq('id', id);
-      return !error;
+      const { data, error } = await client.from('notes').delete().eq('id', id).select('id, year');
+      if (error) return false;
+      deletedNotesRows = data || [];
+    } else if (docType === 'PYQ') {
+      const { data, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
+      if (error) return false;
+      deletedPyqsRows = data || [];
+    } else {
+      const [resNotes, resPyqs] = await Promise.all([
+        client.from('notes').delete().eq('id', id).select('id, year'),
+        client.from('pyqs').delete().eq('id', id).select('id, year'),
+      ]);
+      if (resNotes.error || resPyqs.error) return false;
+      deletedNotesRows = resNotes.data || [];
+      deletedPyqsRows = resPyqs.data || [];
     }
 
-    // If type not specified, clean up from both tables
-    const [resNotes, resPyqs] = await Promise.all([
-      client.from('notes').delete().eq('id', id),
-      client.from('pyqs').delete().eq('id', id)
-    ]);
-    return !resNotes.error && !resPyqs.error;
+    if (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0) {
+      const { adjustMaterialCounts } = await import('./serverCounters');
+      await adjustMaterialCounts(client, {
+        notes: -deletedNotesRows.length,
+        pyqs: -deletedPyqsRows.length,
+        yearAdjustments: [
+          ...deletedNotesRows.map((r) => ({ year: r.year || null, delta: -1 })),
+          ...deletedPyqsRows.map((r) => ({ year: r.year || null, delta: -1 })),
+        ],
+      });
+    }
+    return true;
   } catch (err) {
     console.error('Failed to delete document from Supabase:', err);
     return false;
@@ -589,14 +661,21 @@ export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Pro
   if (!client) return false;
 
   try {
+    const rawPass = (coord.password || '').trim();
+    const { hashPassword } = await import('./serverAuth');
+    const hashedPassword = rawPass
+      ? rawPass.startsWith('scrypt$')
+        ? rawPass
+        : hashPassword(rawPass)
+      : '';
     const { error } = await client.from('coordinators').upsert({
       id: coord.id,
       name: coord.name,
       branch: coord.branch,
       year: coord.year,
-      password: coord.password || '',
+      password: hashedPassword,
       initials: coord.initials || '',
-      status: coord.status || 'Active'
+      status: coord.status || 'Active',
     });
     return !error;
   } catch {
@@ -634,7 +713,9 @@ export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Pro
       status: coord.status || 'Active',
     };
     if (coord.password && coord.password.trim()) {
-      updateData.password = coord.password.trim();
+      const cleanPass = coord.password.trim();
+      const { hashPassword } = await import('./serverAuth');
+      updateData.password = cleanPass.startsWith('scrypt$') ? cleanPass : hashPassword(cleanPass);
     }
     const { error } = await client
       .from('coordinators')

@@ -24,8 +24,10 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -66,7 +68,7 @@ public class PdfCacheManager {
     private final File cacheDir;
     private final ExecutorService downloadExecutor;
     private final Handler mainHandler;
-    private final ConcurrentHashMap<String, Boolean> activeDownloads = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<LoadCallback>> pendingDownloads = new ConcurrentHashMap<>();
 
     public PdfCacheManager(Context context) {
         this.appContext = context.getApplicationContext();
@@ -75,7 +77,7 @@ public class PdfCacheManager {
             //noinspection ResultOfMethodCallIgnored
             this.cacheDir.mkdirs();
         }
-        this.downloadExecutor = Executors.newFixedThreadPool(2);
+        this.downloadExecutor = Executors.newFixedThreadPool(4);
         this.mainHandler = new Handler(Looper.getMainLooper());
     }
 
@@ -204,41 +206,62 @@ public class PdfCacheManager {
             return;
         }
 
-        if (activeDownloads.putIfAbsent(docId, Boolean.TRUE) != null) {
-            // Poll briefly or wait on executor behind existing download
-            downloadExecutor.execute(() -> {
-                int attempts = 0;
-                while (activeDownloads.containsKey(docId) && attempts < 60) {
-                    try {
-                        Thread.sleep(200);
-                    } catch (InterruptedException ignored) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                    attempts++;
-                }
-                if (isCached(docId)) {
-                    postSuccess(callback, getCachedFile(docId), true);
-                } else {
-                    postFallback(callback, "Concurrent PDF download did not finish");
-                }
-            });
+        List<LoadCallback> listeners;
+        boolean shouldStart = false;
+        synchronized (pendingDownloads) {
+            listeners = pendingDownloads.get(docId);
+            if (listeners == null) {
+                listeners = new CopyOnWriteArrayList<>();
+                pendingDownloads.put(docId, listeners);
+                shouldStart = true;
+            }
+            if (callback != null) {
+                listeners.add(callback);
+            }
+        }
+        if (!shouldStart) {
             return;
         }
 
+        final List<LoadCallback> docListeners = listeners;
+        LoadCallback fanoutCallback = new LoadCallback() {
+            @Override
+            public void onProgress(int percent) {
+                for (LoadCallback cb : docListeners) {
+                    cb.onProgress(percent);
+                }
+            }
+
+            @Override
+            public void onSuccess(File pdfFile, boolean fromCache) {
+                for (LoadCallback cb : docListeners) {
+                    cb.onSuccess(pdfFile, fromCache);
+                }
+            }
+
+            @Override
+            public void onFallbackToWeb(String reason) {
+                for (LoadCallback cb : docListeners) {
+                    cb.onFallbackToWeb(reason);
+                }
+            }
+        };
+
         downloadExecutor.execute(() -> {
             try {
-                File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, callback);
+                File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, fanoutCallback);
                 if (result != null && result.exists() && hasPdfHeader(result)) {
                     evictIfExceedsCap();
-                    postSuccess(callback, result, false);
+                    postSuccess(fanoutCallback, result, false);
                 } else {
-                    postFallback(callback, "Remote response was not a direct PDF binary");
+                    postFallback(fanoutCallback, "Remote response was not a direct PDF binary");
                 }
             } catch (Exception e) {
-                postFallback(callback, e.getMessage() != null ? e.getMessage() : "Download error");
+                postFallback(fanoutCallback, e.getMessage() != null ? e.getMessage() : "Download error");
             } finally {
-                activeDownloads.remove(docId);
+                synchronized (pendingDownloads) {
+                    pendingDownloads.remove(docId);
+                }
             }
         });
     }
@@ -310,10 +333,15 @@ public class PdfCacheManager {
                 String contentType = conn.getContentType();
                 long contentLength = conn.getContentLengthLong();
 
-                // Read first chunk to inspect whether server returned PDF or Google Drive virus-scan HTML confirm form
+                // Read enough initial bytes to inspect PDF header reliably even if TLS fragments small reads
                 try (InputStream rawIn = new BufferedInputStream(conn.getInputStream())) {
                     byte[] headerBuf = new byte[4096];
-                    int firstRead = rawIn.read(headerBuf);
+                    int firstRead = 0;
+                    while (firstRead < 64) {
+                        int nRead = rawIn.read(headerBuf, firstRead, headerBuf.length - firstRead);
+                        if (nRead == -1) break;
+                        firstRead += nRead;
+                    }
                     if (firstRead <= 0) {
                         return false;
                     }
@@ -442,6 +470,18 @@ public class PdfCacheManager {
             }
         }
         return false;
+    }
+
+    private static boolean startsWithHtmlTag(byte[] buffer) {
+        if (buffer == null || buffer.length == 0) return false;
+        int idx = 0;
+        int maxScan = Math.min(buffer.length, 64);
+        while (idx < maxScan && (buffer[idx] == ' ' || buffer[idx] == '\t' || buffer[idx] == '\r' || buffer[idx] == '\n')) {
+            idx++;
+        }
+        if (idx >= maxScan) return false;
+        String head = new String(buffer, idx, Math.min(buffer.length - idx, 16), StandardCharsets.US_ASCII).toLowerCase(Locale.US);
+        return head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<head") || head.startsWith("<title");
     }
 
     public static boolean hasPdfHeader(File file) {
@@ -690,9 +730,15 @@ public class PdfCacheManager {
                                 return;
                             }
                             byte[] bytes = out.toByteArray();
-                            if (driveId != null && bytes.length > 0 && contentType != null && contentType.contains("html")) {
+                            final String finalMime = contentType != null ? contentType.split(";")[0].trim() : "application/octet-stream";
+                            String lowerMime = finalMime.toLowerCase(Locale.US);
+                            String lowerRaw = rawUrl.toLowerCase(Locale.US);
+                            boolean expectsImage = lowerRaw.contains(".png") || lowerRaw.contains(".jpg") || lowerRaw.contains(".jpeg") || lowerRaw.contains(".webp") || lowerRaw.contains(".gif");
+                            boolean looksLikeHtml = lowerMime.contains("html") || startsWithHtmlTag(bytes);
+
+                            if (looksLikeHtml) {
                                 String htmlPreview = new String(bytes, StandardCharsets.UTF_8);
-                                if (htmlPreview.contains("drive.google.com/uc") || htmlPreview.contains("confirm=")) {
+                                if (driveId != null && (htmlPreview.contains("drive.google.com/uc") || htmlPreview.contains("confirm="))) {
                                     String confirmUrl = extractDriveConfirmUrl(htmlPreview, driveId);
                                     if (confirmUrl != null && !confirmUrl.equals(currentUrl)) {
                                         conn.disconnect();
@@ -701,9 +747,18 @@ public class PdfCacheManager {
                                         continue;
                                     }
                                 }
+                                boolean isDriveInterstitialOrAuth = expectsImage
+                                        || htmlPreview.contains("accounts.google.com")
+                                        || htmlPreview.contains("ServiceLogin")
+                                        || htmlPreview.contains("Sign in - Google Accounts")
+                                        || htmlPreview.contains("Virus scan warning")
+                                        || htmlPreview.contains("drive.google.com/uc")
+                                        || htmlPreview.contains("Quota exceeded");
+                                if (isDriveInterstitialOrAuth) {
+                                    break;
+                                }
                             }
                             if (bytes.length > 0) {
-                                final String finalMime = contentType != null ? contentType.split(";")[0].trim() : "application/octet-stream";
                                 mainHandler.post(() -> callback.onSuccess(bytes, finalMime));
                                 return;
                             }

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
+import { safeReadJsonBody, verifyActiveAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer } from '@/lib/serverDrive';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
@@ -8,8 +8,7 @@ import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin
     ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
@@ -37,7 +36,8 @@ export async function GET(req: NextRequest) {
     const limit = limitParam ? Math.min(50, Math.max(1, parseInt(limitParam, 10) || 5)) : null;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
 
-    const client = resolveClient(req);
+    const isAdmin = Boolean(await verifyActiveAdminSession(req));
+    const client = resolveClient(req, isAdmin);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Database service is unreachable on the server.' },
@@ -174,7 +174,7 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json(
@@ -183,12 +183,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
-    const { id, title, subject, code, year, branch, semester, type, pages, size, owner, file_url, file_path } = body;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const { id, title, subject, code, year, branch, semester, type, pages, size, owner, file_url, file_path } = parsed.body;
 
-    if (!title || !subject || !year || !branch || !semester) {
+    if (
+      typeof title !== 'string' || !title.trim() ||
+      typeof subject !== 'string' || !subject.trim() ||
+      typeof year !== 'string' || !year.trim() ||
+      typeof branch !== 'string' || !branch.trim() ||
+      typeof semester !== 'string' || !semester.trim()
+    ) {
       return NextResponse.json(
-        { success: false, error: 'Title, Subject, Year, Branch, and Semester are required.' },
+        { success: false, error: 'Valid Title, Subject, Year, Branch, and Semester are required.' },
         { status: 400 }
       );
     }
@@ -217,9 +226,9 @@ export async function POST(req: NextRequest) {
     // Coordinators can only upload within their own assigned Year & Branch
     if (!adminSession && coordSession) {
       if (
-        String(year).trim() !== coordSession.year ||
+        year.trim() !== coordSession.year ||
         !coordSession.branch ||
-        !isBranchMatch(String(branch).trim(), coordSession.branch)
+        !isBranchMatch(branch.trim(), coordSession.branch)
       ) {
         return NextResponse.json(
           { success: false, error: 'Forbidden. You can only manage materials for your assigned Year & Branch.' },
@@ -228,7 +237,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not connected on the server. Please check Vercel environment variables.' },
@@ -236,16 +245,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const targetTable = type === 'PYQ' ? 'pyqs' : 'notes';
-    const targetId = id || `doc-${Date.now()}`;
+    const isPyqType = type === 'PYQ' || type === 'PYQs';
+    const targetTable = isPyqType ? 'pyqs' : 'notes';
+    const targetId =
+      typeof id === 'string' && id.trim()
+        ? id.trim()
+        : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    // Check if document ID already exists so counter column increments ONLY on genuine new inserts (or adjusts year on move)
+    // Check if document ID already exists (for coordinator ownership verification & accurate counters)
     const { data: existingDoc } = await client
       .from(targetTable)
-      .select('id, year, created_at')
+      .select('id, year, branch, created_at')
       .eq('id', targetId)
       .limit(1)
       .maybeSingle();
+
+    if (!adminSession && coordSession && existingDoc) {
+      if (
+        existingDoc.year !== coordSession.year ||
+        !coordSession.branch ||
+        !existingDoc.branch ||
+        !isBranchMatch(existingDoc.branch, coordSession.branch)
+      ) {
+        return NextResponse.json(
+          { success: false, error: 'Forbidden. You cannot overwrite documents belonging to another Year & Branch.' },
+          { status: 403 }
+        );
+      }
+    }
 
     const payload = {
       id: targetId,
@@ -254,10 +281,10 @@ export async function POST(req: NextRequest) {
       branch: branch.trim(),
       semester: semester.trim(),
       subject: subject.trim(),
-      code: code || (type === 'PYQ' ? 'PYQ101' : 'DOC101'),
+      code: (typeof code === 'string' && code.trim()) ? code.trim() : (isPyqType ? 'PYQ101' : 'DOC101'),
       pages: typeof pages === 'number' && pages > 0 ? pages : 0,
       size: typeof size === 'string' && size.trim() ? size.trim() : '',
-      owner: owner || 'Department Faculty',
+      owner: (typeof owner === 'string' && owner.trim()) ? owner.trim() : 'Department Faculty',
       file_url: safeFileUrl,
       file_path: safeFilePath,
       created_at: existingDoc?.created_at || new Date().toISOString(),
@@ -323,7 +350,7 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json(
@@ -332,17 +359,20 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
-    const { id, title, type } = body;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const { id, title, type } = parsed.body;
 
-    if (!id || !title || !String(title).trim()) {
+    if (typeof id !== 'string' || !id.trim() || typeof title !== 'string' || !title.trim()) {
       return NextResponse.json(
         { success: false, error: 'Document ID and Title are required.' },
         { status: 400 }
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase client is not connected.' },
@@ -350,14 +380,16 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
+    const cleanId = id.trim();
+
     // If Coordinator, verify target document belongs to their assigned Year & Branch
     if (!adminSession && coordSession) {
       const [nRes, pRes] = await Promise.all([
         type !== 'PYQ' && type !== 'PYQs'
-          ? client.from('notes').select('year, branch').eq('id', id).limit(1).maybeSingle()
+          ? client.from('notes').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
           : Promise.resolve({ data: null }),
         type !== 'Notes'
-          ? client.from('pyqs').select('year, branch').eq('id', id).limit(1).maybeSingle()
+          ? client.from('pyqs').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
           : Promise.resolve({ data: null }),
       ]);
       const row = nRes.data || pRes.data;
@@ -375,16 +407,20 @@ export async function PATCH(req: NextRequest) {
     }
 
     const cleanTitle = title.trim();
+    let updatedCount = 0;
+
     if (type === 'PYQ' || type === 'PYQs') {
-      const { error } = await client.from('pyqs').update({ title: cleanTitle }).eq('id', id);
+      const { data: rows, error } = await client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id');
       if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      updatedCount = rows?.length || 0;
     } else if (type === 'Notes') {
-      const { error } = await client.from('notes').update({ title: cleanTitle }).eq('id', id);
+      const { data: rows, error } = await client.from('notes').update({ title: cleanTitle }).eq('id', cleanId).select('id');
       if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      updatedCount = rows?.length || 0;
     } else {
       const [nUpd, pUpd] = await Promise.all([
-        client.from('notes').update({ title: cleanTitle }).eq('id', id),
-        client.from('pyqs').update({ title: cleanTitle }).eq('id', id),
+        client.from('notes').update({ title: cleanTitle }).eq('id', cleanId).select('id'),
+        client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id'),
       ]);
       if (nUpd.error || pUpd.error) {
         return NextResponse.json(
@@ -392,9 +428,14 @@ export async function PATCH(req: NextRequest) {
           { status: 500 }
         );
       }
+      updatedCount = (nUpd.data?.length || 0) + (pUpd.data?.length || 0);
     }
 
-    return NextResponse.json({ success: true, id, title: cleanTitle });
+    if (updatedCount === 0) {
+      return NextResponse.json({ success: false, error: 'Document not found.' }, { status: 404 });
+    }
+
+    return NextResponse.json({ success: true, id: cleanId, title: cleanTitle });
   } catch (err: any) {
     console.error('API /api/documents PATCH error:', err);
     return NextResponse.json(
@@ -406,7 +447,7 @@ export async function PATCH(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json(
@@ -428,7 +469,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase client is not connected.' },
@@ -479,10 +520,7 @@ export async function DELETE(req: NextRequest) {
 
     const skipCount = Boolean(adminSession && searchParams.get('skipCount') === '1');
 
-    // Delete file from Google Drive first (best-effort, never blocks DB cleanup if Drive URL isn't set)
-    const driveResult = await deleteFileFromGoogleDriveServer(fileRefToDelete, client);
-
-    // Delete from DB and track exact deleted rows per table for accurate counters
+    // Delete from DB FIRST so a Supabase error never leaves an orphan row pointing to a trashed Drive file
     let deletedNotesRows: Array<{ id: string; year?: string | null }> = [];
     let deletedPyqsRows: Array<{ id: string; year?: string | null }> = [];
 
@@ -516,6 +554,11 @@ export async function DELETE(req: NextRequest) {
       deletedNotesRows = nDel.data || [];
       deletedPyqsRows = pDel.data || [];
     }
+
+    const driveResult: Awaited<ReturnType<typeof deleteFileFromGoogleDriveServer>> =
+      deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || (adminSession && (paramFileUrl || paramFilePath))
+        ? await deleteFileFromGoogleDriveServer(fileRefToDelete, client)
+        : { attempted: false, deleted: false };
 
     if (!skipCount && (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0)) {
       const yearAdjustments = [

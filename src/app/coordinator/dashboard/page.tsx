@@ -521,6 +521,8 @@ function DashboardContent() {
   const [subjectSemester, setSubjectSemester] = useState<string>('');
   const [newSubjectTitle, setNewSubjectTitle] = useState('');
   const [newSubjectCode, setNewSubjectCode] = useState('');
+  const [isAddingSubject, setIsAddingSubject] = useState(false);
+  const mainContentRef = useRef<HTMLElement>(null);
   const [editingSubject, setEditingSubject] = useState<SubjectMeta | null>(null);
   const [editSubjectTitle, setEditSubjectTitle] = useState('');
   const [editSubjectCode, setEditSubjectCode] = useState('');
@@ -1092,6 +1094,7 @@ function DashboardContent() {
   // Handle Upload
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploading) return;
     if (!uploadSemester) {
       showToast('⚠️ Please select Semester.');
       return;
@@ -1520,7 +1523,7 @@ function DashboardContent() {
       const filename = resolveDocumentFilename(safeTitle, file.file_url || file.file_path);
 
       if (fileIdMatch && fileIdMatch[1]) {
-        downloadUrl = `https://drive.google.com/uc?export=download&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
+        downloadUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
       }
       const verifiedDownloadUrl = normalizeSafeExternalUrl(downloadUrl);
       if (!verifiedDownloadUrl) {
@@ -1581,7 +1584,7 @@ function DashboardContent() {
 
     setIsSavingEdit(true);
     try {
-      const ok = await updateLectureInSupabase(editingLecture.id, cleanTitle, cleanLink);
+      const ok = await updateLectureInSupabase(editingLecture.id, cleanTitle, cleanLink ?? '');
       if (!ok) {
         showToast('⚠️ Failed to update lecture on server.');
         return;
@@ -1607,6 +1610,7 @@ function DashboardContent() {
   // Handle Add Subject Submit
   const handleAddSubjectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAddingSubject) return;
     const cleanTitle = newSubjectTitle.trim();
     if (!cleanTitle) {
       showToast('⚠️ Please enter subject title!');
@@ -1636,17 +1640,22 @@ function DashboardContent() {
       return;
     }
 
-    const ok = await insertSubjectToSupabase(yearParam, branchParam, activeSubjectSemester, newSubj);
-    if (!ok) {
-      showToast(`⚠️ Could not add subject "${cleanTitle}" to server database.`);
-      return;
-    }
+    setIsAddingSubject(true);
+    try {
+      const ok = await insertSubjectToSupabase(yearParam, branchParam, activeSubjectSemester, newSubj);
+      if (!ok) {
+        showToast(`⚠️ Could not add subject "${cleanTitle}" to server database.`);
+        return;
+      }
 
-    addSubjectFor(yearParam, branchParam, activeSubjectSemester, newSubj);
-    setNewSubjectTitle('');
-    setNewSubjectCode('');
-    setSubjectsVersion((v) => v + 1);
-    showToast(`✅ Subject "${cleanTitle}" added to ${activeSubjectSemester}!`);
+      addSubjectFor(yearParam, branchParam, activeSubjectSemester, newSubj);
+      setNewSubjectTitle('');
+      setNewSubjectCode('');
+      setSubjectsVersion((v) => v + 1);
+      showToast(`✅ Subject "${cleanTitle}" added to ${activeSubjectSemester}!`);
+    } finally {
+      setIsAddingSubject(false);
+    }
   };
 
   // Handle Delete Subject
@@ -1708,7 +1717,7 @@ function DashboardContent() {
   const navigateToSection = (section: 'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues' | 'Talking Admin') => {
     setActiveNav(section);
     setIsMobileSidebarOpen(false);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    mainContentRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // Allow Android hardware back press to dismiss open modals or mobile drawer gracefully
@@ -2023,7 +2032,7 @@ function DashboardContent() {
       </aside>
 
       {/* 2. MAIN CONTENT AREA */}
-      <main className="flex-1 p-4 sm:p-6 md:p-10 pb-[max(env(safe-area-inset-bottom),1.5rem)] space-y-6 overflow-y-auto overflow-x-hidden relative min-w-0">
+      <main ref={mainContentRef} className="flex-1 p-4 sm:p-6 md:p-10 pb-[max(env(safe-area-inset-bottom),1.5rem)] space-y-6 overflow-y-auto overflow-x-hidden relative min-w-0">
         
         {/* Top Header Bar */}
         <div className="flex items-center justify-between">
@@ -3025,10 +3034,11 @@ function DashboardContent() {
 
                 <button
                   type="submit"
-                  className="px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs sm:text-sm font-bold shadow-md shadow-indigo-100 hover:shadow-lg transition-all inline-flex items-center space-x-2 cursor-pointer"
+                  disabled={isAddingSubject}
+                  className="px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-md shadow-indigo-100 hover:shadow-lg transition-all inline-flex items-center space-x-2 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>Add Subject to {activeSubjectSemester}</span>
+                  <span>{isAddingSubject ? 'Adding Subject...' : `Add Subject to ${activeSubjectSemester}`}</span>
                 </button>
               </form>
             </div>

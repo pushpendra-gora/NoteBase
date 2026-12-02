@@ -218,23 +218,26 @@ function ResultsContent() {
     }
   };
 
+  const [hasMounted, setHasMounted] = useState(false);
   const [isAndroidApp, setIsAndroidApp] = useState(false);
 
   // Local device storage cache for already-opened files (ONLY inside Android Student App)
-  const [cachedPdfIds, setCachedPdfIds] = useState<Set<string>>(() => {
-    if (isAndroidStudentApp()) {
-      try {
-        const saved = localStorage.getItem('notebase_cached_pdf_ids');
-        if (saved) return new Set(JSON.parse(saved));
-      } catch {}
-    }
-    return new Set<string>();
-  });
+  const [cachedPdfIds, setCachedPdfIds] = useState<Set<string>>(() => new Set<string>());
 
   useEffect(() => {
+    setHasMounted(true);
     const appMode = isAndroidStudentApp();
     setIsAndroidApp(appMode);
+    try {
+      const savedMeta = localStorage.getItem('notebase_real_pdf_meta');
+      if (savedMeta) setRealPdfMeta(JSON.parse(savedMeta));
+    } catch {}
     if (!appMode) return;
+
+    try {
+      const savedCached = localStorage.getItem('notebase_cached_pdf_ids');
+      if (savedCached) setCachedPdfIds(new Set(JSON.parse(savedCached)));
+    } catch {}
 
     let active = true;
     getAllOfflineBlobIds()
@@ -280,15 +283,7 @@ function ResultsContent() {
   }, [isAndroidApp, cachedPdfIds, activeDoc]);
 
   // Real PDF metadata (exact page count & size measured from actual PDF files)
-  const [realPdfMeta, setRealPdfMeta] = useState<Record<string, { pages: number; size: string }>>(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const saved = localStorage.getItem('notebase_real_pdf_meta');
-        if (saved) return JSON.parse(saved);
-      } catch {}
-    }
-    return {};
-  });
+  const [realPdfMeta, setRealPdfMeta] = useState<Record<string, { pages: number; size: string }>>({});
 
   const saveRealPdfMeta = (docId: string, pages: number, fileSizeBytes?: number) => {
     if (!docId || (pages <= 0 && (!fileSizeBytes || fileSizeBytes <= 0))) return;
@@ -320,26 +315,67 @@ function ResultsContent() {
   }, []);
 
   // Supabase cloud subjects
-  const [cloudSubjects, setCloudSubjects] = useState<SubjectMeta[]>(() => {
-    if (typeof window !== 'undefined' && year && branch && semester) {
-      try {
-        const saved = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
-        if (saved) return JSON.parse(saved);
-      } catch {}
-    }
-    return [];
-  });
-  const [isLoadingSubjects, setIsLoadingSubjects] = useState<boolean>(() => {
-    if (typeof window !== 'undefined' && year && branch && semester) {
-      const local = getSubjectsFor(year, branch, semester);
-      if (local && local.length > 0) return false;
-      const cached = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
-      if (cached) return false;
-    }
-    return true;
-  });
+  const [cloudSubjects, setCloudSubjects] = useState<SubjectMeta[]>([]);
+  const [isLoadingSubjects, setIsLoadingSubjects] = useState<boolean>(true);
 
-  // Fetch subjects from Supabase cloud on mount if configured
+  // Restore localStorage caches on client mount/scope change to prevent SSR/hydration mismatch
+  useEffect(() => {
+    if (!year || !branch || !semester) return;
+    try {
+      const savedSubjs = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
+      if (savedSubjs) {
+        const parsed = JSON.parse(savedSubjs);
+        if (Array.isArray(parsed)) setCloudSubjects(parsed);
+      }
+      const savedActive = localStorage.getItem(`notebase_active_subj_${year}_${branch}_${semester}`);
+      if (savedActive) setSelectedSubject(savedActive);
+
+      if (type === 'Lectures') {
+        const rawLecs = localStorage.getItem('notehub_custom_lectures');
+        if (rawLecs) {
+          const parsedLecs: any[] = JSON.parse(rawLecs);
+          if (Array.isArray(parsedLecs)) {
+            const grouped: Record<string, LectureItem[]> = {};
+            for (const item of parsedLecs) {
+              if (item && item.year === year && item.branch === branch && item.semester === semester && item.subject) {
+                if (!grouped[item.subject]) grouped[item.subject] = [];
+                grouped[item.subject].push({
+                  id: item.id,
+                  title: item.title,
+                  subject: item.subject,
+                  semester: item.semester,
+                  faculty: item.faculty,
+                  link: item.link,
+                  date: item.date,
+                });
+              }
+            }
+            setSubjectLecturesCache(grouped);
+          }
+        }
+      } else if (type) {
+        const docsKey = `notebase_docs_${year}_${branch}_${semester}_${type}`;
+        const initial: Record<string, NoteDocument[]> = {};
+        const savedDocs = localStorage.getItem(docsKey);
+        if (savedDocs) {
+          Object.assign(initial, JSON.parse(savedDocs));
+        }
+        const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
+        const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === targetType);
+        for (const doc of localDocs) {
+          if (doc.subject) {
+            const existing = initial[doc.subject] || [];
+            if (!existing.some((d) => d.id === doc.id)) {
+              initial[doc.subject] = [...existing, doc];
+            }
+          }
+        }
+        if (Object.keys(initial).length > 0) setSubjectDocsCache(initial);
+      }
+    } catch {}
+  }, [year, branch, semester, type]);
+
+  // Fetch subjects from Supabase cloud on mount and recover cleanly when returning online
   useEffect(() => {
     let isMounted = true;
     if (!year || !branch || !semester) {
@@ -348,9 +384,21 @@ function ResultsContent() {
     }
 
     const local = getSubjectsFor(year, branch, semester);
-    const hasCached = cloudSubjects.length > 0 || (local && local.length > 0);
+    let hasCached = cloudSubjects.length > 0 || (local && local.length > 0);
+    if (!hasCached && typeof window !== 'undefined') {
+      try {
+        hasCached = Boolean(localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`));
+      } catch {}
+    }
     if (!hasCached) {
       setIsLoadingSubjects(true);
+    }
+
+    if (isOffline) {
+      setIsLoadingSubjects(false);
+      return () => {
+        isMounted = false;
+      };
     }
 
     fetchSubjectsFromSupabase(year, branch, semester).then((cloudSubjs) => {
@@ -371,11 +419,11 @@ function ResultsContent() {
     return () => {
       isMounted = false;
     };
-  }, [year, branch, semester]);
+  }, [year, branch, semester, isOffline]);
 
   // Retrieve subjects belonging to this Year, Branch, and Semester (plus offline previously-opened subjects)
   const subjectsList = useMemo(() => {
-    if (!year || !branch || !semester) return [];
+    if (!hasMounted || !year || !branch || !semester) return [];
     const local = getSubjectsFor(year, branch, semester);
     const localTitles = new Set(local.map((s) => s.title.toLowerCase()));
     const extra = cloudSubjects.filter((s) => !localTitles.has(s.title.toLowerCase()));
@@ -405,18 +453,10 @@ function ResultsContent() {
     }
 
     return merged;
-  }, [year, branch, semester, type, isOffline, subjectsVersion, cloudSubjects, allSavedOfflineDocs]);
+  }, [hasMounted, year, branch, semester, type, isOffline, subjectsVersion, cloudSubjects, allSavedOfflineDocs]);
 
   // Selected subject filter: defaults to the 1st subject, with localStorage persistence across back navigation
-  const [selectedSubject, setSelectedSubject] = useState<string>(() => {
-    if (typeof window !== 'undefined' && year && branch && semester) {
-      try {
-        const saved = localStorage.getItem(`notebase_active_subj_${year}_${branch}_${semester}`);
-        if (saved) return saved;
-      } catch {}
-    }
-    return '';
-  });
+  const [selectedSubject, setSelectedSubject] = useState<string>('');
 
   const handleSelectSubject = (subjTitle: string) => {
     setSelectedSubject(subjTitle);
@@ -486,76 +526,16 @@ function ResultsContent() {
     };
   }, []);
 
-  // Per-subject lecture cache (initialized from localStorage per semester/subject for instant display)
-  const [subjectLecturesCache, setSubjectLecturesCache] = useState<Record<string, LectureItem[]>>(() => {
-    const grouped: Record<string, LectureItem[]> = {};
-    if (typeof window !== 'undefined' && year && branch && semester && type === 'Lectures') {
-      try {
-        const raw = localStorage.getItem('notehub_custom_lectures');
-        if (raw) {
-          const parsed: any[] = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) {
-              if (
-                item &&
-                item.year === year &&
-                item.branch === branch &&
-                item.semester === semester &&
-                item.subject
-              ) {
-                if (!grouped[item.subject]) grouped[item.subject] = [];
-                grouped[item.subject].push({
-                  id: item.id,
-                  title: item.title,
-                  subject: item.subject,
-                  semester: item.semester,
-                  faculty: item.faculty,
-                  link: item.link,
-                  date: item.date,
-                });
-              }
-            }
-          }
-        }
-      } catch {}
-    }
-    return grouped;
-  });
+  // Per-subject lecture cache (hydrated via useEffect for SSR parity)
+  const [subjectLecturesCache, setSubjectLecturesCache] = useState<Record<string, LectureItem[]>>({});
   const subjectLecturesCacheRef = useRef(subjectLecturesCache);
   subjectLecturesCacheRef.current = subjectLecturesCache;
   const [isLoadingLectures, setIsLoadingLectures] = useState<boolean>(false);
   const fetchedLecturesRef = useRef<Set<string>>(new Set());
   const inFlightLecturesRef = useRef<Set<string>>(new Set());
 
-  // Per-subject progressive cache: initializes with localStorage + local verified documents for zero-wait display
-  const [subjectDocsCache, setSubjectDocsCache] = useState<Record<string, NoteDocument[]>>(() => {
-    const initial: Record<string, NoteDocument[]> = {};
-    if (typeof window !== 'undefined' && year && branch && semester && type) {
-      try {
-        const key = `notebase_docs_${year}_${branch}_${semester}_${type}`;
-        const saved = localStorage.getItem(key);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          Object.assign(initial, parsed);
-        }
-      } catch {}
-
-      // Pre-seed with any local verified documents for this semester
-      if (type !== 'Lectures') {
-        const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
-        const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === targetType);
-        for (const doc of localDocs) {
-          if (doc.subject) {
-            const existing = initial[doc.subject] || [];
-            if (!existing.some((d) => d.id === doc.id)) {
-              initial[doc.subject] = [...existing, doc];
-            }
-          }
-        }
-      }
-    }
-    return initial;
-  });
+  // Per-subject progressive cache (hydrated via useEffect for SSR parity)
+  const [subjectDocsCache, setSubjectDocsCache] = useState<Record<string, NoteDocument[]>>({});
   const subjectDocsCacheRef = useRef(subjectDocsCache);
   subjectDocsCacheRef.current = subjectDocsCache;
   const [isLoadingSubjectDocs, setIsLoadingSubjectDocs] = useState<boolean>(false);
@@ -630,37 +610,53 @@ function ResultsContent() {
         }
       }
 
+      const pendingMetaUpdates: Array<{ docId: string; pages: number; sizeBytes: number }> = [];
+      const detectedDiskOrIdbIds = new Set<string>();
+      const absentDiskOrIdbIds = new Set<string>();
+
+      if (bridge?.isPdfCachedOnDisk || isAndroidStudentApp()) {
+        for (const doc of fetchedDocs) {
+          try {
+            const onDisk = Boolean(bridge?.isPdfCachedOnDisk?.(doc.id));
+            const inIdb = idbBlobSet.has(doc.id);
+            if (onDisk || inIdb) {
+              detectedDiskOrIdbIds.add(doc.id);
+              if (onDisk && bridge?.getCachedPdfMeta) {
+                const rawMeta = bridge.getCachedPdfMeta(doc.id);
+                if (rawMeta) {
+                  const parsed = JSON.parse(rawMeta);
+                  pendingMetaUpdates.push({
+                    docId: doc.id,
+                    pages: parsed?.pages || 0,
+                    sizeBytes: parsed?.sizeBytes || 0,
+                  });
+                }
+              }
+            } else {
+              absentDiskOrIdbIds.add(doc.id);
+            }
+          } catch {}
+        }
+      }
+
       setCachedPdfIds((prev) => {
         const next = new Set<string>();
         for (const id of Array.from(prev)) {
-          if (deletedIds.has(id)) continue;
+          if (deletedIds.has(id) || absentDiskOrIdbIds.has(id)) continue;
           next.add(id);
         }
-        if (bridge?.isPdfCachedOnDisk || isAndroidStudentApp()) {
-          for (const doc of fetchedDocs) {
-            try {
-              const onDisk = Boolean(bridge?.isPdfCachedOnDisk?.(doc.id));
-              const inIdb = idbBlobSet.has(doc.id);
-              if (onDisk || inIdb) {
-                next.add(doc.id);
-                if (onDisk && bridge?.getCachedPdfMeta) {
-                  const rawMeta = bridge.getCachedPdfMeta(doc.id);
-                  if (rawMeta) {
-                    const parsed = JSON.parse(rawMeta);
-                    saveRealPdfMeta(doc.id, parsed?.pages || 0, parsed?.sizeBytes || 0);
-                  }
-                }
-              } else {
-                next.delete(doc.id);
-              }
-            } catch {}
-          }
+        for (const id of Array.from(detectedDiskOrIdbIds)) {
+          next.add(id);
         }
         try {
           localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
         } catch {}
         return next;
       });
+
+      for (const meta of pendingMetaUpdates) {
+        saveRealPdfMeta(meta.docId, meta.pages, meta.sizeBytes);
+      }
     } catch {}
   };
 
@@ -901,7 +897,7 @@ function ResultsContent() {
     return '';
   };
 
-  // Helper to convert any YouTube URL into a seamless embedded in-app player URL
+  // Helper to convert YouTube or Google Drive links into embeddable player URLs
   const getYouTubeEmbedUrl = (url?: string): string => {
     if (!url) return '';
     const trimmed = url.trim();
@@ -915,6 +911,13 @@ function ResultsContent() {
       const safe = normalizeSafeEmbedUrl(trimmed)!;
       const glue = safe.includes('?') ? '&' : '?';
       return `${safe}${glue}autoplay=1&rel=0&modestbranding=1&fs=1&enablejsapi=1`;
+    }
+
+    const driveMatch =
+      trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+      (trimmed.includes('drive.google.com') ? trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
+    if (driveMatch && driveMatch[1]) {
+      return `https://drive.google.com/file/d/${driveMatch[1]}/preview`;
     }
 
     return normalizeSafeEmbedUrl(trimmed) || '';
@@ -970,23 +973,9 @@ function ResultsContent() {
               return;
             }
           } catch {}
+          alert('Unable to save offline file to Downloads. Please allow Storage permission or try again.');
+          return;
         }
-
-        const blobUrl = URL.createObjectURL(localCached.blob);
-        const link = document.createElement('a');
-        link.href = blobUrl;
-        link.setAttribute('download', filename);
-        document.body.appendChild(link);
-        link.click();
-        setTimeout(() => {
-          try {
-            document.body.removeChild(link);
-          } catch {}
-          URL.revokeObjectURL(blobUrl);
-        }, 500);
-        setDownloadSuccess(true);
-        setTimeout(() => setDownloadSuccess(false), 2500);
-        return;
       }
     }
 
@@ -1003,7 +992,7 @@ function ResultsContent() {
         downloadUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
         (downloadUrl.includes('drive.google.com') ? downloadUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
       if (fileIdMatch && fileIdMatch[1]) {
-        downloadUrl = `https://drive.google.com/uc?export=download&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
+        downloadUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
       }
       const safeDownloadUrl = normalizeSafeExternalUrl(downloadUrl) || '';
 

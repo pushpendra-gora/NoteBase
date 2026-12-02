@@ -223,6 +223,7 @@ export default function AdminPage() {
   const [subjSemester, setSubjSemester] = useState<SemesterOption>('Semester 3');
   const [newAdminSubjectTitle, setNewAdminSubjectTitle] = useState('');
   const [newAdminSubjectCode, setNewAdminSubjectCode] = useState('');
+  const [isAddingAdminSubject, setIsAddingAdminSubject] = useState(false);
   const [adminSubjectsVersion, setAdminSubjectsVersion] = useState(0);
   const [editingAdminSubject, setEditingAdminSubject] = useState<SubjectMeta | null>(null);
   const [editAdminSubjTitle, setEditAdminSubjTitle] = useState('');
@@ -949,6 +950,8 @@ export default function AdminPage() {
   const [adminUploadProgress, setAdminUploadProgress] = useState<UploadProgressInfo | null>(null);
   const uploadFileInputRef = useRef<HTMLInputElement>(null);
   const recentServerOffsetRef = useRef<number>(0);
+  const recentMaterialsSeqRef = useRef<number>(0);
+  const recentMaterialsAbortRef = useRef<AbortController | null>(null);
 
   // Coordinators List State (Populated strictly after authenticated Admin verification)
   const [coordinators, setCoordinators] = useState<CoordinatorItem[]>([]);
@@ -1498,6 +1501,13 @@ export default function AdminPage() {
     async (opts?: { reset?: boolean; offsetOverride?: number }) => {
       if (!isLoggedIn) return;
       const reset = opts?.reset ?? false;
+      const requestSeq = ++recentMaterialsSeqRef.current;
+      if (recentMaterialsAbortRef.current) {
+        recentMaterialsAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      recentMaterialsAbortRef.current = controller;
+
       const offset = reset ? 0 : (opts?.offsetOverride ?? recentServerOffsetRef.current);
       if (reset) {
         recentServerOffsetRef.current = 0;
@@ -1514,8 +1524,12 @@ export default function AdminPage() {
           if (semesterFilter !== 'All') lq.set('semester', semesterFilter);
           if (subjectFilter !== 'All') lq.set('subject', subjectFilter);
 
-          const res = await fetch(`/api/lectures${lq.toString() ? `?${lq.toString()}` : ''}`, { cache: 'no-store' });
+          const res = await fetch(`/api/lectures${lq.toString() ? `?${lq.toString()}` : ''}`, {
+            cache: 'no-store',
+            signal: controller.signal,
+          });
           const data = await res.json();
+          if (requestSeq !== recentMaterialsSeqRef.current) return;
           if (res.ok && data?.success && Array.isArray(data.lectures)) {
             const qStr = searchQuery.trim().toLowerCase();
             const allMatched: AdminMaterial[] = data.lectures
@@ -1574,14 +1588,19 @@ export default function AdminPage() {
         if (subjectFilter !== 'All') lq.set('subject', subjectFilter);
 
         const [res, lecRes] = await Promise.all([
-          fetch(`/api/documents?${q.toString()}`, { cache: 'no-store' }),
+          fetch(`/api/documents?${q.toString()}`, { cache: 'no-store', signal: controller.signal }),
           typeFilter === 'All' && reset
-            ? fetch(`/api/lectures${lq.toString() ? `?${lq.toString()}` : ''}`, { cache: 'no-store' }).catch(() => null)
+            ? fetch(`/api/lectures${lq.toString() ? `?${lq.toString()}` : ''}`, {
+                cache: 'no-store',
+                signal: controller.signal,
+              }).catch(() => null)
             : Promise.resolve(null),
         ]);
 
+        if (requestSeq !== recentMaterialsSeqRef.current) return;
         const data = await res.json();
         const lecData = lecRes ? await lecRes.json().catch(() => null) : null;
+        if (requestSeq !== recentMaterialsSeqRef.current) return;
 
         if (res.ok && data?.success && Array.isArray(data.documents)) {
           const mappedDocs: AdminMaterial[] = data.documents.map((d: any) => ({
@@ -1633,11 +1652,14 @@ export default function AdminPage() {
             });
           }
         }
-      } catch {
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
         // Keep existing list on transient error
       } finally {
-        setIsLoadingRecent(false);
-        setIsLoadingMoreRecent(false);
+        if (requestSeq === recentMaterialsSeqRef.current) {
+          setIsLoadingRecent(false);
+          setIsLoadingMoreRecent(false);
+        }
       }
     },
     [
@@ -1652,6 +1674,7 @@ export default function AdminPage() {
   );
 
   useEffect(() => {
+    setSelectedMaterialIds([]);
     if (!isLoggedIn || activeNav !== 'All Materials') return;
     if (!canFetchMaterials) {
       setRecentMaterials([]);
@@ -1790,7 +1813,7 @@ export default function AdminPage() {
 
   // Sync subjects from Supabase whenever selected Year/Branch/Semester changes in Add Subject view
   useEffect(() => {
-    if (activeNav === 'Add Subject' && isSupabaseConfigured()) {
+    if (activeNav === 'Add Subject' && isLoggedIn) {
       fetchSubjectsFromSupabase(subjYear, subjBranch, subjSemester).then((cloudSubjs) => {
         if (cloudSubjs) {
           saveSubjectsFor(subjYear, subjBranch, subjSemester, cloudSubjs);
@@ -1798,10 +1821,11 @@ export default function AdminPage() {
         }
       }).catch(() => {});
     }
-  }, [activeNav, subjYear, subjBranch, subjSemester]);
+  }, [activeNav, isLoggedIn, subjYear, subjBranch, subjSemester]);
 
   const handleAdminAddSubject = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAddingAdminSubject) return;
     const cleanTitle = newAdminSubjectTitle.trim();
     if (!cleanTitle) {
       showToast('Please enter Subject Name.', 'error');
@@ -1830,17 +1854,22 @@ export default function AdminPage() {
       return;
     }
 
-    const ok = await insertSubjectToSupabase(subjYear, subjBranch, subjSemester, newSubj);
-    if (!ok) {
-      showToast(`Failed to save subject "${cleanTitle}" to server database.`, 'error');
-      return;
-    }
+    setIsAddingAdminSubject(true);
+    try {
+      const ok = await insertSubjectToSupabase(subjYear, subjBranch, subjSemester, newSubj);
+      if (!ok) {
+        showToast(`Failed to save subject "${cleanTitle}" to server database.`, 'error');
+        return;
+      }
 
-    addSubjectFor(subjYear, subjBranch, subjSemester, newSubj);
-    setNewAdminSubjectTitle('');
-    setNewAdminSubjectCode('');
-    setAdminSubjectsVersion((v) => v + 1);
-    showToast(`✅ Subject "${cleanTitle}" added for ${subjYear} • ${subjBranch} (${subjSemester})!`, 'success');
+      addSubjectFor(subjYear, subjBranch, subjSemester, newSubj);
+      setNewAdminSubjectTitle('');
+      setNewAdminSubjectCode('');
+      setAdminSubjectsVersion((v) => v + 1);
+      showToast(`✅ Subject "${cleanTitle}" added for ${subjYear} • ${subjBranch} (${subjSemester})!`, 'success');
+    } finally {
+      setIsAddingAdminSubject(false);
+    }
   };
 
   const handleAdminSaveSubjectEdit = async (e: React.FormEvent) => {
@@ -1987,6 +2016,7 @@ export default function AdminPage() {
 
   const handleAdminUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingMaterial) return;
 
     if (!uploadYear) {
       showToast('Please select Year.', 'error');
@@ -3359,19 +3389,43 @@ export default function AdminPage() {
                 {activeNav === 'Manage by Year' && 'Manage by Academic Year'}
                 {activeNav === 'Manage by Branch' && 'Manage by Branch & Group'}
                 {activeNav === 'Add Subject' && 'Subjects Curriculum Management'}
-                {activeNav !== 'Dashboard' && activeNav !== 'All Materials' && activeNav !== 'Coordinators' && activeNav !== 'Issues' && activeNav !== 'Upload Material' && activeNav !== 'Statistics' && activeNav !== 'Manage by Year' && activeNav !== 'Manage by Branch' && activeNav !== 'Add Subject' && activeNav}
+                {activeNav !== 'Dashboard' &&
+                  activeNav !== 'All Materials' &&
+                  activeNav !== 'Coordinators' &&
+                  activeNav !== 'Coordinator Login Logs' &&
+                  activeNav !== 'Issues' &&
+                  activeNav !== 'Student Issues' &&
+                  activeNav !== 'Upload Material' &&
+                  activeNav !== 'Statistics' &&
+                  activeNav !== 'Manage by Year' &&
+                  activeNav !== 'Manage by Branch' &&
+                  activeNav !== 'Add Subject' &&
+                  activeNav}
               </h1>
               <p className="text-xs sm:text-sm text-slate-500 font-medium">
                 {activeNav === 'Dashboard' && 'Manage Coordinators, Notes, PYQs and All Years'}
                 {activeNav === 'All Materials' && 'View, search, filter and manage all uploaded academic materials'}
                 {activeNav === 'Coordinators' && 'Manage student and faculty coordinators across branches and years'}
+                {activeNav === 'Coordinator Login Logs' && 'Audit trail of Coordinator portal logins (latest 10 entries shown)'}
                 {activeNav === 'Issues' && 'Review, solve, reply to, and permanently delete issues reported by coordinators'}
+                {activeNav === 'Student Issues' && 'Review, resolve, and manage issues reported by students'}
                 {activeNav === 'Upload Material' && 'Publish Notes, PYQs, and Video Lectures to any Year & Branch'}
                 {activeNav === 'Statistics' && 'Google Drive storage integration, Supabase database sync & platform metrics'}
                 {activeNav === 'Manage by Year' && 'Year-wise breakdown of subjects, coordinators, notes, PYQs, and lectures'}
                 {activeNav === 'Manage by Branch' && 'Branch & group-wise breakdown across academic years, subjects, and materials'}
                 {activeNav === 'Add Subject' && 'Add, rename, or remove subjects across years, branches, and semesters'}
-                {activeNav !== 'Dashboard' && activeNav !== 'All Materials' && activeNav !== 'Coordinators' && activeNav !== 'Issues' && activeNav !== 'Upload Material' && activeNav !== 'Statistics' && activeNav !== 'Manage by Year' && activeNav !== 'Manage by Branch' && activeNav !== 'Add Subject' && 'Manage your portal preferences and configuration'}
+                {activeNav !== 'Dashboard' &&
+                  activeNav !== 'All Materials' &&
+                  activeNav !== 'Coordinators' &&
+                  activeNav !== 'Coordinator Login Logs' &&
+                  activeNav !== 'Issues' &&
+                  activeNav !== 'Student Issues' &&
+                  activeNav !== 'Upload Material' &&
+                  activeNav !== 'Statistics' &&
+                  activeNav !== 'Manage by Year' &&
+                  activeNav !== 'Manage by Branch' &&
+                  activeNav !== 'Add Subject' &&
+                  'Manage your portal preferences and configuration'}
               </p>
             </div>
           </div>
@@ -5405,10 +5459,11 @@ export default function AdminPage() {
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    className="px-6 py-2.5 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs font-bold shadow-md shadow-indigo-100 transition-all inline-flex items-center space-x-2 cursor-pointer"
+                    disabled={isAddingAdminSubject}
+                    className="px-6 py-2.5 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs font-bold shadow-md shadow-indigo-100 transition-all inline-flex items-center space-x-2 cursor-pointer"
                   >
                     <Plus className="w-4 h-4" />
-                    <span>Save Subject to Database</span>
+                    <span>{isAddingAdminSubject ? 'Saving Subject...' : 'Save Subject to Database'}</span>
                   </button>
                 </div>
               </form>

@@ -376,29 +376,22 @@ export async function uploadPdfToGoogleDrive(
         }),
       });
       const finData = await finRes.json().catch(() => ({}));
-      emitProgress(100, totalSize, 'complete', 'Google Drive upload complete!');
-
-      if (finRes.ok && finData?.success && finData?.fileUrl) {
-        return {
-          success: true,
-          fileUrl: finData.fileUrl,
-          downloadUrl: finData.downloadUrl || finData.fileUrl,
-          fileId: finData.fileId || uploadedDriveFileId,
-          driveUsedId: finData.driveUsedId || initData.driveUsedId || null,
-          driveUsedName: finData.driveUsedName || initData.driveUsedName || 'Active Drive',
-          rollbackToken: finData.rollbackToken,
-        };
+      if (!finRes.ok || !finData?.success) {
+        throw new Error(
+          finData?.error || `Failed to finalize Google Drive sharing permissions (Status ${finRes.status}).`
+        );
       }
 
-      // Even if finalize failed (e.g. restricted domain), return valid Drive view URL
+      emitProgress(100, totalSize, 'complete', 'Google Drive upload complete!');
+
       return {
         success: true,
-        fileUrl: `https://drive.google.com/file/d/${uploadedDriveFileId}/view?usp=sharing`,
-        downloadUrl: `https://drive.google.com/uc?export=download&id=${uploadedDriveFileId}`,
-        fileId: uploadedDriveFileId,
-        driveUsedId: initData.driveUsedId || null,
-        driveUsedName: initData.driveUsedName || 'Active Drive',
-        rollbackToken: finData?.rollbackToken,
+        fileUrl: finData.fileUrl || `https://drive.google.com/file/d/${uploadedDriveFileId}/view?usp=sharing`,
+        downloadUrl: finData.downloadUrl || `https://drive.google.com/uc?export=download&id=${uploadedDriveFileId}`,
+        fileId: finData.fileId || uploadedDriveFileId,
+        driveUsedId: finData.driveUsedId || initData.driveUsedId || null,
+        driveUsedName: finData.driveUsedName || initData.driveUsedName || 'Active Drive',
+        rollbackToken: finData.rollbackToken,
       };
     }
 

@@ -31,17 +31,33 @@ function uint8ArrayToBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function getEdgeSigningSecret(): Promise<string> {
+async function getEdgeSigningSecret(): Promise<string | null> {
   const explicit = process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET;
   if (explicit && explicit.trim().length >= 16) {
     return explicit.trim();
   }
-  const seed = [
+  const serverSecrets = [
     process.env.SUPABASE_SERVICE_ROLE_KEY || '',
-    process.env.ADMIN_DEFAULT_PASSWORD || 'notebase-default-seed',
+    process.env.ADMIN_DEFAULT_PASSWORD || '',
     process.env.GOOGLE_DRIVE_WEBHOOK_URL || process.env.GDRIVE_WEBHOOK_URL || '',
-    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  ].join('|');
+    process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 || process.env.GDRIVE_WEBHOOK_URL_2 || '',
+    process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 || process.env.GDRIVE_WEBHOOK_URL_3 || '',
+    process.env.SUPABASE_URL || '',
+  ].map((s) => s.trim());
+
+  const hasServerSecret = serverSecrets.some((s) => s.length > 0);
+  if (!hasServerSecret) {
+    if (process.env.NODE_ENV === 'production') {
+      return null;
+    }
+    const devSeed = `notebase-dev-seed|${process.env.NEXT_PUBLIC_SUPABASE_URL || ''}`;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(devSeed));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  const seed = [...serverSecrets, process.env.NEXT_PUBLIC_SUPABASE_URL || ''].join('|');
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed));
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -59,6 +75,7 @@ async function verifyEdgeCoordinatorToken(token: string | undefined): Promise<Ed
 
   try {
     const secret = await getEdgeSigningSecret();
+    if (!secret) return null;
     const key = await crypto.subtle.importKey(
       'raw',
       new TextEncoder().encode(secret),
@@ -102,11 +119,11 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
     ''
   ).trim();
-  if (!supabaseUrl || !supabaseKey) return true;
+  if (!supabaseUrl || !supabaseKey) return false;
 
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1800);
+    const timeout = setTimeout(() => controller.abort(), 2500);
     const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/coordinators?id=eq.${encodeURIComponent(
       session.id
     )}&select=id,status,active_session_id,session_expires_at&limit=1`;
@@ -149,8 +166,7 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
     }
     return true;
   } catch {
-    // Do not hard-fail navigation on brief network timeout; client verify will still validate via /api/coordinator/auth
-    return true;
+    return false;
   }
 }
 

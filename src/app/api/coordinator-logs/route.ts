@@ -1,13 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession } from '@/lib/serverAuth';
+import { verifyActiveAdminSession } from '@/lib/serverAuth';
 
 export const dynamic = 'force-dynamic';
 
 const MAX_VISIBLE_LOGS = 10;
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin
     ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
@@ -44,14 +43,14 @@ function parseBoundaryDate(raw: string | null, boundary: 'start' | 'end'): Date 
  */
 export async function GET(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can view coordinator login logs.' },
         { status: 401 }
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -101,7 +100,7 @@ export async function GET(req: NextRequest) {
  */
 export async function DELETE(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can delete coordinator login logs.' },
         { status: 401 }
@@ -126,7 +125,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },

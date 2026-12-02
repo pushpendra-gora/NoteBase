@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession } from '@/lib/serverAuth';
+import { verifyActiveAdminSession } from '@/lib/serverAuth';
 import { readMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
  * (zero full table scans across notes/pyqs/lectures/coordinators unless `?recompute=1` is requested).
  */
 export async function GET(req: NextRequest) {
-  const adminSession = getAdminSession(req);
+  const adminSession = await verifyActiveAdminSession(req);
   if (!adminSession) {
     return NextResponse.json(
       { success: false, error: 'Unauthorized. Admin sign-in required.' },

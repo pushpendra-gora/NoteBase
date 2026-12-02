@@ -1,5 +1,6 @@
-const CACHE_VERSION = 'notebase-shell-v8';
+const CACHE_VERSION = 'notebase-shell-v9';
 const SHELL_URLS = ['/', '/results', '/logo.png?v=4', '/favicon.ico?v=4'];
+const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results']);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -54,37 +55,55 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Page navigations ('/' and '/results?...'): Network-First so updates appear immediately online,
-  // falling back cleanly to cached app shell when offline (ignoring query string for /results).
+  // falling back cleanly to cached public app shell when offline. Never cache private portal routes (/admin, /coordinator/*).
   if (request.mode === 'navigate') {
+    const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
     event.respondWith(
       caches.open(CACHE_VERSION).then(async (cache) => {
         try {
           const response = await fetch(request);
-          if (response && response.ok) {
+          if (response && response.ok && isPublicShellRoute) {
             const shellKey = url.pathname === '/results' ? '/results' : url.pathname;
             cache.put(shellKey, response.clone());
           }
           return response;
         } catch {
-          const fallbackPath = url.pathname === '/results' ? '/results' : url.pathname;
-          const exact = await cache.match(request, { ignoreSearch: true });
-          if (exact) return exact;
-          const shell = await cache.match(fallbackPath, { ignoreSearch: true });
-          if (shell) return shell;
-          return cache.match('/');
+          if (isPublicShellRoute) {
+            const fallbackPath = url.pathname === '/results' ? '/results' : url.pathname;
+            const exact = await cache.match(request, { ignoreSearch: true });
+            if (exact) return exact;
+            const shell = await cache.match(fallbackPath, { ignoreSearch: true });
+            if (shell) return shell;
+          }
+          return (
+            (await cache.match('/')) ||
+            new Response('Offline - Please reconnect to load NoteBase.', {
+              status: 503,
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            })
+          );
         }
       })
     );
     return;
   }
 
-  // For Next.js RSC client-side transitions, always try network first and never serve stale HTML
+  // For Next.js RSC client-side transitions, cache only public student routes for offline back/forward
   if (request.headers.get('RSC')) {
+    const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
     event.respondWith(
-      fetch(request).catch(async () => {
-        const cache = await caches.open(CACHE_VERSION);
-        return (await cache.match(request)) || Response.error();
-      })
+      fetch(request)
+        .then(async (response) => {
+          if (response && response.ok && isPublicShellRoute) {
+            const cache = await caches.open(CACHE_VERSION);
+            cache.put(request, response.clone());
+          }
+          return response;
+        })
+        .catch(async () => {
+          const cache = await caches.open(CACHE_VERSION);
+          return (await cache.match(request)) || Response.error();
+        })
     );
     return;
   }

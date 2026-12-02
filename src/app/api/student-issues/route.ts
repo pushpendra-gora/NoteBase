@@ -2,18 +2,18 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
   formatRetryDuration,
-  getAdminSession,
   getClientIp,
   isLoginRateLimited,
   recordFailedLoginAttempt,
+  safeReadJsonBody,
+  verifyActiveAdminSession,
 } from '@/lib/serverAuth';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '@/data/notesData';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin
     ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
@@ -37,14 +37,14 @@ function isMissingStudentIssuesTableError(error: any): boolean {
  */
 export async function GET(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can view student issues.' },
         { status: 401 }
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -217,24 +217,28 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can resolve student issues.' },
         { status: 401 }
       );
     }
 
-    const body = await req.json();
-    const id = String(body?.id || '').trim();
-    const status = body?.status === 'Resolved' ? 'Resolved' : body?.status === 'Open' ? 'Open' : null;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const status = body.status === 'Resolved' ? 'Resolved' : body.status === 'Open' ? 'Open' : null;
     const adminReply =
-      typeof body?.admin_reply === 'string' ? body.admin_reply.trim() || null : undefined;
+      typeof body.admin_reply === 'string' ? body.admin_reply.trim() || null : undefined;
 
     if (!id) {
       return NextResponse.json({ success: false, error: 'Issue ID is required.' }, { status: 400 });
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -242,22 +246,41 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const { data: existingIssue } = status
-      ? await client.from('student_issues').select('status').eq('id', id).limit(1).maybeSingle()
-      : { data: null };
+    const { data: existingIssue, error: lookupErr } = await client
+      .from('student_issues')
+      .select('id, status')
+      .eq('id', id)
+      .limit(1)
+      .maybeSingle();
 
+    if (lookupErr) {
+      if (isMissingStudentIssuesTableError(lookupErr)) {
+        return NextResponse.json(
+          { success: false, tableMissing: true, error: 'Table student_issues is missing.' },
+          { status: 503 }
+        );
+      }
+      return NextResponse.json({ success: false, error: lookupErr.message }, { status: 500 });
+    }
+    if (!existingIssue) {
+      return NextResponse.json({ success: false, error: 'Student issue not found.' }, { status: 404 });
+    }
+
+    const isStatusTransition = Boolean(status && existingIssue.status !== status);
     const updatePayload: Record<string, any> = {
       updated_at: new Date().toISOString(),
     };
     if (status) updatePayload.status = status;
     if (adminReply !== undefined) updatePayload.admin_reply = adminReply;
 
-    const { data, error } = await client
+    let query = client
       .from('student_issues')
       .update(updatePayload)
-      .eq('id', id)
-      .select()
-      .single();
+      .eq('id', id);
+    if (isStatusTransition) {
+      query = query.eq('status', existingIssue.status);
+    }
+    const { data: updatedRows, error } = await query.select();
 
     if (error) {
       if (isMissingStudentIssuesTableError(error)) {
@@ -269,13 +292,26 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
     }
 
-    if (status && existingIssue && existingIssue.status !== status) {
+    if (!updatedRows || updatedRows.length === 0) {
+      const { data: currentRow } = await client
+        .from('student_issues')
+        .select('*')
+        .eq('id', id)
+        .limit(1)
+        .maybeSingle();
+      if (!currentRow) {
+        return NextResponse.json({ success: false, error: 'Student issue not found.' }, { status: 404 });
+      }
+      return NextResponse.json({ success: true, issue: currentRow });
+    }
+
+    if (isStatusTransition && status) {
       await adjustMaterialCounts(client, {
         openStudentIssues: status === 'Resolved' ? -1 : 1,
       });
     }
 
-    return NextResponse.json({ success: true, issue: data });
+    return NextResponse.json({ success: true, issue: updatedRows[0] });
   } catch (err: any) {
     console.error('API /api/student-issues PATCH error:', err);
     return NextResponse.json(
@@ -291,7 +327,7 @@ export async function PATCH(req: NextRequest) {
  */
 export async function DELETE(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Only Admin can delete student issues.' },
         { status: 401 }
@@ -309,7 +345,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },

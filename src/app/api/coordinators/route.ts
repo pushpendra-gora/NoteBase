@@ -1,13 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, hashPassword, isMissingSessionColumnError } from '@/lib/serverAuth';
+import {
+  hashPassword,
+  isMissingSessionColumnError,
+  safeReadJsonBody,
+  verifyActiveAdminSession,
+} from '@/lib/serverAuth';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 import { isBranchMatch } from '@/lib/coordinatorService';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined) : undefined;
   return getSupabaseClient(customUrl, customKey);
@@ -19,14 +23,14 @@ function resolveClient(req: NextRequest) {
  */
 export async function GET(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Admin sign-in required.' },
         { status: 401 }
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase client is not configured. Please set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY on Vercel or in Admin Settings.' },
@@ -68,36 +72,39 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Admin sign-in required.' },
         { status: 401 }
       );
     }
 
-    const body = await req.json();
-    const { id, name, branch, year, password, initials, status } = body;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const { id, name, branch, year, password, initials, status } = parsed.body;
 
-    if (!name || !name.trim()) {
+    if (typeof name !== 'string' || !name.trim()) {
       return NextResponse.json(
         { success: false, error: 'Coordinator Name is required.' },
         { status: 400 }
       );
     }
-    if (!branch || !year) {
+    if (typeof branch !== 'string' || !branch.trim() || typeof year !== 'string' || !year.trim()) {
       return NextResponse.json(
         { success: false, error: 'Branch and Year are required.' },
         { status: 400 }
       );
     }
-    if (!password || !password.trim()) {
+    if (typeof password !== 'string' || !password.trim()) {
       return NextResponse.json(
         { success: false, error: 'Password is required.' },
         { status: 400 }
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not connected. Please verify NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY on Vercel or Admin Settings.' },
@@ -105,10 +112,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const cleanName = name.trim();
     const cleanYear = year.trim();
     const cleanBranch = branch.trim();
-    const cleanInitials = initials || name.trim().split(' ').map((n: string) => n[0]).join('').toUpperCase().slice(0, 2) || 'CO';
-    const targetId = id || `coord-${Date.now()}`;
+    const cleanInitials =
+      (typeof initials === 'string' && initials.trim()) ||
+      cleanName
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((n: string) => n[0])
+        .join('')
+        .toUpperCase()
+        .slice(0, 2) ||
+      'CO';
+    const targetId =
+      typeof id === 'string' && id.trim()
+        ? id.trim()
+        : `coord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     const { data: sameYearCoords } = await fetchAllRowsPaginated(() =>
       client
@@ -137,15 +157,20 @@ export async function POST(req: NextRequest) {
       .limit(1)
       .maybeSingle();
 
-    const record = {
+    const record: Record<string, any> = {
       id: targetId,
-      name: name.trim(),
+      name: cleanName,
       branch: cleanBranch,
       year: cleanYear,
       password: hashPassword(password.trim()),
       initials: cleanInitials,
-      status: status || 'Active',
+      status: status === 'Inactive' ? 'Inactive' : 'Active',
     };
+    if (existingCoord) {
+      // Invalidate active coordinator sessions if existing coordinator is overwritten via POST upsert
+      record.active_session_id = null;
+      record.session_expires_at = null;
+    }
 
     const SAFE_COLUMNS = 'id, name, branch, year, initials, status, created_at';
 
@@ -155,8 +180,18 @@ export async function POST(req: NextRequest) {
       .upsert(record, { onConflict: 'id' })
       .select(SAFE_COLUMNS);
 
-    // If upsert fails, try direct insert
-    if (error) {
+    if (error && existingCoord && isMissingSessionColumnError(error)) {
+      const { active_session_id: _omitSid, session_expires_at: _omitExp, ...fallbackRecord } = record;
+      const fallbackUpsert = await client
+        .from('coordinators')
+        .upsert(fallbackRecord, { onConflict: 'id' })
+        .select(SAFE_COLUMNS);
+      data = fallbackUpsert.data;
+      error = fallbackUpsert.error;
+    }
+
+    // If upsert fails on genuine new record, try direct insert
+    if (error && !existingCoord) {
       const insertResult = await client
         .from('coordinators')
         .insert(record)
@@ -215,24 +250,28 @@ export async function POST(req: NextRequest) {
  */
 export async function PUT(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Admin sign-in required.' },
         { status: 401 }
       );
     }
 
-    const body = await req.json();
-    const { id, name, branch, year, password, initials, status } = body;
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const { id, name, branch, year, password, initials, status } = parsed.body;
 
-    if (!id) {
+    if (typeof id !== 'string' || !id.trim()) {
       return NextResponse.json(
         { success: false, error: 'Coordinator ID is required for update.' },
         { status: 400 }
       );
     }
+    const cleanId = id.trim();
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase client is not connected.' },
@@ -241,12 +280,12 @@ export async function PUT(req: NextRequest) {
     }
 
     const updatePayload: any = {};
-    if (name) updatePayload.name = name.trim();
-    if (branch) updatePayload.branch = branch.trim();
-    if (year) updatePayload.year = year.trim();
-    if (password && password.trim()) updatePayload.password = hashPassword(password.trim());
-    if (initials) updatePayload.initials = initials;
-    if (status) updatePayload.status = status;
+    if (typeof name === 'string' && name.trim()) updatePayload.name = name.trim();
+    if (typeof branch === 'string' && branch.trim()) updatePayload.branch = branch.trim();
+    if (typeof year === 'string' && year.trim()) updatePayload.year = year.trim();
+    if (typeof password === 'string' && password.trim()) updatePayload.password = hashPassword(password.trim());
+    if (typeof initials === 'string' && initials.trim()) updatePayload.initials = initials.trim();
+    if (status === 'Active' || status === 'Inactive') updatePayload.status = status;
 
     const shouldRevokeSession = Boolean(
       updatePayload.password ||
@@ -263,7 +302,7 @@ export async function PUT(req: NextRequest) {
       const { data: currentRow } = await client
         .from('coordinators')
         .select('year, branch')
-        .eq('id', id)
+        .eq('id', cleanId)
         .limit(1)
         .maybeSingle();
 
@@ -279,7 +318,7 @@ export async function PUT(req: NextRequest) {
         );
 
         const duplicateCoord = (sameYearCoords || []).find(
-          (c: any) => c.id !== id && isBranchMatch(c.branch || '', targetBranch)
+          (c: any) => c.id !== cleanId && isBranchMatch(c.branch || '', targetBranch)
         );
         if (duplicateCoord) {
           return NextResponse.json(
@@ -293,10 +332,11 @@ export async function PUT(req: NextRequest) {
       }
     }
 
-    let { error } = await client
+    let { data: updatedRows, error } = await client
       .from('coordinators')
       .update(updatePayload)
-      .eq('id', id);
+      .eq('id', cleanId)
+      .select('id');
 
     if (error && shouldRevokeSession && isMissingSessionColumnError(error)) {
       const { active_session_id: _omitSid, session_expires_at: _omitExp, ...fallbackPayload } =
@@ -304,7 +344,9 @@ export async function PUT(req: NextRequest) {
       const fallbackRes = await client
         .from('coordinators')
         .update(fallbackPayload)
-        .eq('id', id);
+        .eq('id', cleanId)
+        .select('id');
+      updatedRows = fallbackRes.data;
       error = fallbackRes.error;
     }
 
@@ -313,6 +355,13 @@ export async function PUT(req: NextRequest) {
       return NextResponse.json(
         { success: false, error: error.message },
         { status: 500 }
+      );
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      return NextResponse.json(
+        { success: false, error: 'Coordinator not found.' },
+        { status: 404 }
       );
     }
 
@@ -338,7 +387,7 @@ export async function PUT(req: NextRequest) {
  */
 export async function DELETE(req: NextRequest) {
   try {
-    if (!getAdminSession(req)) {
+    if (!(await verifyActiveAdminSession(req))) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Admin sign-in required.' },
         { status: 401 }
@@ -355,7 +404,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, true);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase client is not connected.' },
@@ -363,17 +412,11 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const { data: existingCoord } = await client
-      .from('coordinators')
-      .select('id')
-      .eq('id', id)
-      .limit(1)
-      .maybeSingle();
-
-    const { error } = await client
+    const { data: deletedRows, error } = await client
       .from('coordinators')
       .delete()
-      .eq('id', id);
+      .eq('id', id)
+      .select('id');
 
     if (error) {
       console.error('Supabase error deleting coordinator:', error);
@@ -383,8 +426,8 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    if (existingCoord) {
-      await adjustMaterialCounts(client, { coordinators: -1 });
+    if (deletedRows && deletedRows.length > 0) {
+      await adjustMaterialCounts(client, { coordinators: -deletedRows.length });
     }
 
     return NextResponse.json({ success: true, deletedId: id });

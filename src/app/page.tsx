@@ -90,12 +90,19 @@ export default function NoteBaseHome() {
     }
   }, [selectedYear, selectedBranch, selectedSemester, selectedType]);
 
-  // Reset search button spinner when returning back to Home and prefetch results shell for offline speed
+  // Reset search button spinner when returning back to Home (including bfcache restore) and prefetch results shell
   useEffect(() => {
     setIsSearching(false);
     try {
       router.prefetch('/results');
     } catch {}
+    const handlePageShow = () => {
+      setIsSearching(false);
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      window.removeEventListener('pageshow', handlePageShow);
+    };
   }, [router]);
 
   // Dropdown open states

@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { getAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
+import { safeReadJsonBody, verifyActiveAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
   const customKey = isAdmin
     ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
@@ -25,7 +24,8 @@ export async function GET(req: NextRequest) {
     const branch = searchParams.get('branch');
     const semester = searchParams.get('semester');
 
-    const client = resolveClient(req);
+    const isAdmin = Boolean(await verifyActiveAdminSession(req));
+    const client = resolveClient(req, isAdmin);
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -63,18 +63,22 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
     }
 
-    const body = await req.json();
-    const year = String(body?.year || '').trim();
-    const branch = String(body?.branch || '').trim();
-    const semester = String(body?.semester || '').trim();
-    const title = String(body?.title || '').trim();
-    const code = String(body?.code || 'SUB101').trim();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
+    const year = typeof body.year === 'string' ? body.year.trim() : '';
+    const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
+    const semester = typeof body.semester === 'string' ? body.semester.trim() : '';
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : 'SUB101';
 
     if (!year || !branch || !semester || !title) {
       return NextResponse.json(
@@ -92,9 +96,31 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+    }
+
+    const { data: existingSubjects, error: dupCheckErr } = await client
+      .from('subjects')
+      .select('id, title, code')
+      .eq('year', year)
+      .eq('branch', branch)
+      .eq('semester', semester);
+
+    if (dupCheckErr) {
+      return NextResponse.json({ success: false, error: dupCheckErr.message }, { status: 500 });
+    }
+
+    const normalizedTitle = title.toLowerCase();
+    const duplicate = (existingSubjects || []).find(
+      (s: any) => String(s.title || '').trim().toLowerCase() === normalizedTitle
+    );
+    if (duplicate) {
+      return NextResponse.json(
+        { success: false, error: `Subject "${duplicate.title}" already exists for ${year} • ${branch} • ${semester}.` },
+        { status: 409 }
+      );
     }
 
     const { error } = await client.from('subjects').insert([
@@ -132,19 +158,23 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
     }
 
-    const body = await req.json();
-    const year = String(body?.year || '').trim();
-    const branch = String(body?.branch || '').trim();
-    const semester = String(body?.semester || '').trim();
-    const oldTitle = String(body?.oldTitle || '').trim();
-    const newTitle = String(body?.newTitle || '').trim();
-    const newCode = String(body?.newCode || '').trim();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
+    const year = typeof body.year === 'string' ? body.year.trim() : '';
+    const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
+    const semester = typeof body.semester === 'string' ? body.semester.trim() : '';
+    const oldTitle = typeof body.oldTitle === 'string' ? body.oldTitle.trim() : '';
+    const newTitle = typeof body.newTitle === 'string' ? body.newTitle.trim() : '';
+    const newCode = typeof body.newCode === 'string' ? body.newCode.trim() : '';
 
     if (!year || !branch || !semester || !oldTitle || !newTitle || !newCode) {
       return NextResponse.json(
@@ -162,21 +192,36 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
     }
 
-    const { error } = await client
+    const { data: existingSubj } = await client
       .from('subjects')
-      .update({ title: newTitle, code: newCode })
+      .select('id, code')
       .eq('year', year)
       .eq('branch', branch)
       .eq('semester', semester)
-      .eq('title', oldTitle);
+      .eq('title', oldTitle)
+      .limit(1)
+      .maybeSingle();
+
+    if (!existingSubj) {
+      return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
+    }
+
+    const { data: updatedRows, error } = await client
+      .from('subjects')
+      .update({ title: newTitle, code: newCode })
+      .eq('id', existingSubj.id)
+      .select('id');
 
     if (error) {
       return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    }
+    if (!updatedRows || updatedRows.length === 0) {
+      return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
     }
 
     if (oldTitle !== newTitle) {
@@ -187,6 +232,11 @@ export async function PATCH(req: NextRequest) {
       ]);
       const cascadeErr = nUpd.error || pUpd.error || lUpd.error;
       if (cascadeErr) {
+        // Best-effort rollback so curriculum and materials stay consistent
+        await client
+          .from('subjects')
+          .update({ title: oldTitle, code: existingSubj.code })
+          .eq('id', existingSubj.id);
         return NextResponse.json({ success: false, error: cascadeErr.message }, { status: 500 });
       }
     }
@@ -206,7 +256,7 @@ export async function PATCH(req: NextRequest) {
  */
 export async function DELETE(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json({ success: false, error: 'Unauthorized.' }, { status: 401 });
@@ -231,7 +281,7 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
     }

@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
-  getAdminSession,
   isSafeCredentialInput,
+  safeReadJsonBody,
+  verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
   verifyActiveStaffSession,
 } from '@/lib/serverAuth';
@@ -12,8 +13,7 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
-function resolveClient(req: NextRequest) {
-  const isAdmin = Boolean(getAdminSession(req));
+function resolveClient(req: NextRequest, isAdmin = false) {
   const customUrl = isAdmin ? req.headers.get('x-supabase-url') || undefined : undefined;
   const customKey = isAdmin
     ? req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined
@@ -48,7 +48,7 @@ async function resolveScopedStaffSession(req: NextRequest, portalHint: 'admin' |
     return verifyActiveCoordinatorSession(req);
   }
   if (portalHint === 'admin') {
-    return getAdminSession(req);
+    return verifyActiveAdminSession(req);
   }
   return verifyActiveStaffSession(req);
 }
@@ -70,7 +70,7 @@ export async function GET(req: NextRequest) {
     const adminSession = staff.role === 'admin' ? staff : null;
     const coordSession = staff.role === 'coordinator' ? staff : null;
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -147,7 +147,11 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
     const staff = await resolveScopedStaffSession(req, resolvePortalSessionHint(req, body?.portal));
     if (!staff) {
       return NextResponse.json(
@@ -170,7 +174,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, staff.role === 'admin');
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -306,7 +310,11 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-    const body = await req.json();
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
+      return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
+    }
+    const body = parsed.body;
     const staff = await resolveScopedStaffSession(req, resolvePortalSessionHint(req, body?.portal));
     if (!staff) {
       return NextResponse.json(
@@ -315,7 +323,7 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, staff.role === 'admin');
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },
@@ -529,7 +537,7 @@ export async function PATCH(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
 
-    const adminSession = getAdminSession(req);
+    const adminSession = await verifyActiveAdminSession(req);
     if (!adminSession) {
       return NextResponse.json(
         {
@@ -540,7 +548,7 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req);
+    const client = resolveClient(req, Boolean(adminSession));
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Supabase database is not configured.' },

@@ -1,10 +1,12 @@
 package com.notebase.student;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.ConnectivityManager;
@@ -38,6 +40,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -81,6 +84,23 @@ public class MainActivity extends AppCompatActivity {
     private long pdfSessionToken = 0L;
     private boolean hasRetriedOfflineCache = false;
     private boolean networkCallbackRegistered = false;
+    private Runnable pendingStorageAction;
+
+    private final ActivityResultLauncher<String> storagePermissionLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
+                Runnable action = pendingStorageAction;
+                pendingStorageAction = null;
+                if (isGranted && action != null) {
+                    action.run();
+                } else if (!isGranted) {
+                    Toast.makeText(this, "Storage permission is required to save downloads on Android 9 or earlier.", Toast.LENGTH_LONG).show();
+                }
+            });
+
+    private boolean hasLegacyWritePermission() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                || ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
 
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -247,7 +267,7 @@ public class MainActivity extends AppCompatActivity {
 
                 String path = Uri.parse(url).getPath();
                 String lowerPath = path != null ? path.toLowerCase(java.util.Locale.US) : "";
-                if (url.contains("export=download") || lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf")) {
+                if (isMainFrame && (url.contains("export=download") || lowerPath.endsWith(".apk") || lowerPath.endsWith(".pdf"))) {
                     String mime = resolveDownloadMimeType(url, lowerPath.endsWith(".apk") ? "application/vnd.android.package-archive" : "application/pdf");
                     downloadFile(url, webView.getSettings().getUserAgentString(), null, mime);
                     return true;
@@ -292,9 +312,10 @@ public class MainActivity extends AppCompatActivity {
                         hasRetriedOfflineCache = true;
                         webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
                         view.reload();
-                    } else if (!isDeviceOnline()) {
+                    } else {
                         progressBar.setVisibility(View.GONE);
                         dismissSplashOverlay();
+                        updateWebViewCacheMode(isDeviceOnline());
                         offlineErrorLayout.setVisibility(View.VISIBLE);
                     }
                 }
@@ -606,7 +627,9 @@ public class MainActivity extends AppCompatActivity {
         Network network = connectivityManager.getActiveNetwork();
         if (network == null) return false;
         NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
-        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        return caps != null
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     private void updateWebViewCacheMode(boolean online) {
@@ -755,6 +778,11 @@ public class MainActivity extends AppCompatActivity {
             String mimetype,
             String preferredFilename
     ) {
+        if (!hasLegacyWritePermission()) {
+            pendingStorageAction = () -> downloadFile(url, userAgent, contentDisposition, mimetype, preferredFilename);
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            return;
+        }
         try {
             Uri downloadUri = Uri.parse(url);
             DownloadManager.Request request = new DownloadManager.Request(downloadUri);
@@ -997,6 +1025,13 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void downloadPdf(String docId, String url, String filename) {
+            if (!hasLegacyWritePermission()) {
+                runOnUiThread(() -> {
+                    pendingStorageAction = () -> downloadPdf(docId, url, filename);
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                });
+                return;
+            }
             ioExecutor.execute(() -> {
                 boolean exportedOffline = pdfCacheManager != null
                         && pdfCacheManager.isCached(docId)
@@ -1019,6 +1054,13 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public boolean saveBase64ToDownloads(String base64Data, String filename, String mimeType) {
             if (pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) return false;
+            if (!hasLegacyWritePermission()) {
+                runOnUiThread(() -> {
+                    pendingStorageAction = () -> ioExecutor.execute(() -> saveBase64ToDownloads(base64Data, filename, mimeType));
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                });
+                return false;
+            }
             try {
                 byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
                 boolean ok = pdfCacheManager.saveBytesToDownloads(decoded, filename, mimeType);

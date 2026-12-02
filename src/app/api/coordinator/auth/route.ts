@@ -11,10 +11,12 @@ import {
   getCoordinatorSession,
   hashPassword,
   isLoginRateLimited,
+  isMissingSessionColumnError,
   isSafeCredentialInput,
   recordFailedLoginAttempt,
   resetLoginRateLimit,
   revokeSessionToken,
+  safeReadJsonBody,
   verifyActiveCoordinatorSession,
   verifyPassword,
 } from '@/lib/serverAuth';
@@ -85,18 +87,20 @@ export async function PUT(req: NextRequest) {
 
   const client = getSupabaseClient();
   if (client) {
-    try {
-      await client
-        .from('coordinators')
-        .update({
-          session_expires_at: new Date(
-            Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
-          ).toISOString(),
-        })
-        .eq('id', session.id)
-        .eq('active_session_id', session.jti);
-    } catch {
-      // Ignore gracefully if DB column migration has not been run yet
+    const { error: touchErr } = await client
+      .from('coordinators')
+      .update({
+        session_expires_at: new Date(
+          Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
+        ).toISOString(),
+      })
+      .eq('id', session.id)
+      .eq('active_session_id', session.jti);
+    if (touchErr && !isMissingSessionColumnError(touchErr)) {
+      return NextResponse.json(
+        { authenticated: false, error: touchErr.message },
+        { status: 500, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+      );
     }
   }
 
@@ -122,13 +126,17 @@ export async function DELETE(req: NextRequest) {
   if (session?.id) {
     const client = getSupabaseClient();
     if (client) {
-      try {
-        await client
-          .from('coordinators')
-          .update({ active_session_id: null, session_expires_at: null })
-          .eq('id', session.id);
-      } catch {
-        // Ignore gracefully if DB column migration has not been run yet
+      const { error: logoutErr } = await client
+        .from('coordinators')
+        .update({ active_session_id: null, session_expires_at: null })
+        .eq('id', session.id);
+      if (logoutErr && !isMissingSessionColumnError(logoutErr)) {
+        const errRes = NextResponse.json(
+          { success: false, error: logoutErr.message },
+          { status: 500, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+        );
+        errRes.cookies.delete(COORDINATOR_COOKIE_NAME);
+        return errRes;
       }
     }
   }
@@ -142,11 +150,11 @@ export async function DELETE(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid request payload.' }, { status: 400 });
     }
-    const { year, branch, password } = body;
+    const { year, branch, password } = parsed.body;
 
     if (!isSafeCredentialInput(year, 32) || !ALLOWED_YEARS.has(year.trim()) || !isSafeCredentialInput(branch, 80)) {
       return NextResponse.json(
@@ -264,16 +272,18 @@ export async function POST(req: NextRequest) {
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
 
-    try {
-      await client
-        .from('coordinators')
-        .update({
-          active_session_id: newSessionId,
-          session_expires_at: expiresAtIso,
-        })
-        .eq('id', matchingCoord.id);
-    } catch {
-      // Ignore gracefully if optional session columns haven't been migrated yet
+    const { error: sessionErr } = await client
+      .from('coordinators')
+      .update({
+        active_session_id: newSessionId,
+        session_expires_at: expiresAtIso,
+      })
+      .eq('id', matchingCoord.id);
+    if (sessionErr && !isMissingSessionColumnError(sessionErr)) {
+      return NextResponse.json(
+        { success: false, error: `Failed to persist coordinator session: ${sessionErr.message}` },
+        { status: 500 }
+      );
     }
 
     // Record Coordinator login audit event in Supabase (non-blocking if table isn't created yet)
@@ -333,11 +343,11 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    const parsed = await safeReadJsonBody(req);
+    if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid request payload.' }, { status: 400 });
     }
-    const { currentPassword, newPassword, newName } = body;
+    const { currentPassword, newPassword, newName } = parsed.body;
 
     if (!isSafeCredentialInput(currentPassword, 128)) {
       return NextResponse.json(
@@ -459,16 +469,18 @@ export async function PATCH(req: NextRequest) {
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
 
-    try {
-      await client
-        .from('coordinators')
-        .update({
-          active_session_id: rotatedSessionId,
-          session_expires_at: rotatedExpiresAt,
-        })
-        .eq('id', session.id);
-    } catch {
-      // Ignore gracefully if optional session columns haven't been migrated yet
+    const { error: rotateErr } = await client
+      .from('coordinators')
+      .update({
+        active_session_id: rotatedSessionId,
+        session_expires_at: rotatedExpiresAt,
+      })
+      .eq('id', session.id);
+    if (rotateErr && !isMissingSessionColumnError(rotateErr)) {
+      return NextResponse.json(
+        { success: false, error: `Profile updated, but failed to rotate session: ${rotateErr.message}` },
+        { status: 500 }
+      );
     }
 
     const response = NextResponse.json({
