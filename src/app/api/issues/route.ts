@@ -31,8 +31,14 @@ function isMissingIssuesTableError(error: any): boolean {
  */
 export async function GET(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
-    const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
+    const portalHint = new URL(req.url).searchParams.get('portal');
+    const adminSession = portalHint === 'coordinator' ? null : getAdminSession(req);
+    const coordSession =
+      portalHint === 'admin'
+        ? null
+        : adminSession
+        ? null
+        : await verifyActiveCoordinatorSession(req);
     if (!adminSession && !coordSession) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Staff sign-in required.' },
@@ -111,7 +117,17 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-    const staff = await verifyActiveStaffSession(req);
+    const body = await req.json();
+    const portalHint =
+      typeof body?.portal === 'string'
+        ? body.portal
+        : new URL(req.url).searchParams.get('portal');
+    const staff =
+      portalHint === 'coordinator'
+        ? await verifyActiveCoordinatorSession(req)
+        : portalHint === 'admin'
+        ? getAdminSession(req)
+        : await verifyActiveStaffSession(req);
     if (!staff) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Staff sign-in required.' },
@@ -119,7 +135,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
     const subject = String(body?.subject || '').trim();
     const description = String(body?.description || '').trim();
 

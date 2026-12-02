@@ -191,19 +191,19 @@ export default function CoordinatorLoginPage() {
             {/* NoteBase 3D App Icon */}
             <div className="w-20 h-20 sm:w-24 sm:h-24 flex items-center justify-center mb-2 transition-transform hover:scale-105 duration-200">
               <img 
-                src="/logo.png?v=3" 
+                src="/logo.png?v=4" 
                 alt="NoteBase Logo" 
                 className="w-full h-full object-contain"
               />
             </div>
 
-            {/* NoteBase Title with bottom curved swoosh */}
+            {/* NoteBase Title */}
             <div className="relative inline-block">
               <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-[#111827]">
-                Note<span className="bg-gradient-to-r from-[#2563eb] via-[#4f46e5] to-[#7c3aed] bg-clip-text text-transparent">Base</span>
+                Note<span className="text-[#111827]">Base</span>
               </h1>
               {/* Bottom decorative curved swoosh */}
-              <div className="w-20 h-1.5 mx-auto mt-1 rounded-full bg-gradient-to-r from-[#2563eb] via-[#4f46e5] to-[#7c3aed]" />
+              <div className="w-20 h-1.5 mx-auto mt-1 rounded-full bg-[#111827]" />
             </div>
 
             {/* Subtitle / Coordinator Badge */}

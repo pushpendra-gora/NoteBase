@@ -570,7 +570,7 @@ export default function AdminPage() {
     setIsLoadingCoordinatorMessages(true);
     setCoordinatorMessagesError(null);
     try {
-      const res = await fetch('/api/coordinator-messages', {
+      const res = await fetch('/api/coordinator-messages?portal=admin', {
         cache: 'no-store',
         headers: buildAdminSupabaseHeaders(),
       });
@@ -602,17 +602,20 @@ export default function AdminPage() {
     setIsSendingCoordinatorMessage(true);
     setCoordinatorMessagesError(null);
     try {
-      const matchedCoords = coordinators.filter(
+      const allBranchCoords = coordinators.filter(
         (c) => c.year === talkTargetYear && isBranchMatch(c.branch, talkTargetBranch)
       );
+      const activeBranchCoords = allBranchCoords.filter((c) => c.status !== 'Inactive');
+      const matchedCoords = activeBranchCoords.length > 0 ? activeBranchCoords : allBranchCoords;
       const coordIds = matchedCoords.map((c) => c.id).join(',') || null;
       const coordNames =
         matchedCoords.map((c) => c.name).join(', ') || `${talkTargetBranch} Coordinator`;
 
-      const res = await fetch('/api/coordinator-messages', {
+      const res = await fetch('/api/coordinator-messages?portal=admin', {
         method: 'POST',
         headers: buildAdminSupabaseHeaders(true),
         body: JSON.stringify({
+          portal: 'admin',
           year: talkTargetYear,
           branch: talkTargetBranch,
           coordinator_id: coordIds,
@@ -644,10 +647,10 @@ export default function AdminPage() {
     if (!msgId || isBusyMessageId) return;
     setIsBusyMessageId(msgId);
     try {
-      const res = await fetch('/api/coordinator-messages', {
+      const res = await fetch('/api/coordinator-messages?portal=admin', {
         method: 'PATCH',
         headers: buildAdminSupabaseHeaders(true),
-        body: JSON.stringify({ id: msgId }),
+        body: JSON.stringify({ id: msgId, portal: 'admin' }),
       });
       const data = await res.json();
       if (res.ok && data?.success && data.message) {
@@ -1273,7 +1276,7 @@ export default function AdminPage() {
     } else if (activeNav === 'Student Issues') {
       syncAdminStudentIssues();
     } else if (activeNav === 'Talking Coordinator') {
-      syncCoordinatorMessages();
+      syncCoordinatorMessages(true);
       syncCoordinators();
     } else if (activeNav === 'Coordinator Login Logs') {
       syncCoordinatorLogs();
@@ -2812,13 +2815,13 @@ export default function AdminPage() {
           <div className="text-center space-y-2">
             <div className="w-16 h-16 flex items-center justify-center mx-auto">
               <img 
-                src="/logo.png?v=3" 
+                src="/logo.png?v=4" 
                 alt="NoteBase Logo" 
                 className="w-full h-full object-contain"
               />
             </div>
-            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-              Note<span className="text-indigo-600">Base</span>
+            <h1 className="text-2xl font-black text-[#111827] tracking-tight">
+              Note<span className="text-[#111827]">Base</span>
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 font-medium">
               Administrator Management Sign In
@@ -2912,9 +2915,9 @@ export default function AdminPage() {
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 py-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <Link href="/" className="flex items-center space-x-2.5">
-          <img src="/logo.png?v=3" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
-          <span className="text-lg font-black text-slate-900 tracking-tight">
-            Note<span className="text-indigo-600">Base</span>
+          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+          <span className="text-lg font-black text-[#111827] tracking-tight">
+            Note<span className="text-[#111827]">Base</span>
           </span>
         </Link>
         <div className="flex items-center space-x-2">
@@ -2953,13 +2956,13 @@ export default function AdminPage() {
             <Link href="/" className="flex items-center space-x-3 group">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
-                  src="/logo.png?v=3" 
+                  src="/logo.png?v=4" 
                   alt="NoteBase Logo" 
                   className="w-10 h-10 object-contain" 
                 />
               </div>
-              <span className="text-xl font-black text-slate-900 tracking-tight">
-                Note<span className="text-indigo-600">Base</span>
+              <span className="text-xl font-black text-[#111827] tracking-tight">
+                Note<span className="text-[#111827]">Base</span>
               </span>
             </Link>
             <button
@@ -6331,6 +6334,10 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           const totalSentByAdmin = coordinatorMessages.filter((m) => m.sender_role === 'admin').length;
           const totalSeenCount = coordinatorMessages.filter((m) => m.is_seen).length;
           const totalUnseenAdmin = coordinatorMessages.filter((m) => m.sender_role === 'admin' && !m.is_seen).length;
+          const visibleScopeMessages = coordinatorMessages.filter(
+            (m) => talkFilterYear === 'All' || m.year === talkFilterYear
+          );
+          const visibleSeenCount = visibleScopeMessages.filter((m) => m.is_seen).length;
 
           return (
             <div className="space-y-6 animate-in fade-in duration-200">
@@ -6555,7 +6562,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                       <span>Refresh</span>
                     </button>
 
-                    {totalSeenCount > 0 && (
+                    {visibleSeenCount > 0 && (
                       <button
                         type="button"
                         onClick={() => handleDeleteBulkCoordinatorMessages('seen')}
@@ -6566,7 +6573,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                       </button>
                     )}
 
-                    {coordinatorMessages.length > 0 && (
+                    {visibleScopeMessages.length > 0 && (
                       <button
                         type="button"
                         onClick={() => handleDeleteBulkCoordinatorMessages('all')}

@@ -1089,9 +1089,9 @@ function ResultsContent() {
               href="/"
               className="inline-flex items-center space-x-2 group cursor-pointer"
             >
-              <img src="/logo.png?v=3" alt="NoteBase" className="w-7 h-7 sm:w-8 sm:h-8 object-contain transition-transform group-hover:scale-105" />
-              <span className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
-                Note<span className="text-blue-600">Base</span>
+              <img src="/logo.png?v=4" alt="NoteBase" className="w-7 h-7 sm:w-8 sm:h-8 object-contain transition-transform group-hover:scale-105" />
+              <span className="text-xl sm:text-2xl font-black text-[#111827] tracking-tight">
+                Note<span className="text-[#111827]">Base</span>
               </span>
             </Link>
           </div>

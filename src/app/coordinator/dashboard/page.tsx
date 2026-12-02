@@ -337,7 +337,7 @@ function DashboardContent() {
         headers['x-supabase-url'] = creds.url;
         headers['x-supabase-key'] = creds.key;
       }
-      const res = await fetch('/api/issues', { cache: 'no-store', headers });
+      const res = await fetch('/api/issues?portal=coordinator', { cache: 'no-store', headers });
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.issues)) {
         loadedSectionsRef.current.issues = true;
@@ -378,6 +378,7 @@ function DashboardContent() {
         method: 'POST',
         headers,
         body: JSON.stringify({
+          portal: 'coordinator',
           coordinator_name: coordinatorDisplayName,
           year: yearParam,
           branch: branchParam,
@@ -413,7 +414,7 @@ function DashboardContent() {
       setAdminMessagesError(null);
     }
     try {
-      const res = await fetch('/api/coordinator-messages', { cache: 'no-store' });
+      const res = await fetch('/api/coordinator-messages?portal=coordinator', { cache: 'no-store' });
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.messages)) {
         loadedSectionsRef.current.adminMessages = true;
@@ -443,7 +444,7 @@ function DashboardContent() {
       const res = await fetch('/api/coordinator-messages', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: msgId }),
+        body: JSON.stringify({ id: msgId, portal: 'coordinator' }),
       });
       const data = await res.json();
       if (res.ok && data?.success && data.message) {
@@ -476,7 +477,7 @@ function DashboardContent() {
       const res = await fetch('/api/coordinator-messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: cleanText }),
+        body: JSON.stringify({ message: cleanText, portal: 'coordinator' }),
       });
       const data = await res.json();
       if (res.ok && data?.success && data.message) {
@@ -956,7 +957,7 @@ function DashboardContent() {
     } else if (activeNav === 'Issues') {
       fetchMyIssues();
     } else if (activeNav === 'Talking Admin') {
-      fetchAdminMessages();
+      fetchAdminMessages(true);
     }
   }, [
     authChecked,
@@ -1708,9 +1709,9 @@ function DashboardContent() {
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <Link href="/" className="flex items-center space-x-2.5">
-          <img src="/logo.png?v=3" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
-          <span className="text-lg font-extrabold tracking-tight text-slate-900">
-            Note<span className="bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 bg-clip-text text-transparent">Base</span>
+          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+          <span className="text-lg font-extrabold tracking-tight text-[#111827]">
+            Note<span className="text-[#111827]">Base</span>
           </span>
         </Link>
         <div className="flex items-center space-x-2">
@@ -1747,13 +1748,13 @@ function DashboardContent() {
             <Link href="/" className="flex items-center space-x-3 group">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
-                  src="/logo.png?v=3" 
+                  src="/logo.png?v=4" 
                   alt="NoteBase Logo" 
                   className="w-10 h-10 object-contain"
                 />
               </div>
-              <span className="text-2xl font-extrabold tracking-tight text-slate-900">
-                Note<span className="bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 bg-clip-text text-transparent">Base</span>
+              <span className="text-2xl font-extrabold tracking-tight text-[#111827]">
+                Note<span className="text-[#111827]">Base</span>
               </span>
             </Link>
             <button

@@ -31,20 +31,44 @@ function isMissingMessagesTableError(error: any): boolean {
   );
 }
 
+function resolvePortalSessionHint(req: NextRequest, bodyPortal?: unknown): 'admin' | 'coordinator' | null {
+  const fromQuery = new URL(req.url).searchParams.get('portal');
+  const raw =
+    typeof bodyPortal === 'string' && bodyPortal
+      ? bodyPortal
+      : typeof fromQuery === 'string'
+      ? fromQuery
+      : '';
+  if (raw === 'admin' || raw === 'coordinator') return raw;
+  return null;
+}
+
+async function resolveScopedStaffSession(req: NextRequest, portalHint: 'admin' | 'coordinator' | null) {
+  if (portalHint === 'coordinator') {
+    return verifyActiveCoordinatorSession(req);
+  }
+  if (portalHint === 'admin') {
+    return getAdminSession(req);
+  }
+  return verifyActiveStaffSession(req);
+}
+
 /**
  * GET /api/coordinator-messages
  * Admin sees all Admin <-> Coordinator messages; Coordinator sees only their own (year, branch) messages.
  */
 export async function GET(req: NextRequest) {
   try {
-    const adminSession = getAdminSession(req);
-    const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
-    if (!adminSession && !coordSession) {
+    const portalHint = resolvePortalSessionHint(req);
+    const staff = await resolveScopedStaffSession(req, portalHint);
+    if (!staff) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Staff sign-in required.' },
         { status: 401 }
       );
     }
+    const adminSession = staff.role === 'admin' ? staff : null;
+    const coordSession = staff.role === 'coordinator' ? staff : null;
 
     const client = resolveClient(req);
     if (!client) {
@@ -123,8 +147,8 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
-
-    const staff = await verifyActiveStaffSession(req);
+    const body = await req.json();
+    const staff = await resolveScopedStaffSession(req, resolvePortalSessionHint(req, body?.portal));
     if (!staff) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Staff sign-in required.' },
@@ -132,7 +156,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
     const rawMessage = typeof body?.message === 'string' ? body.message.trim() : '';
     if (!rawMessage) {
       return NextResponse.json(
@@ -283,8 +306,8 @@ export async function POST(req: NextRequest) {
  */
 export async function PATCH(req: NextRequest) {
   try {
-
-    const staff = await verifyActiveStaffSession(req);
+    const body = await req.json();
+    const staff = await resolveScopedStaffSession(req, resolvePortalSessionHint(req, body?.portal));
     if (!staff) {
       return NextResponse.json(
         { success: false, error: 'Unauthorized. Staff sign-in required.' },
@@ -292,7 +315,6 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
     const id = typeof body?.id === 'string' ? body.id.trim() : '';
     if (!id) {
       return NextResponse.json({ success: false, error: 'Missing message ID.' }, { status: 400 });
