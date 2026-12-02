@@ -3196,9 +3196,6 @@ function DashboardContent() {
                   <h4 className="text-base font-bold text-slate-900">
                     Your Submitted Issues ({myIssues.length})
                   </h4>
-                  <p className="text-xs text-slate-400">
-                    Live status from database. Once Admin deletes an issue, it is removed permanently.
-                  </p>
                 </div>
                 <button
                   type="button"
@@ -3288,9 +3285,6 @@ function DashboardContent() {
                     <h3 className="text-lg font-bold text-slate-900">
                       Messages with Admin
                     </h3>
-                    <p className="text-xs text-slate-400">
-                      Messages from Super Admin for {yearParam} • {branchParam} are automatically marked as <strong className="text-slate-600">Seen</strong> when you open them.
-                    </p>
                   </div>
                 </div>
 
@@ -3387,17 +3381,10 @@ function DashboardContent() {
                   })}
                 </div>
               ) : (
-                <div className="py-10 text-center space-y-1.5">
+                <div className="py-10 text-center">
                   <p className="text-sm font-bold text-slate-700">No messages from Admin yet</p>
-                  <p className="text-xs text-slate-400">
-                    Whenever Admin sends a message for {yearParam} • {branchParam}, it will appear here and automatically update as Seen when viewed.
-                  </p>
                 </div>
               )}
-
-              <p className="text-[11px] text-slate-400 pt-1">
-                Note: Only Super Admin can permanently delete messages from the database.
-              </p>
             </div>
 
             {/* Reply / Message to Admin Form */}
