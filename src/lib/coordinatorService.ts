@@ -67,3 +67,35 @@ export function isBranchMatch(coordBranch: string, selectedBranch: string): bool
 
   return normalizeBranch(coordBranch) === normalizeBranch(selectedBranch);
 }
+
+const BRANCH_ALIAS_GROUPS: string[][] = [
+  ['CSE(AI&ML)', 'CSE (AI&ML)', 'CSE (AI & ML)', 'Computer Science & Engineering (AI & ML)', 'Artificial Intelligence & Machine Learning'],
+  ['CSE(DS)', 'CSE (DS)', 'Artificial Intelligence & Data Science (AI/DS)', 'Computer Science & Engineering (DS)'],
+  ['Computer Science & Engineering (CSE)', 'Computer Science & Engineering', 'CSE'],
+  ['Information Technology (IT)', 'Information Technology', 'IT'],
+  ['Petroleum Engineering', 'Petroleum'],
+  ['Chemical Engineering', 'Chemical'],
+  ['Civil Engineering', 'Civil Engineering (CE)', 'Civil'],
+  ['Mechanical Engineering', 'Mechanical Engineering (ME)', 'Mechanical'],
+  ['Electrical Engineering', 'Electrical Engineering (EE)', 'Electrical'],
+  ['Electronics & Communication Engineering', 'Electronics & Communication (ECE)', 'Electronics & Communication', 'ECE'],
+  ['ABCD Group', 'Group ABCD', 'ABCD'],
+  ['EFGH Group', 'Group EFGH', 'EFGH'],
+];
+
+/**
+ * Expands a canonical or legacy branch name to all equivalent branch aliases for SQL `.in('branch', ...)` filters.
+ */
+export function getBranchFilterAliases(selectedBranch: string): string[] {
+  const clean = (selectedBranch || '').trim();
+  if (!clean) return [];
+  const results = new Set<string>([clean]);
+  for (const group of BRANCH_ALIAS_GROUPS) {
+    if (group.some((alias) => isBranchMatch(alias, clean))) {
+      for (const alias of group) {
+        results.add(alias);
+      }
+    }
+  }
+  return Array.from(results);
+}

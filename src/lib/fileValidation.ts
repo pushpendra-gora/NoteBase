@@ -86,12 +86,23 @@ export function isPdfFile(fileName?: string, mimeType?: string): boolean {
 
 export function resolveDocumentFilename(title: string, sourceFileName?: string): string {
   const cleanTitle = (title || 'document').trim() || 'document';
+  const sourceExt = getFileExtension(sourceFileName || '');
+  const validSourceExt = sourceExt && ALLOWED_EXTENSIONS.has(sourceExt) ? sourceExt : null;
+  if (validSourceExt) {
+    const titleExt = getFileExtension(cleanTitle);
+    if (titleExt && EXTENSION_MIME_MAP[titleExt]?.category === EXTENSION_MIME_MAP[validSourceExt]?.category) {
+      return cleanTitle;
+    }
+    const baseTitle =
+      titleExt && ALLOWED_EXTENSIONS.has(titleExt)
+        ? cleanTitle.slice(0, -(titleExt.length + 1)).trim() || 'document'
+        : cleanTitle;
+    return `${baseTitle}.${validSourceExt}`;
+  }
   if (hasAllowedFileExtension(cleanTitle)) {
     return cleanTitle;
   }
-  const sourceExt = getFileExtension(sourceFileName || '');
-  const ext = sourceExt && ALLOWED_EXTENSIONS.has(sourceExt) ? sourceExt : 'pdf';
-  return `${cleanTitle}.${ext}`;
+  return `${cleanTitle}.pdf`;
 }
 
 export function detectPreviewFileCategory(
@@ -132,13 +143,13 @@ export function validateFileMetadataOnly(
 
   const rule = EXTENSION_MIME_MAP[ext];
   const normalizedMime = (mimeType || '').trim().toLowerCase().split(';')[0];
+  const isGenericBinaryMime =
+    normalizedMime === '' ||
+    normalizedMime === 'application/octet-stream' ||
+    normalizedMime === 'binary/octet-stream';
 
-  // Reject when browser/caller explicitly passes an unrelated/dangerous MIME type
-  if (
-    normalizedMime &&
-    normalizedMime !== 'application/octet-stream' &&
-    !rule.allowedMimes.includes(normalizedMime)
-  ) {
+  // Reject when caller explicitly passes an unrelated/dangerous MIME type; allow generic octet-stream from OS/Android pickers (content bytes verified separately)
+  if (!isGenericBinaryMime && !rule.allowedMimes.includes(normalizedMime)) {
     return {
       valid: false,
       error: `File MIME type (${normalizedMime}) does not match .${ext}. Only genuine PDF, Image, or HTML files are allowed.`,
@@ -208,21 +219,18 @@ export function inspectFileSignatureAndContent(
   }
 
   const ext = metaCheck.extension;
+  const headerAsciiPreview = new TextDecoder('utf-8', { fatal: false })
+    .decode(headBytes.subarray(0, Math.min(headBytes.length, 2048)))
+    .toLowerCase();
 
   if (ext === 'pdf') {
-    // Allow optional leading whitespace/BOM before %PDF- within first 64 bytes
-    let foundPdf = false;
-    const scanLimit = Math.min(headBytes.length - 5, 64);
-    for (let i = 0; i <= scanLimit; i++) {
-      if (startsWithAscii(headBytes, '%PDF-', i)) {
-        foundPdf = true;
-        break;
-      }
-    }
-    if (!foundPdf) {
+    const hasBom = startsWithBytes(headBytes, [0xef, 0xbb, 0xbf], 0);
+    const startsPdf =
+      startsWithAscii(headBytes, '%PDF-', 0) || (hasBom && startsWithAscii(headBytes, '%PDF-', 3));
+    if (!startsPdf) {
       return {
         valid: false,
-        error: 'Fake or corrupted PDF rejected: file content does not start with %PDF-.',
+        error: 'Fake or corrupted PDF rejected: file content must begin with %PDF-.',
       };
     }
     return metaCheck;
@@ -252,10 +260,10 @@ export function inspectFileSignatureAndContent(
 
   if (ext === 'gif') {
     const isGif = startsWithAscii(headBytes, 'GIF87a') || startsWithAscii(headBytes, 'GIF89a');
-    if (!isGif) {
+    if (!isGif || headerAsciiPreview.includes('<script') || headerAsciiPreview.includes('<html')) {
       return {
         valid: false,
-        error: 'Fake or corrupted GIF rejected: invalid GIF image header.',
+        error: 'Fake or polyglot GIF rejected: invalid GIF image header.',
       };
     }
     return metaCheck;
@@ -290,13 +298,23 @@ export function inspectFileSignatureAndContent(
     }
     const text = new TextDecoder('utf-8', { fatal: false }).decode(headBytes).trim();
     const hasHtmlTag =
-      /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<(?:div|p|h[1-6]|section|article|main|header|footer|table|ul|ol|script|style|meta|title|link|span|a|img)[\s>/]/i.test(
+      /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<(?:div|p|h[1-6]|section|article|main|header|footer|table|ul|ol|style|meta|title|link|span|a|img)[\s>/]/i.test(
+        text
+      );
+    const hasActiveScriptContent =
+      /<script[\s>]|<\/script>|(?:href|src|action|formaction)\s*=\s*['"]?\s*javascript:|<\s*(?:iframe|object|embed|base)\b|<[^>]+\son[a-z]{2,}\s*=|<meta[^>]+http-equiv\s*=\s*['"]?\s*(?:refresh|set-cookie|content-security-policy)\b/i.test(
         text
       );
     if (!hasHtmlTag) {
       return {
         valid: false,
         error: 'Invalid HTML file rejected: file does not contain valid HTML markup.',
+      };
+    }
+    if (hasActiveScriptContent) {
+      return {
+        valid: false,
+        error: 'Unsafe HTML file rejected: executable scripts and active embeds are not permitted.',
       };
     }
     return metaCheck;

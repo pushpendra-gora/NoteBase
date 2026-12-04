@@ -13,14 +13,6 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? req.headers.get('x-supabase-url') || undefined : undefined;
-  const customKey = isAdmin
-    ? req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined
-    : undefined;
-  return getSupabaseClient(customUrl, customKey);
-}
-
 function isMissingMessagesTableError(error: any): boolean {
   const msg = String(error?.message || '').toLowerCase();
   const code = String(error?.code || '');
@@ -70,10 +62,10 @@ export async function GET(req: NextRequest) {
     const adminSession = staff.role === 'admin' ? staff : null;
     const coordSession = staff.role === 'coordinator' ? staff : null;
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -113,7 +105,8 @@ export async function GET(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Coordinator messages GET DB error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to load messages.' }, { status: 500 });
     }
 
     let messages = data || [];
@@ -135,7 +128,7 @@ export async function GET(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinator-messages GET error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Failed to load messages.' },
+      { success: false, error: 'Failed to load messages.' },
       { status: 500 }
     );
   }
@@ -174,10 +167,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, staff.role === 'admin');
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -291,14 +284,15 @@ export async function POST(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Coordinator messages POST DB error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to send message.' }, { status: 500 });
     }
 
     return NextResponse.json({ success: true, message: data || row }, { status: 201 });
   } catch (err: any) {
     console.error('API /api/coordinator-messages POST error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Failed to send message.' },
+      { success: false, error: 'Failed to send message.' },
       { status: 500 }
     );
   }
@@ -323,10 +317,10 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, staff.role === 'admin');
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -335,12 +329,12 @@ export async function PATCH(req: NextRequest) {
     const hasBatchIds = Array.isArray(body?.ids);
     const batchIds: string[] = hasBatchIds
       ? Array.from(
-          new Set(
-            body.ids
-              .filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
-              .map((item: string) => item.trim())
+          new Set<string>(
+            (body.ids as unknown[])
+              .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+              .map((item) => item.trim())
           )
-        )
+        ).slice(0, 100)
       : [];
     const markAllAdminSeen = body?.markAllAdminSeen === true;
 
@@ -380,7 +374,8 @@ export async function PATCH(req: NextRequest) {
             { status: 503 }
           );
         }
-        return NextResponse.json({ success: false, error: candErr.message }, { status: 500 });
+        console.error('Coordinator messages PATCH candidates error:', candErr);
+        return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
       }
 
       const pendingIds = (candidates || [])
@@ -406,7 +401,8 @@ export async function PATCH(req: NextRequest) {
         .select();
 
       if (batchUpdateErr) {
-        return NextResponse.json({ success: false, error: batchUpdateErr.message }, { status: 500 });
+        console.error('Coordinator messages batch PATCH error:', batchUpdateErr);
+        return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
       }
 
       return NextResponse.json({
@@ -438,7 +434,8 @@ export async function PATCH(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: lookupError.message }, { status: 500 });
+      console.error('Coordinator messages PATCH lookup error:', lookupError);
+      return NextResponse.json({ success: false, error: 'Failed to look up message.' }, { status: 500 });
     }
 
     if (!existing) {
@@ -483,7 +480,8 @@ export async function PATCH(req: NextRequest) {
         .maybeSingle();
 
       if (updateErr) {
-        return NextResponse.json({ success: false, error: updateErr.message }, { status: 500 });
+        console.error('Coordinator messages PATCH single error:', updateErr);
+        return NextResponse.json({ success: false, error: 'Failed to mark message as seen.' }, { status: 500 });
       }
       if (!updated) {
         const { data: refreshed } = await client
@@ -517,14 +515,15 @@ export async function PATCH(req: NextRequest) {
       .single();
 
     if (updateErr) {
-      return NextResponse.json({ success: false, error: updateErr.message }, { status: 500 });
+      console.error('Coordinator messages Admin PATCH error:', updateErr);
+      return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
     }
 
     return NextResponse.json({ success: true, message: updated });
   } catch (err: any) {
     console.error('API /api/coordinator-messages PATCH error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Failed to update message status.' },
+      { success: false, error: 'Failed to update message status.' },
       { status: 500 }
     );
   }
@@ -548,10 +547,10 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }

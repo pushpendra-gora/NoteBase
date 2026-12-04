@@ -62,7 +62,7 @@ import {
   YEAR_SEMESTER_MAP 
 } from '../../../data/notesData';
 import { BranchOption, NoteDocument, SemesterOption, YearOption, CoordinatorIssue, CoordinatorMessage } from '../../../types';
-import { isSupabaseConfigured, getSupabaseCredentials } from '../../../lib/supabase';
+import { isSupabaseConfigured } from '../../../lib/supabase';
 import { 
   insertDocumentToSupabase, 
   deleteDocumentFromSupabase, 
@@ -143,6 +143,11 @@ function DashboardContent() {
       try {
         sessionStorage.removeItem('notehub_active_coordinator');
         localStorage.removeItem('notebase_coord_last_activity');
+        localStorage.removeItem('notehub_supabase_url');
+        localStorage.removeItem('notehub_supabase_anon_key');
+        localStorage.removeItem('notehub_gdrive_webhook_url');
+        localStorage.removeItem('notehub_gdrive_folder_id');
+        localStorage.removeItem('notebase_gdrive_server_configured');
       } catch {}
       router.replace(timedOut ? '/coordinator?timeout=1' : '/coordinator');
     },
@@ -334,13 +339,7 @@ function DashboardContent() {
     setIsLoadingIssues(true);
     setIssuesError(null);
     try {
-      const creds = getSupabaseCredentials();
-      const headers: Record<string, string> = {};
-      if (creds.url && creds.key) {
-        headers['x-supabase-url'] = creds.url;
-        headers['x-supabase-key'] = creds.key;
-      }
-      const res = await fetch('/api/issues?portal=coordinator', { cache: 'no-store', headers });
+      const res = await fetch('/api/issues?portal=coordinator', { cache: 'no-store' });
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.issues)) {
         loadedSectionsRef.current.issues = true;
@@ -371,15 +370,9 @@ function DashboardContent() {
     setIsSubmittingIssue(true);
     setIssuesError(null);
     try {
-      const creds = getSupabaseCredentials();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (creds.url && creds.key) {
-        headers['x-supabase-url'] = creds.url;
-        headers['x-supabase-key'] = creds.key;
-      }
       const res = await fetch('/api/issues', {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           portal: 'coordinator',
           coordinator_name: coordinatorDisplayName,
@@ -706,12 +699,6 @@ function DashboardContent() {
     inFlightSectionsRef.current.add('counts');
     setIsLoadingCounts(true);
     try {
-      const creds = getSupabaseCredentials();
-      const headers: Record<string, string> = {};
-      if (creds.url && creds.key) {
-        headers['x-supabase-url'] = creds.url;
-        headers['x-supabase-key'] = creds.key;
-      }
       const query = new URLSearchParams({
         year: yearParam,
         branch: branchParam,
@@ -719,7 +706,6 @@ function DashboardContent() {
       });
       const res = await fetch(`/api/documents?${query.toString()}`, {
         cache: 'no-store',
-        headers,
       });
       const data = await res.json();
       if (res.ok && data?.success) {
@@ -779,12 +765,6 @@ function DashboardContent() {
     try {
       let supaDocs: NoteDocument[] | null = null;
       try {
-        const creds = getSupabaseCredentials();
-        const headers: Record<string, string> = {};
-        if (creds.url && creds.key) {
-          headers['x-supabase-url'] = creds.url;
-          headers['x-supabase-key'] = creds.key;
-        }
         const query = new URLSearchParams({
           year: yearParam,
           branch: branchParam,
@@ -792,7 +772,6 @@ function DashboardContent() {
         });
         const res = await fetch(`/api/documents?${query.toString()}`, {
           cache: 'no-store',
-          headers,
         });
         if (res.ok) {
           const data = await res.json();
@@ -1337,7 +1316,6 @@ function DashboardContent() {
           type: fileToDelete?.type,
           fileUrl: fileToDelete?.file_url,
           filePath: fileToDelete?.file_path,
-          supabaseCreds: getSupabaseCredentials(),
           supabaseFallback: () =>
             isSupabaseConfigured() && fileToDelete
               ? deleteDocumentFromSupabase(id, fileToDelete.file_path, fileToDelete.type)
@@ -1384,15 +1362,9 @@ function DashboardContent() {
 
     setIsSavingEdit(true);
     try {
-      const creds = getSupabaseCredentials();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (creds.url && creds.key) {
-        headers['x-supabase-url'] = creds.url;
-        headers['x-supabase-key'] = creds.key;
-      }
       const res = await fetch('/api/documents', {
         method: 'PATCH',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: targetId, title: finalEditedName, type: targetType }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1456,8 +1428,8 @@ function DashboardContent() {
     }
 
     if (isPasswordChanging) {
-      if (cleanNew.length < 6) {
-        setPasswordError('New password must be at least 6 characters long.');
+      if (cleanNew.length < 8) {
+        setPasswordError('New password must be at least 8 characters long.');
         return;
       }
       if (cleanNew !== cleanConfirm) {
@@ -3744,7 +3716,7 @@ function DashboardContent() {
                 <div className="relative">
                   <input
                     type={showNewCoordPassword ? 'text' : 'password'}
-                    placeholder="Leave blank to keep current (min. 6 chars)"
+                    placeholder="Leave blank to keep current (min. 8 chars)"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     className="w-full h-11 pl-4 pr-11 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"

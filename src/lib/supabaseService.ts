@@ -49,57 +49,54 @@ async function fetchFromDedicatedTable(
   subject?: string
 ): Promise<NoteDocument[]> {
   const client = getSupabaseClient();
-  if (!client) return [];
-
-  try {
-    const METADATA_FIELDS = 'id, title, year, branch, semester, subject, code, pages, size, owner, file_url, file_path, created_at';
-    const buildQuery = () => {
-      let query = client.from(tableName).select(METADATA_FIELDS);
-      if (year && year !== 'All') {
-        query = query.eq('year', year);
-      }
-      if (branch && branch !== 'All') {
-        query = query.eq('branch', branch);
-      }
-      if (semester && semester !== 'All') {
-        query = query.eq('semester', semester);
-      }
-      if (subject && subject !== 'All') {
-        query = query.eq('subject', subject);
-      }
-      return query.order('created_at', { ascending: false });
-    };
-
-    const { data, error } = await fetchAllRowsPaginated(buildQuery);
-
-    if (error) {
-      console.warn(`Supabase fetch ${tableName} warning:`, error.message);
-      return [];
-    }
-
-    return ((data || []) as any[]).map((row) => ({
-      id: row.id,
-      title: row.title,
-      subject: row.subject,
-      code: row.code || (docType === 'PYQ' ? 'PYQ101' : 'DOC101'),
-      year: row.year,
-      branch: row.branch,
-      semester: row.semester,
-      type: docType,
-      pages: typeof row.pages === 'number' && row.pages > 0 ? row.pages : 0,
-      size: typeof row.size === 'string' && row.size.trim() ? row.size.trim() : '',
-      owner: row.owner || 'Department Faculty',
-      file_url: row.file_url || undefined,
-      file_path: row.file_path || undefined,
-      preview: row.preview || [
-        `Verified academic ${docType === 'PYQ' ? 'question paper' : 'notes'} for ${row.subject}`,
-        `Uploaded by: ${row.owner || 'Department Faculty'}`
-      ]
-    }));
-  } catch (err) {
-    console.error(`Error fetching ${tableName} from Supabase:`, err);
-    return [];
+  if (!client) {
+    throw new Error('Supabase client is not configured');
   }
+
+  const METADATA_FIELDS = 'id, title, year, branch, semester, subject, code, pages, size, owner, file_url, file_path, created_at';
+  const buildQuery = () => {
+    let query = client.from(tableName).select(METADATA_FIELDS);
+    if (year && year !== 'All') {
+      query = query.eq('year', year);
+    }
+    if (branch && branch !== 'All') {
+      query = query.eq('branch', branch);
+    }
+    if (semester && semester !== 'All') {
+      query = query.eq('semester', semester);
+    }
+    if (subject && subject !== 'All') {
+      query = query.eq('subject', subject);
+    }
+    return query.order('created_at', { ascending: false });
+  };
+
+  const { data, error } = await fetchAllRowsPaginated(buildQuery);
+
+  if (error) {
+    console.warn(`Supabase fetch ${tableName} warning:`, error.message);
+    throw new Error(error.message || `Failed to fetch ${tableName}`);
+  }
+
+  return ((data || []) as any[]).map((row) => ({
+    id: row.id,
+    title: row.title,
+    subject: row.subject,
+    code: row.code || (docType === 'PYQ' ? 'PYQ101' : 'DOC101'),
+    year: row.year,
+    branch: row.branch,
+    semester: row.semester,
+    type: docType,
+    pages: typeof row.pages === 'number' && row.pages > 0 ? row.pages : 0,
+    size: typeof row.size === 'string' && row.size.trim() ? row.size.trim() : '',
+    owner: row.owner || 'Department Faculty',
+    file_url: row.file_url || undefined,
+    file_path: row.file_path || undefined,
+    preview: row.preview || [
+      `Verified academic ${docType === 'PYQ' ? 'question paper' : 'notes'} for ${row.subject}`,
+      `Uploaded by: ${row.owner || 'Department Faculty'}`
+    ]
+  }));
 }
 
 /**
@@ -664,7 +661,7 @@ export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Pro
     const rawPass = (coord.password || '').trim();
     const { hashPassword } = await import('./serverAuth');
     const hashedPassword = rawPass
-      ? rawPass.startsWith('scrypt$')
+      ? rawPass.startsWith('$scrypt$') || rawPass.startsWith('scrypt$')
         ? rawPass
         : hashPassword(rawPass)
       : '';
@@ -712,10 +709,23 @@ export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Pro
       initials: coord.initials || '',
       status: coord.status || 'Active',
     };
+    const shouldRevoke = Boolean(
+      (coord.password && coord.password.trim()) ||
+        updateData.status === 'Inactive' ||
+        updateData.year ||
+        updateData.branch
+    );
+    if (shouldRevoke) {
+      updateData.active_session_id = null;
+      updateData.session_expires_at = null;
+    }
     if (coord.password && coord.password.trim()) {
       const cleanPass = coord.password.trim();
-      const { hashPassword } = await import('./serverAuth');
-      updateData.password = cleanPass.startsWith('scrypt$') ? cleanPass : hashPassword(cleanPass);
+      const { hashPasswordAsync } = await import('./serverAuth');
+      updateData.password =
+        cleanPass.startsWith('$scrypt$') || cleanPass.startsWith('scrypt$')
+          ? cleanPass
+          : await hashPasswordAsync(cleanPass);
     }
     const { error } = await client
       .from('coordinators')

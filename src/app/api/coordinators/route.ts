@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
-  hashPassword,
-  isMissingSessionColumnError,
+  hashPasswordAsync,
+  isStrongPassword,
   safeReadJsonBody,
   verifyActiveAdminSession,
 } from '@/lib/serverAuth';
@@ -10,12 +10,6 @@ import { adjustMaterialCounts } from '@/lib/serverCounters';
 import { isBranchMatch } from '@/lib/coordinatorService';
 
 export const dynamic = 'force-dynamic';
-
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined) : undefined;
-  return getSupabaseClient(customUrl, customKey);
-}
 
 /**
  * GET /api/coordinators
@@ -30,10 +24,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase client is not configured. Please set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY on Vercel or in Admin Settings.' },
+        { success: false, error: 'Database service is currently unavailable.' },
         { status: 503 }
       );
     }
@@ -48,7 +42,7 @@ export async function GET(req: NextRequest) {
     if (error) {
       console.error('Error fetching coordinators from Supabase:', error);
       return NextResponse.json(
-        { success: false, error: error.message },
+        { success: false, error: 'Failed to load coordinators.' },
         { status: 500 }
       );
     }
@@ -60,7 +54,7 @@ export async function GET(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinators GET error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while fetching coordinators.' },
+      { success: false, error: 'Internal server error while fetching coordinators.' },
       { status: 500 }
     );
   }
@@ -97,17 +91,17 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    if (typeof password !== 'string' || !password.trim()) {
+    if (!isStrongPassword(password, 8)) {
       return NextResponse.json(
-        { success: false, error: 'Password is required.' },
+        { success: false, error: 'Password must be at least 8 characters long.' },
         { status: 400 }
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not connected. Please verify NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY on Vercel or Admin Settings.' },
+        { success: false, error: 'Database service is currently unavailable.' },
         { status: 503 }
       );
     }
@@ -162,7 +156,7 @@ export async function POST(req: NextRequest) {
       name: cleanName,
       branch: cleanBranch,
       year: cleanYear,
-      password: hashPassword(password.trim()),
+      password: await hashPasswordAsync(password),
       initials: cleanInitials,
       status: status === 'Inactive' ? 'Inactive' : 'Active',
     };
@@ -180,16 +174,6 @@ export async function POST(req: NextRequest) {
       .upsert(record, { onConflict: 'id' })
       .select(SAFE_COLUMNS);
 
-    if (error && existingCoord && isMissingSessionColumnError(error)) {
-      const { active_session_id: _omitSid, session_expires_at: _omitExp, ...fallbackRecord } = record;
-      const fallbackUpsert = await client
-        .from('coordinators')
-        .upsert(fallbackRecord, { onConflict: 'id' })
-        .select(SAFE_COLUMNS);
-      data = fallbackUpsert.data;
-      error = fallbackUpsert.error;
-    }
-
     // If upsert fails on genuine new record, try direct insert
     if (error && !existingCoord) {
       const insertResult = await client
@@ -206,15 +190,8 @@ export async function POST(req: NextRequest) {
 
     if (error) {
       console.error('Supabase error inserting coordinator:', error);
-      const isTableMissing = error.message.includes('does not exist') || error.code === '42P01';
       return NextResponse.json(
-        { 
-          success: false, 
-          error: isTableMissing 
-            ? "Table 'coordinators' does not exist in Supabase. Please run supabase-schema.sql in Supabase SQL Editor."
-            : error.message,
-          code: error.code,
-        },
+        { success: false, error: 'Failed to save coordinator record.' },
         { status: 500 }
       );
     }
@@ -238,7 +215,7 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinators POST error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while saving coordinator to Supabase.' },
+      { success: false, error: 'Internal server error while saving coordinator.' },
       { status: 500 }
     );
   }
@@ -271,10 +248,10 @@ export async function PUT(req: NextRequest) {
     }
     const cleanId = id.trim();
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase client is not connected.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -283,7 +260,15 @@ export async function PUT(req: NextRequest) {
     if (typeof name === 'string' && name.trim()) updatePayload.name = name.trim();
     if (typeof branch === 'string' && branch.trim()) updatePayload.branch = branch.trim();
     if (typeof year === 'string' && year.trim()) updatePayload.year = year.trim();
-    if (typeof password === 'string' && password.trim()) updatePayload.password = hashPassword(password.trim());
+    if (typeof password === 'string' && password.length > 0) {
+      if (!isStrongPassword(password, 8)) {
+        return NextResponse.json(
+          { success: false, error: 'Password must be at least 8 characters long.' },
+          { status: 400 }
+        );
+      }
+      updatePayload.password = await hashPasswordAsync(password);
+    }
     if (typeof initials === 'string' && initials.trim()) updatePayload.initials = initials.trim();
     if (status === 'Active' || status === 'Inactive') updatePayload.status = status;
 
@@ -332,28 +317,16 @@ export async function PUT(req: NextRequest) {
       }
     }
 
-    let { data: updatedRows, error } = await client
+    const { data: updatedRows, error } = await client
       .from('coordinators')
       .update(updatePayload)
       .eq('id', cleanId)
       .select('id');
 
-    if (error && shouldRevokeSession && isMissingSessionColumnError(error)) {
-      const { active_session_id: _omitSid, session_expires_at: _omitExp, ...fallbackPayload } =
-        updatePayload;
-      const fallbackRes = await client
-        .from('coordinators')
-        .update(fallbackPayload)
-        .eq('id', cleanId)
-        .select('id');
-      updatedRows = fallbackRes.data;
-      error = fallbackRes.error;
-    }
-
     if (error) {
       console.error('Supabase error updating coordinator:', error);
       return NextResponse.json(
-        { success: false, error: error.message },
+        { success: false, error: 'Failed to update coordinator.' },
         { status: 500 }
       );
     }
@@ -375,7 +348,7 @@ export async function PUT(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinators PUT error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while updating coordinator.' },
+      { success: false, error: 'Internal server error while updating coordinator.' },
       { status: 500 }
     );
   }
@@ -404,10 +377,10 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase client is not connected.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -421,7 +394,7 @@ export async function DELETE(req: NextRequest) {
     if (error) {
       console.error('Supabase error deleting coordinator:', error);
       return NextResponse.json(
-        { success: false, error: error.message },
+        { success: false, error: 'Failed to delete coordinator.' },
         { status: 500 }
       );
     }
@@ -434,7 +407,7 @@ export async function DELETE(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinators DELETE error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while deleting coordinator.' },
+      { success: false, error: 'Internal server error while deleting coordinator.' },
       { status: 500 }
     );
   }

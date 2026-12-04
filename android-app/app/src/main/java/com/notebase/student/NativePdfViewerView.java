@@ -578,11 +578,7 @@ public class NativePdfViewerView extends View {
             boolean cachePressured = (android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs) < 1500L;
             String desiredKey = i + "_" + desiredTier;
             if (bmp == null) {
-                if (!cachePressured) {
-                    requestPageRender(i, 1);
-                } else {
-                    scheduleCachePressureRetry();
-                }
+                requestPageRender(i, 1);
             } else if (!isScaling && bitmapCache.get(desiredKey) == null) {
                 if (!cachePressured) {
                     requestPageRender(i, desiredTier);

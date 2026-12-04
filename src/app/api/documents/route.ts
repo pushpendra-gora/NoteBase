@@ -1,19 +1,35 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
-import { safeReadJsonBody, verifyActiveAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
-import { isBranchMatch } from '@/lib/coordinatorService';
-import { deleteFileFromGoogleDriveServer } from '@/lib/serverDrive';
+import {
+  safeReadJsonBody,
+  verifyActiveAdminSession,
+  verifyActiveCoordinatorSession,
+  verifyActiveStaffSession,
+} from '@/lib/serverAuth';
+import { getBranchFilterAliases, isBranchMatch } from '@/lib/coordinatorService';
+import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId } from '@/lib/serverDrive';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin
-    ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
-    : undefined;
-  return getSupabaseClient(customUrl, customKey);
+const TRUSTED_DOCUMENT_HOSTS = new Set([
+  'drive.google.com',
+  'drive.usercontent.google.com',
+  'docs.google.com',
+  'lh3.googleusercontent.com',
+]);
+
+function normalizeTrustedDocumentUrl(raw: string): string | null {
+  const safe = normalizeSafeExternalUrl(raw);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    if (parsed.protocol !== 'https:') return null;
+    return TRUSTED_DOCUMENT_HOSTS.has(parsed.hostname.toLowerCase()) ? safe : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -28,16 +44,24 @@ export async function GET(req: NextRequest) {
     const semester = searchParams.get('semester');
     const subject = searchParams.get('subject');
     const type = searchParams.get('type'); // 'Notes' or 'PYQ' or 'All'
-    const search = searchParams.get('search')?.trim() || '';
+    const search = (searchParams.get('search')?.trim() || '').slice(0, 120);
     const limitParam = searchParams.get('limit');
     const offsetParam = searchParams.get('offset');
     const countsOnly = searchParams.get('countsOnly') === '1';
 
-    const limit = limitParam ? Math.min(50, Math.max(1, parseInt(limitParam, 10) || 5)) : null;
+    const isStaff = Boolean(await verifyActiveStaffSession(req));
+    const isScopedCatalog = Boolean(
+      year && year !== 'All' && branch && branch !== 'All' && semester && semester !== 'All'
+    );
+    const maxAllowedLimit = isStaff ? 200 : isScopedCatalog ? 150 : 100;
+    const limit = limitParam
+      ? Math.min(maxAllowedLimit, Math.max(1, parseInt(limitParam, 10) || 10))
+      : isStaff
+      ? null
+      : maxAllowedLimit;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
 
-    const isAdmin = Boolean(await verifyActiveAdminSession(req));
-    const client = resolveClient(req, isAdmin);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
         { success: false, error: 'Database service is unreachable on the server.' },
@@ -45,9 +69,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const branchAliases = branch && branch !== 'All' ? getBranchFilterAliases(branch) : null;
     const applyFilters = (q: any) => {
       if (year && year !== 'All') q = q.eq('year', year);
-      if (branch && branch !== 'All') q = q.eq('branch', branch);
+      if (branchAliases && branchAliases.length > 0) {
+        q = branchAliases.length === 1 ? q.eq('branch', branchAliases[0]) : q.in('branch', branchAliases);
+      }
       if (semester && semester !== 'All') q = q.eq('semester', semester);
       if (subject && subject !== 'All') q = q.eq('subject', subject);
       if (search) {
@@ -65,8 +92,9 @@ export async function GET(req: NextRequest) {
         applyFilters(client.from('pyqs').select('id', { count: 'exact', head: true })),
       ]);
       if (notesRes.error || pyqsRes.error) {
+        console.error('Documents count query error:', notesRes.error || pyqsRes.error);
         return NextResponse.json(
-          { success: false, error: (notesRes.error || pyqsRes.error)?.message || 'Count query failed.' },
+          { success: false, error: 'Failed to load document counts.' },
           { status: 500 }
         );
       }
@@ -84,7 +112,6 @@ export async function GET(req: NextRequest) {
     const allDocs: any[] = [];
     const perTableFetchEnd = limit !== null ? offset + limit : null;
 
-    // Query notes (only lightweight metadata; paginated when limit is supplied, chunked >1000 rows otherwise)
     if (type !== 'PYQ' && type !== 'PYQs') {
       const buildNotesQuery = () =>
         applyFilters(
@@ -99,14 +126,14 @@ export async function GET(req: NextRequest) {
           : await fetchAllRowsPaginated(buildNotesQuery);
 
       if (error) {
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        console.error('Error fetching notes:', error);
+        return NextResponse.json({ success: false, error: 'Failed to load documents.' }, { status: 500 });
       }
       if (data) {
         allDocs.push(...data.map((d: any) => ({ ...d, type: 'Notes' })));
       }
     }
 
-    // Query pyqs (only lightweight metadata; paginated when limit is supplied, chunked >1000 rows otherwise)
     if (type !== 'Notes') {
       const isOnlyPyq = type === 'PYQ' || type === 'PYQs';
       const buildPyqsQuery = () =>
@@ -122,14 +149,14 @@ export async function GET(req: NextRequest) {
           : await fetchAllRowsPaginated(buildPyqsQuery);
 
       if (error) {
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        console.error('Error fetching pyqs:', error);
+        return NextResponse.json({ success: false, error: 'Failed to load documents.' }, { status: 500 });
       }
       if (data) {
         allDocs.push(...data.map((d: any) => ({ ...d, type: 'PYQ' })));
       }
     }
 
-    // Sort globally newest-first
     allDocs.sort((a, b) => {
       const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
       const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
@@ -162,7 +189,7 @@ export async function GET(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/documents GET error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error fetching documents' },
+      { success: false, error: 'Error fetching documents.' },
       { status: 500 }
     );
   }
@@ -203,10 +230,10 @@ export async function POST(req: NextRequest) {
     }
 
     const rawFileUrl = typeof file_url === 'string' ? file_url.trim() : '';
-    const safeFileUrl = rawFileUrl ? normalizeSafeExternalUrl(rawFileUrl) : null;
+    const safeFileUrl = rawFileUrl ? normalizeTrustedDocumentUrl(rawFileUrl) : null;
     if (rawFileUrl && !safeFileUrl) {
       return NextResponse.json(
-        { success: false, error: 'Invalid file URL. Only https://, http://, or gdrive:// links are allowed.' },
+        { success: false, error: 'Invalid file URL. Only https:// Google Drive links are allowed.' },
         { status: 400 }
       );
     }
@@ -214,11 +241,18 @@ export async function POST(req: NextRequest) {
     const rawFilePath = typeof file_path === 'string' ? file_path.trim() : '';
     const isValidDriveScheme = /^gdrive:\/\/[a-zA-Z0-9_-]+$/.test(rawFilePath);
     const safeFilePath = rawFilePath
-      ? (isValidDriveScheme ? rawFilePath : normalizeSafeExternalUrl(rawFilePath))
+      ? (isValidDriveScheme ? rawFilePath : normalizeTrustedDocumentUrl(rawFilePath))
       : null;
     if (rawFilePath && !safeFilePath) {
       return NextResponse.json(
         { success: false, error: 'Invalid file path reference.' },
+        { status: 400 }
+      );
+    }
+
+    if (title.trim().length > 200 || subject.trim().length > 150) {
+      return NextResponse.json(
+        { success: false, error: 'Title (max 200 chars) or Subject (max 150 chars) exceeds length limit.' },
         { status: 400 }
       );
     }
@@ -237,28 +271,34 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not connected on the server. Please check Vercel environment variables.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
 
     const isPyqType = type === 'PYQ' || type === 'PYQs';
     const targetTable = isPyqType ? 'pyqs' : 'notes';
+    const otherTable = isPyqType ? 'notes' : 'pyqs';
     const targetId =
       typeof id === 'string' && id.trim()
-        ? id.trim()
+        ? id.trim().slice(0, 120)
         : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    // Check if document ID already exists (for coordinator ownership verification & accurate counters)
-    const { data: existingDoc } = await client
-      .from(targetTable)
-      .select('id, year, branch, created_at')
-      .eq('id', targetId)
-      .limit(1)
-      .maybeSingle();
+    // Check BOTH tables for ID collision and Coordinator Drive ID cross-tenant reuse
+    const [{ data: existingDoc }, { data: otherTableCollision }] = await Promise.all([
+      client.from(targetTable).select('id, year, branch, created_at').eq('id', targetId).limit(1).maybeSingle(),
+      client.from(otherTable).select('id').eq('id', targetId).limit(1).maybeSingle(),
+    ]);
+
+    if (otherTableCollision) {
+      return NextResponse.json(
+        { success: false, error: 'Document ID collision across tables.' },
+        { status: 409 }
+      );
+    }
 
     if (!adminSession && coordSession && existingDoc) {
       if (
@@ -274,6 +314,36 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    if (!adminSession && coordSession) {
+      const candidateDriveId = extractGoogleDriveFileId(safeFileUrl || safeFilePath || '');
+      if (candidateDriveId) {
+        const [nDrive, pDrive] = await Promise.all([
+          client
+            .from('notes')
+            .select('id, year, branch, file_url, file_path')
+            .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
+          client
+            .from('pyqs')
+            .select('id, year, branch, file_url, file_path')
+            .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
+        ]);
+        const otherBranchRef = [...(nDrive.data || []), ...(pDrive.data || [])].some((r: any) => {
+          const sameId = r.id === targetId;
+          if (sameId) return false;
+          const matchesTargetDrive =
+            extractGoogleDriveFileId(r.file_url) === candidateDriveId ||
+            extractGoogleDriveFileId(r.file_path) === candidateDriveId;
+          return matchesTargetDrive;
+        });
+        if (otherBranchRef) {
+          return NextResponse.json(
+            { success: false, error: 'Forbidden. That Google Drive file is already linked to another document.' },
+            { status: 403 }
+          );
+        }
+      }
+    }
+
     const payload = {
       id: targetId,
       title: title.trim(),
@@ -281,10 +351,10 @@ export async function POST(req: NextRequest) {
       branch: branch.trim(),
       semester: semester.trim(),
       subject: subject.trim(),
-      code: (typeof code === 'string' && code.trim()) ? code.trim() : (isPyqType ? 'PYQ101' : 'DOC101'),
-      pages: typeof pages === 'number' && pages > 0 ? pages : 0,
-      size: typeof size === 'string' && size.trim() ? size.trim() : '',
-      owner: (typeof owner === 'string' && owner.trim()) ? owner.trim() : 'Department Faculty',
+      code: (typeof code === 'string' && code.trim()) ? code.trim().slice(0, 32) : (isPyqType ? 'PYQ101' : 'DOC101'),
+      pages: typeof pages === 'number' && pages > 0 ? Math.min(10000, Math.floor(pages)) : 0,
+      size: typeof size === 'string' && size.trim() ? size.trim().slice(0, 32) : '',
+      owner: (typeof owner === 'string' && owner.trim()) ? owner.trim().slice(0, 100) : 'Department Faculty',
       file_url: safeFileUrl,
       file_path: safeFilePath,
       created_at: existingDoc?.created_at || new Date().toISOString(),
@@ -309,7 +379,7 @@ export async function POST(req: NextRequest) {
     if (error) {
       console.error(`Error saving document to ${targetTable}:`, error);
       return NextResponse.json(
-        { success: false, error: `Supabase database error: ${error.message} (table: ${targetTable})` },
+        { success: false, error: 'Failed to save document metadata to database.' },
         { status: 500 }
       );
     }
@@ -372,17 +442,26 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    if (title.trim().length > 200) {
+      return NextResponse.json(
+        { success: false, error: 'Document title cannot exceed 200 characters.' },
+        { status: 400 }
+      );
+    }
+
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase client is not connected.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
 
     const cleanId = id.trim();
+    const cleanTitle = title.trim();
+    let updatedCount = 0;
 
-    // If Coordinator, verify target document belongs to their assigned Year & Branch
+    // Verify per-table ownership strictly so a same-id row in the other table is never mutated
     if (!adminSession && coordSession) {
       const [nRes, pRes] = await Promise.all([
         type !== 'PYQ' && type !== 'PYQs'
@@ -392,30 +471,55 @@ export async function PATCH(req: NextRequest) {
           ? client.from('pyqs').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
           : Promise.resolve({ data: null }),
       ]);
-      const row = nRes.data || pRes.data;
-      if (
-        !row ||
-        row.year !== coordSession.year ||
-        !coordSession.branch ||
-        !isBranchMatch(row.branch, coordSession.branch)
-      ) {
+      const ownsNotes = Boolean(
+        nRes.data &&
+          nRes.data.year === coordSession.year &&
+          coordSession.branch &&
+          isBranchMatch(nRes.data.branch, coordSession.branch)
+      );
+      const ownsPyqs = Boolean(
+        pRes.data &&
+          pRes.data.year === coordSession.year &&
+          coordSession.branch &&
+          isBranchMatch(pRes.data.branch, coordSession.branch)
+      );
+
+      if (!ownsNotes && !ownsPyqs) {
         return NextResponse.json(
           { success: false, error: 'Forbidden. You cannot modify documents outside your assigned Year & Branch.' },
           { status: 403 }
         );
       }
-    }
 
-    const cleanTitle = title.trim();
-    let updatedCount = 0;
-
-    if (type === 'PYQ' || type === 'PYQs') {
+      if (ownsNotes) {
+        const { data: rows, error } = await client.from('notes').update({ title: cleanTitle }).eq('id', cleanId).select('id');
+        if (error) {
+          console.error('Documents PATCH notes error:', error);
+          return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
+        }
+        updatedCount += rows?.length || 0;
+      }
+      if (ownsPyqs) {
+        const { data: rows, error } = await client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id');
+        if (error) {
+          console.error('Documents PATCH pyqs error:', error);
+          return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
+        }
+        updatedCount += rows?.length || 0;
+      }
+    } else if (type === 'PYQ' || type === 'PYQs') {
       const { data: rows, error } = await client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id');
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      if (error) {
+        console.error('Documents PATCH pyqs error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
+      }
       updatedCount = rows?.length || 0;
     } else if (type === 'Notes') {
       const { data: rows, error } = await client.from('notes').update({ title: cleanTitle }).eq('id', cleanId).select('id');
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      if (error) {
+        console.error('Documents PATCH notes error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
+      }
       updatedCount = rows?.length || 0;
     } else {
       const [nUpd, pUpd] = await Promise.all([
@@ -423,8 +527,9 @@ export async function PATCH(req: NextRequest) {
         client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id'),
       ]);
       if (nUpd.error || pUpd.error) {
+        console.error('Documents PATCH multi-table error:', nUpd.error || pUpd.error);
         return NextResponse.json(
-          { success: false, error: (nUpd.error || pUpd.error)?.message || 'Failed to update document.' },
+          { success: false, error: 'Failed to update document.' },
           { status: 500 }
         );
       }
@@ -439,7 +544,7 @@ export async function PATCH(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/documents PATCH error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while updating document.' },
+      { success: false, error: 'Internal server error while updating document.' },
       { status: 500 }
     );
   }
@@ -469,10 +574,10 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase client is not connected.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -526,19 +631,31 @@ export async function DELETE(req: NextRequest) {
 
     if (type === 'PYQ' || type === 'PYQs') {
       const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      if (error) {
+        console.error('Documents DELETE pyqs error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
+      }
       deletedPyqsRows = delData || [];
     } else if (type === 'Notes') {
       const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      if (error) {
+        console.error('Documents DELETE notes error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
+      }
       deletedNotesRows = delData || [];
     } else if (dbRow?._table === 'notes') {
       const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      if (error) {
+        console.error('Documents DELETE notes error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
+      }
       deletedNotesRows = delData || [];
     } else if (dbRow?._table === 'pyqs') {
       const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
-      if (error) return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      if (error) {
+        console.error('Documents DELETE pyqs error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
+      }
       deletedPyqsRows = delData || [];
     } else {
       const [nDel, pDel] = await Promise.all([
@@ -546,8 +663,9 @@ export async function DELETE(req: NextRequest) {
         client.from('pyqs').delete().eq('id', id).select('id, year'),
       ]);
       if (nDel.error || pDel.error) {
+        console.error('Documents DELETE multi error:', nDel.error || pDel.error);
         return NextResponse.json(
-          { success: false, error: (nDel.error || pDel.error)?.message || 'Failed to delete document.' },
+          { success: false, error: 'Failed to delete document.' },
           { status: 500 }
         );
       }
@@ -555,8 +673,34 @@ export async function DELETE(req: NextRequest) {
       deletedPyqsRows = pDel.data || [];
     }
 
+    let canTrashDriveFile =
+      deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || Boolean(adminSession && (paramFileUrl || paramFilePath));
+    if (canTrashDriveFile && !adminSession && coordSession && fileRefToDelete) {
+      const targetDriveId = extractGoogleDriveFileId(fileRefToDelete);
+      if (targetDriveId) {
+        const [remNotes, remPyqs] = await Promise.all([
+          client
+            .from('notes')
+            .select('id, file_url, file_path')
+            .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
+          client
+            .from('pyqs')
+            .select('id, file_url, file_path')
+            .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
+        ]);
+        const stillReferencedElsewhere = [...(remNotes.data || []), ...(remPyqs.data || [])].some(
+          (r: any) =>
+            extractGoogleDriveFileId(r.file_url) === targetDriveId ||
+            extractGoogleDriveFileId(r.file_path) === targetDriveId
+        );
+        if (stillReferencedElsewhere) {
+          canTrashDriveFile = false;
+        }
+      }
+    }
+
     const driveResult: Awaited<ReturnType<typeof deleteFileFromGoogleDriveServer>> =
-      deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || (adminSession && (paramFileUrl || paramFilePath))
+      canTrashDriveFile
         ? await deleteFileFromGoogleDriveServer(fileRefToDelete, client)
         : { attempted: false, deleted: false };
 
@@ -583,7 +727,7 @@ export async function DELETE(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/documents DELETE error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while deleting document.' },
+      { success: false, error: 'Internal server error while deleting document.' },
       { status: 500 }
     );
   }

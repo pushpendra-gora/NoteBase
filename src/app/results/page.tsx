@@ -40,7 +40,13 @@ import {
   removeOfflineFileBlob,
 } from '../../lib/offlineCache';
 import { formatFileSize } from '../../lib/pdfMetadata';
-import { normalizeSafeEmbedUrl, normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
+import {
+  normalizeSafeEmbedUrl,
+  normalizeSafeExternalUrl,
+  normalizeTrustedEmbedUrl,
+  openSafeExternalUrl,
+  TRUSTED_LECTURE_EMBED_HOSTS,
+} from '../../lib/urlSafety';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 
 function ResultsContent() {
@@ -911,10 +917,10 @@ function ResultsContent() {
       return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&enablejsapi=1&fs=1`;
     }
 
-    if (trimmed.includes('youtube.com/embed/') && normalizeSafeEmbedUrl(trimmed)) {
-      const safe = normalizeSafeEmbedUrl(trimmed)!;
-      const glue = safe.includes('?') ? '&' : '?';
-      return `${safe}${glue}autoplay=1&rel=0&modestbranding=1&fs=1&enablejsapi=1`;
+    const embedCandidate = normalizeTrustedEmbedUrl(trimmed, TRUSTED_LECTURE_EMBED_HOSTS);
+    if (embedCandidate && embedCandidate.includes('youtube.com/embed/')) {
+      const glue = embedCandidate.includes('?') ? '&' : '?';
+      return `${embedCandidate}${glue}autoplay=1&rel=0&modestbranding=1&fs=1&enablejsapi=1`;
     }
 
     const driveMatch =
@@ -924,7 +930,7 @@ function ResultsContent() {
       return `https://drive.google.com/file/d/${driveMatch[1]}/preview`;
     }
 
-    return normalizeSafeEmbedUrl(trimmed) || '';
+    return normalizeTrustedEmbedUrl(trimmed, TRUSTED_LECTURE_EMBED_HOSTS) || '';
   };
 
   const handleOpenInYouTubeApp = (link?: string) => {
@@ -1524,10 +1530,10 @@ function ResultsContent() {
           ref={videoPlayerContainerRef}
           className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-0 sm:p-4 md:p-6 animate-in fade-in duration-150"
         >
-          <div className="bg-slate-900 w-full h-[100dvh] sm:h-auto sm:max-h-[92vh] max-w-4xl rounded-none sm:rounded-3xl border-0 sm:border border-slate-800 shadow-2xl overflow-hidden flex flex-col landscape:fixed landscape:inset-0 landscape:h-screen landscape:w-screen landscape:max-w-none landscape:rounded-none landscape:z-50 animate-in zoom-in-95 duration-150">
+          <div className="bg-slate-900 w-full h-[100dvh] sm:h-auto sm:max-h-[92vh] max-w-4xl rounded-none sm:rounded-3xl border-0 sm:border border-slate-800 shadow-2xl overflow-hidden flex flex-col landscape:fixed landscape:inset-0 landscape:h-screen landscape:w-screen landscape:max-w-none landscape:rounded-none md:landscape:static md:landscape:h-auto md:landscape:max-h-[92vh] md:landscape:w-full md:landscape:max-w-4xl md:landscape:rounded-3xl landscape:z-50 animate-in zoom-in-95 duration-150">
             
-            {/* Modal Top Bar: Shown in portrait, auto-collapsed on mobile landscape for immersive 100% video */}
-            <div className="pt-[max(env(safe-area-inset-top),1.5rem)] pb-2.5 px-4 sm:py-3.5 sm:px-6 border-b border-slate-800 flex items-center justify-between bg-slate-900 text-white gap-2 shrink-0 landscape:hidden sm:landscape:flex">
+            {/* Modal Top Bar: Shown in portrait & desktop, auto-collapsed on mobile landscape for immersive 100% video */}
+            <div className="pt-[max(env(safe-area-inset-top),1.5rem)] pb-2.5 px-4 sm:py-3.5 sm:px-6 border-b border-slate-800 flex items-center justify-between bg-slate-900 text-white gap-2 shrink-0 landscape:hidden md:landscape:flex">
               <div className="space-y-0.5 min-w-0 flex-1">
                 <div className="flex items-center space-x-2 min-w-0">
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 shrink-0">
@@ -1572,7 +1578,8 @@ function ResultsContent() {
                   src={getYouTubeEmbedUrl(activeLecture.link)}
                   title={activeLecture.title}
                   className="w-full h-full border-0"
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                  sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+                  allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
                   allowFullScreen
                 />
               ) : (
@@ -1585,15 +1592,15 @@ function ResultsContent() {
               <button
                 type="button"
                 onClick={closeLectureModal}
-                className="hidden landscape:flex sm:landscape:hidden absolute top-4 right-4 z-30 w-10 h-10 rounded-full bg-black/60 hover:bg-black/90 text-white items-center justify-center backdrop-blur-md border border-white/20 transition-all shadow-xl cursor-pointer"
+                className="hidden landscape:flex md:landscape:hidden absolute top-4 right-4 z-30 w-10 h-10 rounded-full bg-black/60 hover:bg-black/90 text-white items-center justify-center backdrop-blur-md border border-white/20 transition-all shadow-xl cursor-pointer"
                 aria-label="Exit Fullscreen Video"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Bottom Info Bar: Shown in portrait, auto-collapsed in landscape */}
-            <div className="p-3.5 sm:p-5 bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400 border-t border-slate-800/80 pb-[max(env(safe-area-inset-bottom),1rem)] sm:pb-5 landscape:hidden sm:landscape:flex">
+            {/* Bottom Info Bar: Shown in portrait & desktop, auto-collapsed on mobile landscape */}
+            <div className="p-3.5 sm:p-5 bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400 border-t border-slate-800/80 pb-[max(env(safe-area-inset-bottom),1rem)] sm:pb-5 landscape:hidden md:landscape:flex">
               <div className="space-y-0.5 min-w-0">
                 <p className="text-slate-200 font-semibold text-xs sm:text-sm truncate">
                   {activeLecture.faculty || 'Department Faculty'}
@@ -1631,6 +1638,11 @@ function ResultsContent() {
         </div>
       )}
 
+      {downloadSuccess && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold shadow-lg pointer-events-none animate-in fade-in duration-150">
+          Download started — saving to Downloads
+        </div>
+      )}
     </div>
   );
 }

@@ -3,40 +3,40 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import {
   ADMIN_COOKIE_NAME,
+  ADMIN_SESSION_TTL_SECONDS,
+  checkPersistentRateLimit,
   createSignedSessionToken,
   formatRetryDuration,
   getAdminSession,
   getClientIp,
-  hashPassword,
-  isLoginRateLimited,
-  isMissingSessionColumnError,
+  hashPasswordAsync,
+  isLatestPasswordHashFormat,
   isSafeCredentialInput,
-  recordFailedLoginAttempt,
-  resetLoginRateLimit,
+  isStrongPassword,
+  recordPersistentFailedAttempt,
+  resetPersistentRateLimit,
   revokeSessionToken,
   safeReadJsonBody,
   timingSafeEqualString,
   verifyActiveAdminSession,
-  verifyPassword,
+  verifyDummyPasswordAsync,
+  verifyPasswordAsync,
 } from '@/lib/serverAuth';
 
 export const dynamic = 'force-dynamic';
 
 /**
- * Helper to fetch credentials securely on the server.
- * Automatically upgrades any legacy plaintext password in `admin_credentials` to a salted `scrypt$` hash.
+ * Upgrades legacy plaintext or older-cost scrypt hashes to latest PHC scrypt format on successful login.
  */
-async function ensureRowHashed(
+async function upgradeAdminPasswordHash(
   client: NonNullable<ReturnType<typeof getSupabaseClient>>,
   rowId: string,
-  rawPassword: string
-): Promise<string> {
-  const clean = (rawPassword || '').trim();
-  if (!clean) return clean;
-  if (clean.startsWith('scrypt$')) return clean;
-
-  const hashed = hashPassword(clean);
+  plainPassword: string,
+  storedPassword: string
+): Promise<void> {
+  if (isLatestPasswordHashFormat(storedPassword)) return;
   try {
+    const hashed = await hashPasswordAsync(plainPassword);
     await client
       .from('admin_credentials')
       .update({
@@ -44,82 +44,56 @@ async function ensureRowHashed(
         updated_at: new Date().toISOString(),
       })
       .eq('id', rowId);
-    return hashed;
   } catch {
-    return clean;
+    // Non-fatal hash upgrade
   }
 }
 
-function isMissingAdminTableError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
-  return (
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    (msg.includes('admin_credentials') && (msg.includes('does not exist') || msg.includes('schema cache')))
-  );
-}
-
-async function getAdminServerCredentials(targetId?: string): Promise<{ id: string; password: string }> {
-  const client = getSupabaseClient();
-  const defaultId = process.env.ADMIN_DEFAULT_ID || 'admin';
-  const defaultPassword = process.env.ADMIN_DEFAULT_PASSWORD || 'admin123';
-
-  if (!client) {
-    return { id: defaultId, password: hashPassword(defaultPassword) };
-  }
-
-  if (targetId) {
-    const { data: exactData, error: exactErr } = await client
-      .from('admin_credentials')
-      .select('id, password')
-      .eq('id', targetId)
-      .limit(1);
-
-    if (exactErr && !isMissingAdminTableError(exactErr)) {
-      throw new Error(`Database error verifying admin credentials: ${exactErr.message}`);
-    }
-
-    if (!exactErr && exactData && exactData.length > 0) {
-      const rowId = exactData[0].id || defaultId;
-      const storedPass = exactData[0].password || '';
-      const finalPass = storedPass
-        ? await ensureRowHashed(client, rowId, storedPass)
-        : hashPassword(defaultPassword);
-      return { id: rowId, password: finalPass };
-    }
-  }
-
+async function getAdminRowFromDb(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>
+): Promise<{ id: string; password: string } | null> {
   const { data, error } = await client
     .from('admin_credentials')
     .select('id, password')
     .limit(1);
 
   if (error) {
-    if (isMissingAdminTableError(error)) {
-      return { id: defaultId, password: hashPassword(defaultPassword) };
-    }
-    throw new Error(`Database error reading admin credentials: ${error.message}`);
+    throw new Error('Database error reading admin credentials.');
   }
 
-  if (!data || data.length === 0) {
-    // Seed default admin with hashed password strictly when table is genuinely empty
-    const hashedDefault = hashPassword(defaultPassword);
-    const defaultAdmin = { id: defaultId, password: hashedDefault, updated_at: new Date().toISOString() };
-    await client.from('admin_credentials').upsert(defaultAdmin);
-    return { id: defaultId, password: hashedDefault };
+  if (Array.isArray(data) && data.length > 0 && data[0]?.id && data[0]?.password) {
+    return { id: String(data[0].id).trim(), password: String(data[0].password) };
   }
 
-  const rowId = data[0].id || defaultId;
-  const storedPass = data[0].password || '';
-  const finalPass = storedPass
-    ? await ensureRowHashed(client, rowId, storedPass)
-    : hashPassword(defaultPassword);
+  // First-time bootstrap strictly when table is genuinely empty AND ADMIN_DEFAULT_PASSWORD (>= 8 chars) is explicitly set
+  const defaultId = (process.env.ADMIN_DEFAULT_ID || 'admin').trim() || 'admin';
+  const bootstrapPass = (process.env.ADMIN_DEFAULT_PASSWORD || '').trim();
+  if (!isStrongPassword(bootstrapPass, 8)) {
+    return null;
+  }
 
-  return {
-    id: rowId,
-    password: finalPass,
-  };
+  const hashedDefault = await hashPasswordAsync(bootstrapPass);
+  const { error: seedErr } = await client.from('admin_credentials').upsert({
+    id: defaultId,
+    password: hashedDefault,
+    updated_at: new Date().toISOString(),
+  });
+  if (seedErr) {
+    return null;
+  }
+  return { id: defaultId, password: hashedDefault };
+}
+
+function setAdminSessionCookie(response: NextResponse, id: string, jti: string) {
+  response.cookies.set({
+    name: ADMIN_COOKIE_NAME,
+    value: createSignedSessionToken('admin', { id, jti }, ADMIN_SESSION_TTL_SECONDS),
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    maxAge: ADMIN_SESSION_TTL_SECONDS,
+  });
 }
 
 /**
@@ -143,31 +117,55 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const client = getSupabaseClient();
+      if (!client) {
+        return NextResponse.json(
+          { success: false, error: 'Database service is unavailable. Verify server environment configuration.' },
+          { status: 503 }
+        );
+      }
+
+      const cleanId = id.trim();
       const ipKey = `admin-login:${getClientIp(req)}`;
-      const limit = isLoginRateLimited(ipKey);
-      if (!limit.allowed) {
+      const acctKey = `admin-acct:${cleanId.toLowerCase()}`;
+      const [ipLimit, acctLimit] = await Promise.all([
+        checkPersistentRateLimit(client, ipKey),
+        checkPersistentRateLimit(client, acctKey, 5),
+      ]);
+      if (!ipLimit.allowed || !acctLimit.allowed) {
+        const retrySec = Math.max(ipLimit.retryAfterSec, acctLimit.retryAfterSec);
         return NextResponse.json(
           {
             success: false,
-            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(limit.retryAfterSec)}.`,
+            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(retrySec)}.`,
           },
           { status: 429 }
         );
       }
 
-      const cleanId = id.trim();
-      const creds = await getAdminServerCredentials(cleanId);
+      const creds = await getAdminRowFromDb(client);
+      if (!creds) {
+        return NextResponse.json(
+          { success: false, error: 'Admin account is not initialized in database.' },
+          { status: 503 }
+        );
+      }
 
-      const isIdMatch = timingSafeEqualString(cleanId, (creds.id || '').trim());
-      const isPassMatch = verifyPassword(password, creds.password);
+      const isIdMatch = timingSafeEqualString(cleanId, creds.id);
+      const isPassMatch = isIdMatch
+        ? await verifyPasswordAsync(password, creds.password)
+        : (await verifyDummyPasswordAsync(), false);
 
       if (!isIdMatch || !isPassMatch) {
-        const attempt = recordFailedLoginAttempt(ipKey);
-        if (attempt.locked) {
+        const [ipAttempt] = await Promise.all([
+          recordPersistentFailedAttempt(client, ipKey),
+          recordPersistentFailedAttempt(client, acctKey, 5),
+        ]);
+        if (ipAttempt.locked) {
           return NextResponse.json(
             {
               success: false,
-              error: `3 incorrect login attempts. Admin login is locked for ${formatRetryDuration(attempt.retryAfterSec)}.`,
+              error: `3 incorrect login attempts. Admin login is locked for ${formatRetryDuration(ipAttempt.retryAfterSec)}.`,
             },
             { status: 429 }
           );
@@ -175,42 +173,33 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           {
             success: false,
-            error: `Invalid Admin ID or Password. ${attempt.attemptsRemaining} attempt(s) remaining before a 15-minute lockout.`,
+            error: `Invalid Admin ID or Password. ${ipAttempt.attemptsRemaining} attempt(s) remaining before a 15-minute lockout.`,
           },
           { status: 401 }
         );
       }
 
-      resetLoginRateLimit(ipKey);
+      await Promise.all([
+        resetPersistentRateLimit(client, ipKey),
+        resetPersistentRateLimit(client, acctKey),
+        upgradeAdminPasswordHash(client, creds.id, password, creds.password),
+      ]);
 
       const newSessionJti = crypto.randomBytes(16).toString('hex');
-      const client = getSupabaseClient();
-      if (client) {
-        const { error: sessErr } = await client
-          .from('admin_credentials')
-          .update({ active_session_id: newSessionJti })
-          .eq('id', creds.id);
-        if (sessErr && !isMissingSessionColumnError(sessErr) && !isMissingAdminTableError(sessErr)) {
-          return NextResponse.json({ success: false, error: sessErr.message }, { status: 500 });
-        }
+      const { error: sessErr } = await client
+        .from('admin_credentials')
+        .update({ active_session_id: newSessionJti })
+        .eq('id', creds.id);
+      if (sessErr) {
+        console.error('Admin session persistence error:', sessErr.message);
+        return NextResponse.json({ success: false, error: 'Failed to establish session.' }, { status: 500 });
       }
 
-      // Login success: Set signed secure session cookie
       const response = NextResponse.json({
         success: true,
         adminId: creds.id,
       });
-
-      response.cookies.set({
-        name: ADMIN_COOKIE_NAME,
-        value: createSignedSessionToken('admin', { id: creds.id, jti: newSessionJti }),
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 60 * 60 * 24 * 7, // 7 days
-      });
-
+      setAdminSessionCookie(response, creds.id, newSessionJti);
       return response;
     }
 
@@ -224,6 +213,26 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const client = getSupabaseClient();
+      if (!client) {
+        return NextResponse.json(
+          { success: false, error: 'Database service is unavailable.' },
+          { status: 503 }
+        );
+      }
+
+      const pwRateKey = `admin-pwchange:${session.id}`;
+      const pwLimit = await checkPersistentRateLimit(client, pwRateKey, 5);
+      if (!pwLimit.allowed) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Too many failed attempts. Please try again after ${formatRetryDuration(pwLimit.retryAfterSec)}.`,
+          },
+          { status: 429 }
+        );
+      }
+
       if (!isSafeCredentialInput(currentPassword, 128)) {
         return NextResponse.json(
           { success: false, error: 'Current password is required to update Admin account credentials.' },
@@ -232,7 +241,7 @@ export async function POST(req: NextRequest) {
       }
 
       const cleanNewId = typeof newId === 'string' ? newId.trim() : '';
-      const cleanNewPassword = typeof newPassword === 'string' ? newPassword.trim() : '';
+      const rawNewPassword = typeof newPassword === 'string' ? newPassword : '';
 
       if (cleanNewId.length > 0 && (!isSafeCredentialInput(newId, 64) || cleanNewId.length < 3)) {
         return NextResponse.json(
@@ -241,38 +250,36 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (cleanNewPassword.length > 0 && (!isSafeCredentialInput(newPassword, 128) || cleanNewPassword.length < 6)) {
+      if (rawNewPassword.length > 0 && !isStrongPassword(rawNewPassword, 8)) {
         return NextResponse.json(
-          { success: false, error: 'New password must be at least 6 characters long.' },
+          { success: false, error: 'New password must be at least 8 characters long.' },
           { status: 400 }
         );
       }
 
-      const creds = await getAdminServerCredentials(session.id);
+      const creds = await getAdminRowFromDb(client);
+      if (!creds || creds.id !== session.id) {
+        return NextResponse.json({ success: false, error: 'Admin account not found.' }, { status: 404 });
+      }
 
-      if (!verifyPassword(currentPassword, creds.password)) {
+      const isCurrentPassValid = await verifyPasswordAsync(currentPassword, creds.password);
+      if (!isCurrentPassValid) {
+        await recordPersistentFailedAttempt(client, pwRateKey, 5);
         return NextResponse.json(
           { success: false, error: 'Current password does not match.' },
           { status: 400 }
         );
       }
+      await resetPersistentRateLimit(client, pwRateKey);
 
       const targetId = cleanNewId || creds.id;
       const isIdChanging = targetId !== creds.id;
-      const isPassChanging = cleanNewPassword.length > 0;
+      const isPassChanging = rawNewPassword.length > 0;
 
       if (!isIdChanging && !isPassChanging) {
         return NextResponse.json(
-          { success: false, error: 'Please enter a new Admin ID or a new password (min 6 chars).' },
+          { success: false, error: 'Please enter a new Admin ID or a new password (min 8 chars).' },
           { status: 400 }
-        );
-      }
-
-      const client = getSupabaseClient();
-      if (!client) {
-        return NextResponse.json(
-          { success: false, error: 'Supabase database is not configured on the server. Cannot update Admin credentials.' },
-          { status: 503 }
         );
       }
 
@@ -285,7 +292,8 @@ export async function POST(req: NextRequest) {
           .maybeSingle();
 
         if (collisionErr) {
-          return NextResponse.json({ success: false, error: collisionErr.message }, { status: 500 });
+          console.error('Admin ID collision check error:', collisionErr.message);
+          return NextResponse.json({ success: false, error: 'Failed to verify Admin ID availability.' }, { status: 500 });
         }
         if (collision) {
           return NextResponse.json(
@@ -295,88 +303,34 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      const { data: existingRow, error: lookupErr } = await client
-        .from('admin_credentials')
-        .select('id')
-        .eq('id', creds.id)
-        .limit(1)
-        .maybeSingle();
-
-      if (lookupErr) {
-        return NextResponse.json({ success: false, error: lookupErr.message }, { status: 500 });
-      }
-
-      const hashedNewPassword = isPassChanging ? hashPassword(cleanNewPassword) : null;
+      const hashedNewPassword = isPassChanging ? await hashPasswordAsync(rawNewPassword) : null;
       const nowIso = new Date().toISOString();
       const rotatedJti = crypto.randomBytes(16).toString('hex');
 
-      let dbError: any = null;
-      let affectedRowCount = 0;
-      if (existingRow) {
-        const updatePayload: Record<string, any> = {
-          updated_at: nowIso,
-          active_session_id: rotatedJti,
-        };
-        if (isIdChanging) updatePayload.id = targetId;
-        if (hashedNewPassword) updatePayload.password = hashedNewPassword;
+      const updatePayload: Record<string, any> = {
+        updated_at: nowIso,
+        active_session_id: rotatedJti,
+      };
+      if (isIdChanging) updatePayload.id = targetId;
+      if (hashedNewPassword) updatePayload.password = hashedNewPassword;
 
-        let { data: updatedRows, error: updateErr } = await client
-          .from('admin_credentials')
-          .update(updatePayload)
-          .eq('id', creds.id)
-          .select('id');
+      const { data: updatedRows, error: updateErr } = await client
+        .from('admin_credentials')
+        .update(updatePayload)
+        .eq('id', creds.id)
+        .select('id');
 
-        if (updateErr && isMissingSessionColumnError(updateErr)) {
-          const { active_session_id: _omitSid, ...fallbackPayload } = updatePayload;
-          const fallbackRes = await client
-            .from('admin_credentials')
-            .update(fallbackPayload)
-            .eq('id', creds.id)
-            .select('id');
-          updatedRows = fallbackRes.data;
-          updateErr = fallbackRes.error;
-        }
-        dbError = updateErr;
-        affectedRowCount = Array.isArray(updatedRows) ? updatedRows.length : 0;
-      } else {
-        const insertPayload: Record<string, any> = {
-          id: targetId,
-          password: hashedNewPassword || creds.password,
-          updated_at: nowIso,
-          active_session_id: rotatedJti,
-        };
-        let { data: insertedRows, error: insertErr } = await client
-          .from('admin_credentials')
-          .insert(insertPayload)
-          .select('id');
-
-        if (insertErr && isMissingSessionColumnError(insertErr)) {
-          const { active_session_id: _omitSid, ...fallbackInsert } = insertPayload;
-          const fallbackRes = await client
-            .from('admin_credentials')
-            .insert(fallbackInsert)
-            .select('id');
-          insertedRows = fallbackRes.data;
-          insertErr = fallbackRes.error;
-        }
-        dbError = insertErr;
-        affectedRowCount = Array.isArray(insertedRows) ? insertedRows.length : 0;
-      }
-
-      if (dbError) {
+      if (updateErr) {
+        console.error('Admin credentials update error:', updateErr.message);
         return NextResponse.json(
-          { success: false, error: dbError.message },
+          { success: false, error: 'Failed to update Admin credentials in database.' },
           { status: 500 }
         );
       }
 
-      if (affectedRowCount === 0) {
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
         return NextResponse.json(
-          {
-            success: false,
-            error:
-              'Database update did not modify any row in admin_credentials. Please verify Supabase RLS policies or SUPABASE_SERVICE_ROLE_KEY.',
-          },
+          { success: false, error: 'Unable to update Admin credentials.' },
           { status: 500 }
         );
       }
@@ -397,17 +351,7 @@ export async function POST(req: NextRequest) {
         adminId: targetId,
         message: successMessage,
       });
-
-      response.cookies.set({
-        name: ADMIN_COOKIE_NAME,
-        value: createSignedSessionToken('admin', { id: targetId, jti: rotatedJti }),
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 60 * 60 * 24 * 7,
-      });
-
+      setAdminSessionCookie(response, targetId, rotatedJti);
       return response;
     }
 
@@ -417,26 +361,15 @@ export async function POST(req: NextRequest) {
       if (session?.jti) {
         revokeSessionToken(session.jti, session.exp);
       }
-      if (session?.id) {
+      if (session?.id && session?.jti) {
         const client = getSupabaseClient();
         if (client) {
-          const nowIso = new Date().toISOString();
-          let query = client
+          const { error: logoutErr } = await client
             .from('admin_credentials')
-            .update({ active_session_id: null, updated_at: nowIso })
-            .eq('id', session.id);
-          if (session.jti) {
-            query = query.eq('active_session_id', session.jti);
-          }
-          let { error: logoutErr } = await query;
-          if (logoutErr && isMissingSessionColumnError(logoutErr)) {
-            const fallbackRes = await client
-              .from('admin_credentials')
-              .update({ updated_at: nowIso })
-              .eq('id', session.id);
-            logoutErr = fallbackRes.error;
-          }
-          if (logoutErr && !isMissingSessionColumnError(logoutErr) && !isMissingAdminTableError(logoutErr)) {
+            .update({ active_session_id: null, updated_at: new Date().toISOString() })
+            .eq('id', session.id)
+            .eq('active_session_id', session.jti);
+          if (logoutErr) {
             console.warn('Admin logout DB revocation warning:', logoutErr.message);
           }
         }
@@ -450,20 +383,19 @@ export async function POST(req: NextRequest) {
   } catch (error: any) {
     console.error('Admin Auth Error:', error);
     return NextResponse.json(
-      { success: false, error: error?.message || 'Internal server error.' },
+      { success: false, error: 'Internal server error.' },
       { status: 500 }
     );
   }
 }
 
 /**
- * GET handler to check session status (also ensures any legacy plaintext admin password in DB is upgraded to scrypt$)
+ * GET handler to check session status (read-only verification).
  */
 export async function GET(req: NextRequest) {
   const session = await verifyActiveAdminSession(req);
   if (session) {
-    const creds = await getAdminServerCredentials(session.id).catch(() => null);
-    return NextResponse.json({ authenticated: true, adminId: creds?.id || session.id });
+    return NextResponse.json({ authenticated: true, adminId: session.id });
   }
   const res = NextResponse.json({ authenticated: false });
   res.cookies.delete(ADMIN_COOKIE_NAME);

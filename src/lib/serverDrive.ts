@@ -33,12 +33,22 @@ export function extractGoogleDriveFileId(rawUrl?: string | null): string | null 
   const gdriveMatch = trimmed.match(/^gdrive:\/\/([a-zA-Z0-9_-]+)/);
   if (gdriveMatch?.[1]) return gdriveMatch[1];
 
-  const fileDMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
-  if (fileDMatch?.[1]) return fileDMatch[1];
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const isDriveHost =
+      host === 'drive.google.com' ||
+      host === 'drive.usercontent.google.com' ||
+      host === 'docs.google.com';
+    if (!isDriveHost) return null;
 
-  if (trimmed.includes('drive.google.com') || trimmed.includes('drive.usercontent.google.com')) {
-    const idMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-    if (idMatch?.[1]) return idMatch[1];
+    const fileDMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (fileDMatch?.[1]) return fileDMatch[1];
+
+    const idParam = parsed.searchParams.get('id');
+    if (idParam && /^[a-zA-Z0-9_-]+$/.test(idParam)) return idParam;
+  } catch {
+    return null;
   }
 
   return null;
@@ -61,17 +71,15 @@ export function getConfiguredEnvDrives(): { drives: ServerDriveEntry[]; maxSlotN
   const drives: ServerDriveEntry[] = [];
   let maxSlotNumber = 1;
 
-  // Slot 1 (Primary): unnumbered or _1_ env vars
+  // Slot 1 (Primary): unnumbered or _1_ server-only env vars
   const primaryWebhook = normalizeValidWebhook(
     process.env.GOOGLE_DRIVE_WEBHOOK_URL ||
-      process.env.NEXT_PUBLIC_GOOGLE_DRIVE_WEBHOOK_URL ||
       process.env.GDRIVE_WEBHOOK_URL ||
       process.env.GOOGLE_DRIVE_1_WEBHOOK_URL
   );
   if (primaryWebhook) {
     const primaryFolder = (
       process.env.GOOGLE_DRIVE_FOLDER_ID ||
-      process.env.NEXT_PUBLIC_GOOGLE_DRIVE_FOLDER_ID ||
       process.env.GOOGLE_DRIVE_1_FOLDER_ID ||
       ''
     ).trim();
@@ -303,6 +311,7 @@ export async function deleteFileFromGoogleDriveServer(
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({ action: 'delete', fileId }),
         redirect: 'follow',
+        signal: AbortSignal.timeout(10_000),
       });
       const text = await res.text();
       let parsed: any = null;
@@ -314,15 +323,15 @@ export async function deleteFileFromGoogleDriveServer(
         return { attempted: true, deleted: true };
       }
 
-      const errMsg = parsed?.error ? String(parsed.error) : text.slice(0, 150);
+      const rawErr = parsed?.error ? String(parsed.error) : text.slice(0, 150);
       lastNeedsUpdate =
-        errMsg.includes('base64') ||
-        errMsg.includes('Invalid argument') ||
+        rawErr.includes('base64') ||
+        rawErr.includes('Invalid argument') ||
         text.includes('<!DOCTYPE') ||
         text.includes('<html');
-      lastError = errMsg || lastError;
-    } catch (err: any) {
-      lastError = err?.message || 'Network error calling Google Drive Web App.';
+      lastError = 'Google Drive delete failed or Apps Script requires update.';
+    } catch {
+      lastError = 'Network timeout or error calling Google Drive Web App.';
     }
   }
 

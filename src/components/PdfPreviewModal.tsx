@@ -2,7 +2,13 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Download, Loader2, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { normalizeSafeEmbedUrl } from '../lib/urlSafety';
+import {
+  normalizeSafeEmbedUrl,
+  normalizeTrustedEmbedUrl,
+  sanitizePreviewHtml,
+  TRUSTED_DOCUMENT_EMBED_HOSTS,
+  TRUSTED_LECTURE_EMBED_HOSTS,
+} from '../lib/urlSafety';
 import { detectPreviewFileCategory } from '../lib/fileValidation';
 import {
   getOfflineFileBlob,
@@ -252,7 +258,19 @@ export default function PdfPreviewModal({
   }, [doc]);
 
   useEffect(() => {
-    if (!doc) return;
+    if (!doc) {
+      zoomLevelFloatRef.current = 100;
+      setZoomLevel(100);
+      setPanPosition({ x: 0, y: 0 });
+      setNativePdfProgress(0);
+      setImageFallbackStep(0);
+      setHtmlContent(null);
+      setPreviewError(null);
+      setOfflineBlobUrl(null);
+      setUseWebPdfFallback(false);
+      setIsIframeLoading(false);
+      return;
+    }
 
     zoomLevelFloatRef.current = 100;
     setZoomLevel(100);
@@ -447,12 +465,18 @@ export default function PdfPreviewModal({
 
     if (isLectureVideo || !bridge || !bridge.openNativePdf || !rawUrl) {
       setUseWebPdfFallback(true);
-      setIsIframeLoading(Boolean(rawUrl));
+      const allowedHosts = isLectureVideo ? TRUSTED_LECTURE_EMBED_HOSTS : TRUSTED_DOCUMENT_EMBED_HOSTS;
+      const candidateEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path);
+      const trustedEmbedUrl = normalizeTrustedEmbedUrl(candidateEmbedUrl, allowedHosts);
+      setIsIframeLoading(Boolean(trustedEmbedUrl));
 
       if (isLectureVideo || !isApp) {
         if (offlineNow && rawUrl) {
           setIsIframeLoading(false);
           setPreviewError('You are currently offline. Please reconnect to view this material.');
+        } else if (rawUrl && !trustedEmbedUrl) {
+          setIsIframeLoading(false);
+          setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
         }
         return cleanupEffect;
       }
@@ -580,11 +604,16 @@ export default function PdfPreviewModal({
   if (!doc) return null;
 
   const safeEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path);
+  const isLecturePreview =
+    doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawSourceUrl));
+  const trustedIframeAllowlist = isLecturePreview ? TRUSTED_LECTURE_EMBED_HOSTS : TRUSTED_DOCUMENT_EMBED_HOSTS;
+  const trustedHtmlEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl || rawSourceUrl, trustedIframeAllowlist);
+  const trustedFallbackEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl, trustedIframeAllowlist);
   const hasPdfSource = Boolean(safeEmbedUrl || rawSourceUrl || offlineBlobUrl || htmlContent !== null);
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
   const currentImageSrc = offlineBlobUrl || imageCandidates[imageFallbackStep] || '';
   const usingDriveIframeFallbackForImage =
-    !offlineBlobUrl && fileCategory === 'image' && imageFallbackStep >= imageCandidates.length && Boolean(driveFileId && safeEmbedUrl);
+    !offlineBlobUrl && fileCategory === 'image' && imageFallbackStep >= imageCandidates.length && Boolean(driveFileId && trustedFallbackEmbedUrl);
 
   const adjustZoom = (delta: number) => {
     setZoomLevel((prev) => {
@@ -793,9 +822,20 @@ export default function PdfPreviewModal({
                           onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
                         }}
                         onError={() => {
+                          if (offlineBlobUrl) {
+                            URL.revokeObjectURL(offlineBlobUrl);
+                            setOfflineBlobUrl(null);
+                            if (!isDeviceOffline() && imageCandidates.length > 0) {
+                              setImageFallbackStep(0);
+                              return;
+                            }
+                            setIsIframeLoading(false);
+                            setPreviewError('Cached image could not be decoded offline.');
+                            return;
+                          }
                           if (imageFallbackStep < imageCandidates.length - 1) {
                             setImageFallbackStep((s) => s + 1);
-                          } else if (driveFileId && safeEmbedUrl) {
+                          } else if (driveFileId && trustedFallbackEmbedUrl) {
                             setImageFallbackStep(imageCandidates.length);
                           } else {
                             setIsIframeLoading(false);
@@ -833,26 +873,31 @@ export default function PdfPreviewModal({
                   {htmlContent !== null ? (
                     <iframe
                       title={doc.title}
-                      srcDoc={htmlContent}
-                      sandbox="allow-scripts"
+                      srcDoc={sanitizePreviewHtml(htmlContent)}
+                      sandbox=""
                       onLoad={() => {
                         setIsIframeLoading(false);
                         onWebLoaded?.(doc.id, true);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
-                  ) : (safeEmbedUrl || rawSourceUrl) ? (
+                  ) : trustedHtmlEmbedUrl ? (
                     <iframe
                       title={doc.title}
-                      src={safeEmbedUrl || rawSourceUrl}
+                      src={trustedHtmlEmbedUrl}
+                      sandbox="allow-scripts allow-same-origin allow-popups"
                       onLoad={() => {
                         setIsIframeLoading(false);
                         onWebLoaded?.(doc.id, false);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
-                      allow="autoplay; fullscreen"
+                      allow="fullscreen"
                     />
-                  ) : null}
+                  ) : (
+                    <div className="flex-1 flex items-center justify-center p-6 text-center text-sm text-slate-600">
+                      Inline HTML preview is unavailable for this URL. Use Download or Open externally.
+                    </div>
+                  )}
                 </div>
               ) : useWebPdfFallback ? (
                 <>
@@ -866,17 +911,44 @@ export default function PdfPreviewModal({
                     }}
                     className="flex-1 w-full h-full flex flex-col"
                   >
-                    <iframe
-                      src={offlineBlobUrl || safeEmbedUrl}
-                      title={doc.title}
-                      loading="eager"
-                      onLoad={() => {
-                        setIsIframeLoading(false);
-                        onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
-                      }}
-                      className="w-full h-full flex-1 border-0 bg-white"
-                      allow="autoplay; fullscreen; clipboard-read; clipboard-write"
-                    />
+                    {offlineBlobUrl ? (
+                      <iframe
+                        src={offlineBlobUrl}
+                        title={doc.title}
+                        loading="eager"
+                        onLoad={() => {
+                          setIsIframeLoading(false);
+                          onWebLoaded?.(doc.id, true);
+                        }}
+                        className="w-full h-full flex-1 border-0 bg-white"
+                        allow="fullscreen"
+                      />
+                    ) : trustedFallbackEmbedUrl ? (
+                      <iframe
+                        src={trustedFallbackEmbedUrl}
+                        title={doc.title}
+                        loading="eager"
+                        onLoad={() => {
+                          setIsIframeLoading(false);
+                          onWebLoaded?.(doc.id, false);
+                        }}
+                        className="w-full h-full flex-1 border-0 bg-white"
+                        sandbox={
+                          isLecturePreview
+                            ? 'allow-scripts allow-same-origin allow-presentation allow-popups'
+                            : 'allow-scripts allow-same-origin allow-popups'
+                        }
+                        allow={
+                          isLecturePreview
+                            ? 'accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
+                            : 'fullscreen'
+                        }
+                      />
+                    ) : (
+                      <div className="flex-1 flex items-center justify-center p-6 text-center text-sm text-slate-500">
+                        Inline preview is unavailable for this URL. Use Download to open it directly.
+                      </div>
+                    )}
                   </div>
 
                   {/* Web Pinch/Pan Overlay */}

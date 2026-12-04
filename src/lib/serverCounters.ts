@@ -77,6 +77,7 @@ function isValidSnapshot(raw: any): raw is MaterialCountsSnapshot {
       typeof raw.coordinators === 'number' &&
       typeof raw.openIssues === 'number' &&
       typeof raw.openStudentIssues === 'number' &&
+      typeof raw.updatedAt === 'string' &&
       raw.years &&
       typeof raw.years === 'object'
   );
@@ -108,14 +109,29 @@ export async function recomputeAndSaveMaterialCounts(
       ]),
     ]);
 
+  const isMissingOptionalTable = (err: { code?: string; message?: string } | null | undefined) => {
+    if (!err) return false;
+    const msg = (err.message || '').toLowerCase();
+    return (
+      err.code === '42P01' ||
+      err.code === 'PGRST205' ||
+      msg.includes('does not exist') ||
+      msg.includes('schema cache')
+    );
+  };
+
   const yearError = yearResults.find((r) => r.error)?.error;
+  const issuesError = isMissingOptionalTable(openIssuesTotal.error) ? null : openIssuesTotal.error;
+  const studentIssuesError = isMissingOptionalTable(openStudentIssuesTotal.error)
+    ? null
+    : openStudentIssuesTotal.error;
   const coreError =
     notesTotal.error ||
     pyqsTotal.error ||
     lecsTotal.error ||
     coordsTotal.error ||
-    openIssuesTotal.error ||
-    openStudentIssuesTotal.error ||
+    issuesError ||
+    studentIssuesError ||
     yearError;
 
   const notes = notesTotal.count ?? 0;

@@ -164,10 +164,12 @@ alter table public.admin_credentials add column if not exists gdrive_drives json
 alter table public.admin_credentials add column if not exists material_counts jsonb;
 alter table public.admin_credentials add column if not exists active_session_id text;
 
--- Seed initial admin with scrypt-hashed default password strictly if table is empty (so customized Admin IDs are never duplicated)
-insert into public.admin_credentials (id, password)
-select 'admin', 'scrypt$84897ee60b7f01cb63f5bfdf160b43b9$9592012ab59ee873fb8bcf5322fb2851984628427976884334dd519b6fd8ddc28496267ee669aa5d88a22008e53f6b2c4e47ecd54fab456ff6d9f948fbe1cda5'
-where not exists (select 1 from public.admin_credentials);
+-- Note: Initial Admin credentials must be seeded via `ADMIN_DEFAULT_PASSWORD` env var on first boot
+-- or inserted manually below using a freshly generated scrypt/password hash. Never commit default passwords!
+-- Example manual seed:
+-- insert into public.admin_credentials (id, password)
+-- select 'admin', '<your-scrypt-hash>'
+-- where not exists (select 1 from public.admin_credentials);
 
 
 -- 5B. COORDINATOR ISSUES TABLE (Coordinator-submitted issues managed & deleted by Admin)
@@ -246,10 +248,20 @@ create table if not exists public.coordinator_messages (
 create index if not exists idx_coordinator_messages_target on public.coordinator_messages(year, branch, created_at desc);
 
 
+-- 5E. Persistent Auth Rate-Limit Lockouts Table (Shared across serverless instances)
+create table if not exists public.auth_rate_limits (
+  key text primary key,
+  attempts integer not null default 0,
+  locked_until timestamp with time zone,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+
 -- =====================================================================
--- 6. PERMISSIONS & ROW LEVEL SECURITY (RLS) POLICIES
--- Clean, idempotent policies using FOR ALL to ensure SELECT, INSERT,
--- UPDATE, and DELETE all work seamlessly without conflicts or locks.
+-- 6. STRICT PRODUCTION ROW LEVEL SECURITY (RLS) POLICIES
+-- Sensitive staff/audit/issue/rate-limit tables are completely blocked for
+-- `anon` and `authenticated`; only `service_role` on the Next.js server can access them.
+-- Student curriculum tables allow read-only `SELECT` for `anon`/`authenticated`.
 -- =====================================================================
 
 -- Enable RLS on all tables
@@ -264,114 +276,88 @@ alter table public.coordinator_issues enable row level security;
 alter table public.student_issues enable row level security;
 alter table public.coordinator_login_logs enable row level security;
 alter table public.coordinator_messages enable row level security;
+alter table public.auth_rate_limits enable row level security;
 
--- Notes Policies (clean drop & recreate)
+-- Drop any legacy permissive policies
 drop policy if exists "Allow all for notes" on public.notes;
 drop policy if exists "Allow public read for notes" on public.notes;
 drop policy if exists "Allow insert for notes" on public.notes;
 drop policy if exists "Allow update for notes" on public.notes;
 drop policy if exists "Allow delete for notes" on public.notes;
-create policy "Allow all for notes" on public.notes for all using (true) with check (true);
+drop policy if exists "Public read for notes" on public.notes;
 
--- PYQs Policies (clean drop & recreate)
 drop policy if exists "Allow all for pyqs" on public.pyqs;
 drop policy if exists "Allow public read for pyqs" on public.pyqs;
 drop policy if exists "Allow insert for pyqs" on public.pyqs;
 drop policy if exists "Allow update for pyqs" on public.pyqs;
 drop policy if exists "Allow delete for pyqs" on public.pyqs;
-create policy "Allow all for pyqs" on public.pyqs for all using (true) with check (true);
+drop policy if exists "Public read for pyqs" on public.pyqs;
 
--- Documents Policies
 drop policy if exists "Allow all for documents" on public.documents;
 drop policy if exists "Allow public read for documents" on public.documents;
 drop policy if exists "Allow insert for documents" on public.documents;
 drop policy if exists "Allow update for documents" on public.documents;
 drop policy if exists "Allow delete for documents" on public.documents;
-create policy "Allow all for documents" on public.documents for all using (true) with check (true);
+drop policy if exists "Public read for documents" on public.documents;
 
--- Subjects Policies
 drop policy if exists "Allow all for subjects" on public.subjects;
 drop policy if exists "Allow public read for subjects" on public.subjects;
 drop policy if exists "Allow insert for subjects" on public.subjects;
 drop policy if exists "Allow update for subjects" on public.subjects;
 drop policy if exists "Allow delete for subjects" on public.subjects;
-create policy "Allow all for subjects" on public.subjects for all using (true) with check (true);
+drop policy if exists "Public read for subjects" on public.subjects;
 
--- Lectures Policies
 drop policy if exists "Allow all for lectures" on public.lectures;
 drop policy if exists "Allow public read for lectures" on public.lectures;
 drop policy if exists "Allow insert for lectures" on public.lectures;
 drop policy if exists "Allow update for lectures" on public.lectures;
 drop policy if exists "Allow delete for lectures" on public.lectures;
-create policy "Allow all for lectures" on public.lectures for all using (true) with check (true);
+drop policy if exists "Public read for lectures" on public.lectures;
 
--- Coordinators Policies
 drop policy if exists "Allow all for coordinators" on public.coordinators;
 drop policy if exists "Allow select for coordinators" on public.coordinators;
 drop policy if exists "Allow insert for coordinators" on public.coordinators;
 drop policy if exists "Allow update for coordinators" on public.coordinators;
 drop policy if exists "Allow delete for coordinators" on public.coordinators;
-create policy "Allow all for coordinators" on public.coordinators for all using (true) with check (true);
+drop policy if exists "Deny anon for coordinators" on public.coordinators;
 
--- Admin Credentials Policies
 drop policy if exists "Allow all for admin_credentials" on public.admin_credentials;
 drop policy if exists "Allow select for admin_credentials" on public.admin_credentials;
 drop policy if exists "Allow insert for admin_credentials" on public.admin_credentials;
 drop policy if exists "Allow update for admin_credentials" on public.admin_credentials;
 drop policy if exists "Allow delete for admin_credentials" on public.admin_credentials;
-create policy "Allow all for admin_credentials" on public.admin_credentials for all using (true) with check (true);
+drop policy if exists "Deny anon for admin_credentials" on public.admin_credentials;
 
--- Coordinator Issues Policies
 drop policy if exists "Allow all for coordinator_issues" on public.coordinator_issues;
-create policy "Allow all for coordinator_issues" on public.coordinator_issues for all using (true) with check (true);
-
--- Student Issues Policies
+drop policy if exists "Deny anon for coordinator_issues" on public.coordinator_issues;
 drop policy if exists "Allow all for student_issues" on public.student_issues;
-create policy "Allow all for student_issues" on public.student_issues for all using (true) with check (true);
-
--- Coordinator Login Logs Policies
+drop policy if exists "Deny anon for student_issues" on public.student_issues;
 drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
-create policy "Allow all for coordinator_login_logs" on public.coordinator_login_logs for all using (true) with check (true);
-
--- Coordinator Messages Policies
+drop policy if exists "Deny anon for coordinator_login_logs" on public.coordinator_login_logs;
 drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
-create policy "Allow all for coordinator_messages" on public.coordinator_messages for all using (true) with check (true);
+drop policy if exists "Deny anon for coordinator_messages" on public.coordinator_messages;
+drop policy if exists "Deny anon for auth_rate_limits" on public.auth_rate_limits;
 
--- Grant public API permissions to Supabase roles
+-- 6A. Strictly deny all access to staff, credential, audit, issue, and rate-limit tables for anon/authenticated
+create policy "Deny anon for admin_credentials" on public.admin_credentials for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for coordinator_issues" on public.coordinator_issues for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for student_issues" on public.student_issues for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for auth_rate_limits" on public.auth_rate_limits for all to anon, authenticated using (false) with check (false);
+
+-- 6B. Public read-only SELECT on student curriculum tables (all writes strictly via service_role on server)
+create policy "Public read for notes" on public.notes for select to anon, authenticated using (true);
+create policy "Public read for pyqs" on public.pyqs for select to anon, authenticated using (true);
+create policy "Public read for documents" on public.documents for select to anon, authenticated using (true);
+create policy "Public read for subjects" on public.subjects for select to anon, authenticated using (true);
+create policy "Public read for lectures" on public.lectures for select to anon, authenticated using (true);
+
+-- Grant least-privilege permissions (writes exclusively via service_role)
 grant usage on schema public to anon, authenticated, service_role;
-grant all on all tables in schema public to anon, authenticated, service_role;
-grant all on all sequences in schema public to anon, authenticated, service_role;
-grant all on all routines in schema public to anon, authenticated, service_role;
-
--- =====================================================================
--- 7. OPTIONAL STRICT PRODUCTION RLS LOCKDOWN
--- IMPORTANT: Run the commented statements below ONLY AFTER adding
--- SUPABASE_SERVICE_ROLE_KEY and ADMIN_SESSION_SECRET in Vercel Env Vars!
--- Once active, browser `anon` keys can NEVER read staff tables or write to any table,
--- and only Next.js server APIs (with service_role) can manage writes & staff data.
--- =====================================================================
--- -- 7A. Lock sensitive staff & audit tables completely from anon/authenticated
--- drop policy if exists "Allow all for admin_credentials" on public.admin_credentials;
--- create policy "Deny anon for admin_credentials" on public.admin_credentials for all to anon, authenticated using (false) with check (false);
--- drop policy if exists "Allow all for coordinators" on public.coordinators;
--- create policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);
--- drop policy if exists "Allow all for coordinator_issues" on public.coordinator_issues;
--- create policy "Deny anon for coordinator_issues" on public.coordinator_issues for all to anon, authenticated using (false) with check (false);
--- drop policy if exists "Allow all for student_issues" on public.student_issues;
--- create policy "Deny anon for student_issues" on public.student_issues for all to anon, authenticated using (false) with check (false);
--- drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
--- create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);
--- drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
--- create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);
---
--- -- 7B. Allow public read-only SELECT on student curriculum tables (all writes strictly via service_role)
--- drop policy if exists "Allow all for notes" on public.notes;
--- create policy "Public read for notes" on public.notes for select to anon, authenticated using (true);
--- drop policy if exists "Allow all for pyqs" on public.pyqs;
--- create policy "Public read for pyqs" on public.pyqs for select to anon, authenticated using (true);
--- drop policy if exists "Allow all for documents" on public.documents;
--- create policy "Public read for documents" on public.documents for select to anon, authenticated using (true);
--- drop policy if exists "Allow all for subjects" on public.subjects;
--- create policy "Public read for subjects" on public.subjects for select to anon, authenticated using (true);
--- drop policy if exists "Allow all for lectures" on public.lectures;
--- create policy "Public read for lectures" on public.lectures for select to anon, authenticated using (true);
+revoke all on all tables in schema public from anon, authenticated;
+grant select on public.notes, public.pyqs, public.documents, public.subjects, public.lectures to anon, authenticated;
+grant all on all tables in schema public to service_role;
+grant all on all sequences in schema public to service_role;
+grant all on all routines in schema public to service_role;

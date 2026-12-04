@@ -6,14 +6,6 @@ export const dynamic = 'force-dynamic';
 
 const MAX_VISIBLE_LOGS = 10;
 
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin
-    ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
-    : undefined;
-  return getSupabaseClient(customUrl, customKey);
-}
-
 function isMissingLogsTableError(error: any): boolean {
   const msg = String(error?.message || '').toLowerCase();
   const code = String(error?.code || '');
@@ -50,10 +42,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -77,7 +69,7 @@ export async function GET(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      return NextResponse.json({ success: false, error: 'Failed to load coordinator login logs.' }, { status: 500 });
     }
 
     return NextResponse.json({
@@ -88,7 +80,7 @@ export async function GET(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinator-logs GET error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error fetching coordinator login logs.' },
+      { success: false, error: 'Error fetching coordinator login logs.' },
       { status: 500 }
     );
   }
@@ -125,10 +117,10 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -146,7 +138,8 @@ export async function DELETE(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Coordinator logs DELETE DB error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to delete coordinator login logs.' }, { status: 500 });
     }
 
     return NextResponse.json({
@@ -156,7 +149,7 @@ export async function DELETE(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinator-logs DELETE error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error deleting coordinator login logs.' },
+      { success: false, error: 'Error deleting coordinator login logs.' },
       { status: 500 }
     );
   }

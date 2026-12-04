@@ -127,7 +127,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        console.error('Admin config set-active error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to update active drive.' }, { status: 500 });
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
@@ -212,7 +213,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        console.error('Admin config set-active error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to update active drive.' }, { status: 500 });
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
@@ -285,7 +287,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        console.error('Admin config set-active error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to update active drive.' }, { status: 500 });
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
@@ -302,8 +305,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ success: false, error: 'Unknown config action.' }, { status: 400 });
   } catch (err: any) {
+    console.error('Admin config POST error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Failed to update admin config.' },
+      { success: false, error: 'Failed to update admin config.' },
       { status: 500 }
     );
   }

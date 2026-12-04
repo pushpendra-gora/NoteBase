@@ -32,45 +32,31 @@ function uint8ArrayToBase64Url(bytes: Uint8Array): string {
 }
 
 async function getEdgeSigningSecret(): Promise<string | null> {
-  const explicit = process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET;
-  if (explicit && explicit.trim().length >= 16) {
-    return explicit.trim();
+  const explicit = (process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
+  if (explicit.length >= 32) {
+    return explicit;
   }
-  const serverSecrets = [
-    process.env.SUPABASE_SERVICE_ROLE_KEY || '',
-    process.env.ADMIN_DEFAULT_PASSWORD || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL ||
-      process.env.GDRIVE_WEBHOOK_URL ||
-      process.env.GOOGLE_DRIVE_1_WEBHOOK_URL ||
-      '',
-    process.env.GOOGLE_DRIVE_2_WEBHOOK_URL ||
-      process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 ||
-      process.env.GDRIVE_WEBHOOK_URL_2 ||
-      '',
-    process.env.GOOGLE_DRIVE_3_WEBHOOK_URL ||
-      process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 ||
-      process.env.GDRIVE_WEBHOOK_URL_3 ||
-      '',
-    process.env.SUPABASE_URL || '',
-  ].map((s) => s.trim());
 
-  const hasServerSecret = serverSecrets.some((s) => s.length > 0);
-  if (!hasServerSecret) {
-    if (process.env.NODE_ENV === 'production') {
-      return null;
-    }
-    const devSeed = `notebase-dev-seed|${process.env.NEXT_PUBLIC_SUPABASE_URL || ''}`;
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(devSeed));
+  if (process.env.NODE_ENV === 'production') {
+    return null;
+  }
+
+  if (explicit.length >= 16) {
+    return explicit;
+  }
+
+  const devServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (devServiceKey.length >= 16) {
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(`notebase-dev|${devServiceKey}`)
+    );
     return Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
   }
 
-  const seed = [...serverSecrets, process.env.NEXT_PUBLIC_SUPABASE_URL || ''].join('|');
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  return null;
 }
 
 async function verifyEdgeCoordinatorToken(token: string | undefined): Promise<EdgeSessionPayload | null> {
@@ -123,14 +109,18 @@ async function verifyEdgeCoordinatorToken(token: string | undefined): Promise<Ed
 
 async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<boolean> {
   const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
-  const supabaseKey = (
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_KEY ||
-    process.env.SUPABASE_KEY ||
-    ''
-  ).trim();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const supabaseKey = serviceKey
+    ? serviceKey
+    : process.env.NODE_ENV === 'production'
+    ? ''
+    : (
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+        process.env.SUPABASE_ANON_KEY ||
+        process.env.NEXT_PUBLIC_SUPABASE_KEY ||
+        process.env.SUPABASE_KEY ||
+        ''
+      ).trim();
   if (!supabaseUrl || !supabaseKey) return false;
 
   try {
@@ -151,14 +141,6 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
     clearTimeout(timeout);
 
     if (!res.ok) {
-      if (res.status === 400) {
-        const errText = await res.text().catch(() => '');
-        const lower = errText.toLowerCase();
-        // Allow graceful fallback only when SQL migration columns haven't been applied yet
-        if (lower.includes('active_session_id') || lower.includes('session_expires_at') || lower.includes('42703') || lower.includes('pgrst204')) {
-          return true;
-        }
-      }
       return false;
     }
     const rows = (await res.json()) as Array<{
@@ -189,8 +171,88 @@ function redirectToCoordinatorLogin(req: NextRequest) {
   return res;
 }
 
+function isValidSameOriginMutation(req: NextRequest): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+
+  const fetchSite = (req.headers.get('sec-fetch-site') || '').toLowerCase().trim();
+  if (fetchSite === 'cross-site') {
+    return false;
+  }
+
+  const expectedProto =
+    (req.headers.get('x-forwarded-proto') || req.nextUrl.protocol.replace(':', '') || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+  const expectedHost = (
+    req.headers.get('x-forwarded-host') ||
+    req.headers.get('host') ||
+    req.nextUrl.host ||
+    ''
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const expectedOrigin = expectedHost ? `${expectedProto}://${expectedHost}` : req.nextUrl.origin.toLowerCase();
+
+  const origin = (req.headers.get('origin') || '').trim();
+  if (origin) {
+    if (origin === 'null') return false;
+    try {
+      const parsedOrigin = new URL(origin).origin.toLowerCase();
+      return parsedOrigin === expectedOrigin || parsedOrigin === req.nextUrl.origin.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = (req.headers.get('referer') || '').trim();
+  if (referer) {
+    try {
+      const parsedReferer = new URL(referer).origin.toLowerCase();
+      return parsedReferer === expectedOrigin || parsedReferer === req.nextUrl.origin.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export async function middleware(req: NextRequest) {
   const { pathname, search } = req.nextUrl;
+
+  if (pathname.startsWith('/api/')) {
+    if (!isValidSameOriginMutation(req)) {
+      return NextResponse.json(
+        { success: false, error: 'Forbidden cross-origin request.' },
+        {
+          status: 403,
+          headers: {
+            'Cache-Control': 'no-store, no-cache, must-revalidate, private',
+            Pragma: 'no-cache',
+            Expires: '0',
+          },
+        }
+      );
+    }
+    const response = NextResponse.next();
+    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    response.headers.set('Pragma', 'no-cache');
+    response.headers.set('Expires', '0');
+    return response;
+  }
+
+  if (pathname.startsWith('/admin')) {
+    const response = NextResponse.next();
+    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    response.headers.set('Pragma', 'no-cache');
+    response.headers.set('Expires', '0');
+    return response;
+  }
 
   if (pathname.startsWith('/coordinator/dashboard')) {
     const token = req.cookies.get(COORDINATOR_COOKIE_NAME)?.value;
@@ -224,5 +286,5 @@ export async function middleware(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/coordinator/dashboard/:path*'],
+  matcher: ['/coordinator/dashboard/:path*', '/admin/:path*', '/api/:path*'],
 };

@@ -1,19 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
-import { safeReadJsonBody, verifyActiveAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
-import { isBranchMatch } from '@/lib/coordinatorService';
+import {
+  safeReadJsonBody,
+  verifyActiveAdminSession,
+  verifyActiveCoordinatorSession,
+  verifyActiveStaffSession,
+} from '@/lib/serverAuth';
+import { getBranchFilterAliases, isBranchMatch } from '@/lib/coordinatorService';
 import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
-
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin
-    ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
-    : undefined;
-  return getSupabaseClient(customUrl, customKey);
-}
 
 /**
  * GET /api/lectures
@@ -28,14 +25,23 @@ export async function GET(req: NextRequest) {
     const subject = searchParams.get('subject');
     const limitParam = searchParams.get('limit');
     const offsetParam = searchParams.get('offset');
-    const limit = limitParam ? Math.min(100, Math.max(1, parseInt(limitParam, 10) || 20)) : null;
+
+    const isStaff = Boolean(await verifyActiveStaffSession(req));
+    const isScopedCatalog = Boolean(
+      year && year !== 'All' && branch && branch !== 'All' && semester && semester !== 'All'
+    );
+    const maxAllowedLimit = isStaff ? 200 : isScopedCatalog ? 150 : 100;
+    const limit = limitParam
+      ? Math.min(maxAllowedLimit, Math.max(1, parseInt(limitParam, 10) || 20))
+      : isStaff
+      ? null
+      : maxAllowedLimit;
     const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
 
-    const isAdmin = Boolean(await verifyActiveAdminSession(req));
-    const client = resolveClient(req, isAdmin);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -47,7 +53,10 @@ export async function GET(req: NextRequest) {
         .order('date', { ascending: false });
 
       if (year && year !== 'All') query = query.eq('year', year);
-      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      if (branch && branch !== 'All') {
+        const aliases = getBranchFilterAliases(branch);
+        query = aliases.length === 1 ? query.eq('branch', aliases[0]) : query.in('branch', aliases);
+      }
       if (semester && semester !== 'All') query = query.eq('semester', semester);
       if (subject && subject !== 'All') query = query.eq('subject', subject);
       return query;
@@ -59,7 +68,8 @@ export async function GET(req: NextRequest) {
         : await fetchAllRowsPaginated(buildQuery);
 
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Lectures GET error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to load lectures.' }, { status: 500 });
     }
 
     if (limit !== null) {
@@ -73,8 +83,9 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ success: true, lectures: data || [] });
   } catch (err: any) {
+    console.error('Lectures GET exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error fetching lectures.' },
+      { success: false, error: 'Error fetching lectures.' },
       { status: 500 }
     );
   }
@@ -122,6 +133,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (title.length > 200 || subject.length > 150) {
+      return NextResponse.json(
+        { success: false, error: 'Title (max 200 chars) or Subject (max 150 chars) exceeds length limit.' },
+        { status: 400 }
+      );
+    }
+
     if (!adminSession && coordSession) {
       if (year !== coordSession.year || !coordSession.branch || !isBranchMatch(branch, coordSession.branch)) {
         return NextResponse.json(
@@ -131,9 +149,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
-      return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+      return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
     const { data: existingLec } = await client
@@ -170,7 +188,8 @@ export async function POST(req: NextRequest) {
     });
 
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Lectures POST error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to save lecture.' }, { status: 500 });
     }
 
     if (!existingLec) {
@@ -186,8 +205,9 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ success: true, id });
   } catch (err: any) {
+    console.error('Lectures POST exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error saving lecture.' },
+      { success: false, error: 'Error saving lecture.' },
       { status: 500 }
     );
   }
@@ -217,6 +237,9 @@ export async function PATCH(req: NextRequest) {
     if (!id || !title) {
       return NextResponse.json({ success: false, error: 'Lecture ID and Title are required.' }, { status: 400 });
     }
+    if (title.length > 200) {
+      return NextResponse.json({ success: false, error: 'Lecture title cannot exceed 200 characters.' }, { status: 400 });
+    }
 
     const safeLink = rawLink ? normalizeSafeExternalUrl(rawLink) : null;
     if (rawLink && !safeLink) {
@@ -226,9 +249,13 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    if (title.length > 200) {
+      return NextResponse.json({ success: false, error: 'Lecture title cannot exceed 200 characters.' }, { status: 400 });
+    }
+
+    const client = getSupabaseClient();
     if (!client) {
-      return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+      return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
     if (!adminSession && coordSession) {
@@ -257,7 +284,8 @@ export async function PATCH(req: NextRequest) {
 
     const { data: updatedRows, error } = await client.from('lectures').update(updatePayload).eq('id', id).select('id');
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Lectures PATCH error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to update lecture.' }, { status: 500 });
     }
     if (!updatedRows || updatedRows.length === 0) {
       return NextResponse.json({ success: false, error: 'Lecture not found.' }, { status: 404 });
@@ -265,8 +293,9 @@ export async function PATCH(req: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (err: any) {
+    console.error('Lectures PATCH exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error updating lecture.' },
+      { success: false, error: 'Error updating lecture.' },
       { status: 500 }
     );
   }
@@ -290,9 +319,9 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Lecture ID is required.' }, { status: 400 });
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
-      return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+      return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
     if (!adminSession && coordSession) {
@@ -322,7 +351,8 @@ export async function DELETE(req: NextRequest) {
     }
     const { data: deletedRows, error } = await delQuery.select('id, year');
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Lectures DELETE error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to delete lecture.' }, { status: 500 });
     }
 
     if (deletedRows && deletedRows.length > 0) {
@@ -335,8 +365,9 @@ export async function DELETE(req: NextRequest) {
 
     return NextResponse.json({ success: true, deletedId: id });
   } catch (err: any) {
+    console.error('Lectures DELETE exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error deleting lecture.' },
+      { success: false, error: 'Error deleting lecture.' },
       { status: 500 }
     );
   }

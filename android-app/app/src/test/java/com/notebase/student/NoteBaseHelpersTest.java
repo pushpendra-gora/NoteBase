@@ -65,8 +65,48 @@ public class NoteBaseHelpersTest {
         assertEquals("os-pyq-2025.pdf", PdfCacheManager.sanitizeDownloadFilename("os-pyq-2025.PDF").toLowerCase().equals("os-pyq-2025.pdf") ? "os-pyq-2025.pdf" : "");
         assertEquals("diagram.png", PdfCacheManager.sanitizeDownloadFilename("diagram.png"));
         assertEquals("notes.html", PdfCacheManager.sanitizeDownloadFilename("notes.html"));
-        assertEquals("NoteBase-Student.apk", PdfCacheManager.sanitizeDownloadFilename("NoteBase-Student.apk"));
+        assertFalse(PdfCacheManager.sanitizeDownloadFilename("NoteBase-Student.apk").toLowerCase().endsWith(".apk"));
+        assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("..."));
         assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("   "));
+        String longDottedTitle = "Unit 1.2 - " + "A".repeat(140);
+        String sanitizedLong = PdfCacheManager.sanitizeDownloadFilename(longDottedTitle);
+        assertTrue(sanitizedLong.length() <= 125);
+        assertTrue(sanitizedLong.endsWith(".pdf"));
+    }
+
+    @Test
+    public void isAllowedDownloadSourceUrl_enforcesHttpsAndAllowlistedHosts() {
+        assertTrue(PdfCacheManager.isAllowedDownloadSourceUrl("https://drive.google.com/uc?export=download&id=abc"));
+        assertTrue(PdfCacheManager.isAllowedDownloadSourceUrl("https://drive.usercontent.google.com/download?id=abc"));
+        assertTrue(PdfCacheManager.isAllowedDownloadSourceUrl("https://notebase-sigma.vercel.app/sample.pdf"));
+        assertFalse(PdfCacheManager.isAllowedDownloadSourceUrl("http://drive.google.com/uc?id=abc"));
+        assertFalse(PdfCacheManager.isAllowedDownloadSourceUrl("https://notebase-sigma.vercel.app@evil.com/file.pdf"));
+        assertFalse(PdfCacheManager.isAllowedDownloadSourceUrl("https://evil.com/payload.pdf"));
+        assertFalse(PdfCacheManager.isAllowedDownloadSourceUrl("http://169.254.169.254/latest/meta-data/"));
+    }
+
+    @Test
+    public void isAllowedWebViewHost_blocksHttpUserInfoAndExternalHosts() {
+        assertTrue(MainActivity.isAllowedWebViewHost("https://notebase-sigma.vercel.app/"));
+        assertTrue(MainActivity.isAllowedWebViewHost("https://accounts.google.com/o/oauth2/auth"));
+        assertFalse(MainActivity.isAllowedWebViewHost("http://notebase-sigma.vercel.app/"));
+        assertFalse(MainActivity.isAllowedWebViewHost("https://notebase-sigma.vercel.app@evil.com/"));
+        assertFalse(MainActivity.isAllowedWebViewHost("file:///etc/hosts"));
+        assertFalse(MainActivity.isAllowedWebViewHost("javascript:alert(1)"));
+        assertFalse(MainActivity.isAllowedWebViewHost("https://evil.com/"));
+    }
+
+    @Test
+    public void isRootPortalUrl_distinguishesStudentAndCoordinatorRootsAndRejectsEvilHosts() {
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", false));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app", false));
+        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/results?year=1st", false));
+        assertFalse(MainActivity.isRootPortalUrl("https://evil.com/", false));
+
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator", true));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/dashboard?branch=CSE", true));
+        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", true));
+        assertFalse(MainActivity.isRootPortalUrl("https://evil.com/coordinator", true));
     }
 
     @Test
@@ -77,6 +117,7 @@ public class NoteBaseHelpersTest {
         assertEquals("dQw4w9WgXcQ", MainActivity.extractYouTubeVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ"));
         assertEquals("dQw4w9WgXcQ", MainActivity.extractYouTubeVideoId("https://www.youtube.com/live/dQw4w9WgXcQ"));
         assertEquals("dQw4w9WgXcQ", MainActivity.extractYouTubeVideoId("vnd.youtube:dQw4w9WgXcQ"));
+        assertNull(MainActivity.extractYouTubeVideoId("https://evil.com/?v=dQw4w9WgXcQ"));
         assertNull(MainActivity.extractYouTubeVideoId("https://example.com/not-youtube"));
     }
 

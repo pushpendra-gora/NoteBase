@@ -307,6 +307,9 @@ export async function uploadPdfToGoogleDrive(
 
     if (initRes.ok && initData?.success && initData?.uploadUrl) {
       const uploadUrl = String(initData.uploadUrl);
+      if (!uploadUrl.startsWith('https://www.googleapis.com/')) {
+        throw new Error('Server returned an untrusted Google Drive upload URL.');
+      }
       const mimeType = resolvedMime;
       const totalSize = file.size;
 

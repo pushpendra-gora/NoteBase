@@ -81,9 +81,8 @@ import {
   updateSubjectInSupabase,
   deleteSubjectFromSupabase
 } from '../../lib/supabaseService';
-import { 
-  isSupabaseConfigured, 
-  getSupabaseCredentials
+import {
+  isSupabaseConfigured
 } from '../../lib/supabase';
 import { getStoredCoordinators, saveStoredCoordinators, isBranchMatch } from '../../lib/coordinatorService';
 import {
@@ -104,7 +103,7 @@ import {
   validateUploadFileClient,
 } from '../../lib/fileValidation';
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
-import { openSafeExternalUrl } from '../../lib/urlSafety';
+import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
@@ -295,7 +294,10 @@ export default function AdminPage() {
     if (!force && loadedResourcesRef.current.summary) return;
     setIsLoadingSummary(true);
     try {
-      const res = await fetch(`/api/admin/summary${recompute ? '?recompute=1' : ''}`, { cache: 'no-store' });
+      const res = await fetch('/api/admin/summary', {
+        method: recompute ? 'POST' : 'GET',
+        cache: 'no-store',
+      });
       const data = await res.json();
       setCounterColumnMissing(Boolean(data?.counterColumnMissing));
       if (res.ok && data?.success && data.counts) {
@@ -330,13 +332,7 @@ export default function AdminPage() {
       let cloudLecs: any[] | null = null;
 
       try {
-        const creds = getSupabaseCredentials();
-        const headers: Record<string, string> = {};
-        if (creds.url && creds.key) {
-          headers['x-supabase-url'] = creds.url;
-          headers['x-supabase-key'] = creds.key;
-        }
-        const res = await fetch('/api/documents', { cache: 'no-store', headers });
+        const res = await fetch('/api/documents', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           if (data?.success && Array.isArray(data.documents)) {
@@ -436,13 +432,8 @@ export default function AdminPage() {
   }, [isLoggedIn]);
 
   const buildAdminSupabaseHeaders = (withJson = false) => {
-    const creds = getSupabaseCredentials();
     const headers: Record<string, string> = {};
     if (withJson) headers['Content-Type'] = 'application/json';
-    if (creds.url && creds.key) {
-      headers['x-supabase-url'] = creds.url;
-      headers['x-supabase-key'] = creds.key;
-    }
     return headers;
   };
 
@@ -962,13 +953,7 @@ export default function AdminPage() {
     if (!force && loadedResourcesRef.current.coordinators) return;
     setIsLoadingCoordinators(true);
     try {
-      const creds = getSupabaseCredentials();
-      const headers: Record<string, string> = {};
-      if (creds.url && creds.key) {
-        headers['x-supabase-url'] = creds.url;
-        headers['x-supabase-key'] = creds.key;
-      }
-      const res = await fetch('/api/coordinators', { cache: 'no-store', headers });
+      const res = await fetch('/api/coordinators', { cache: 'no-store' });
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.coordinators)) {
         loadedResourcesRef.current.coordinators = true;
@@ -1757,15 +1742,9 @@ export default function AdminPage() {
       const displayFileName = resolveDocumentFilename(dbTitle, editingMaterial.fileName);
 
       try {
-        const creds = getSupabaseCredentials();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (creds.url && creds.key) {
-          headers['x-supabase-url'] = creds.url;
-          headers['x-supabase-key'] = creds.key;
-        }
         const res = await fetch('/api/documents', {
           method: 'PATCH',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: targetId,
             title: dbTitle,
@@ -2373,7 +2352,6 @@ export default function AdminPage() {
           type: target?.type,
           fileUrl: target?.file_url,
           filePath: target?.file_path,
-          supabaseCreds: getSupabaseCredentials(),
           supabaseFallback: () =>
             isSupabaseConfigured()
               ? deleteDocumentFromSupabase(id, undefined, docType)
@@ -2442,7 +2420,6 @@ export default function AdminPage() {
           new Map([...recentMaterials, ...materials].map((m) => [m.id, m])).values()
         );
         const targets = mergedPool.filter(m => selectedMaterialIds.includes(m.id));
-        const creds = getSupabaseCredentials();
 
         const results = await Promise.all(
           targets.map(async (t) => {
@@ -2457,7 +2434,6 @@ export default function AdminPage() {
               fileUrl: t.file_url,
               filePath: t.file_path,
               skipCount: true,
-              supabaseCreds: creds,
               supabaseFallback: () =>
                 isSupabaseConfigured()
                   ? deleteDocumentFromSupabase(t.id, undefined, docType)
@@ -2523,6 +2499,11 @@ export default function AdminPage() {
       showToast('Please set a Login Password for this coordinator.', 'error');
       return;
     }
+    if (coordForm.password.trim() && coordForm.password.trim().length < 8) {
+      setCoordModalError('Coordinator password must be at least 8 characters long.');
+      showToast('Coordinator password must be at least 8 characters long.', 'error');
+      return;
+    }
 
     // Check if another coordinator already exists for the same Year & Branch
     const duplicateCoord = coordinators.find((c) => {
@@ -2548,14 +2529,9 @@ export default function AdminPage() {
 
     setIsSavingCoord(true);
 
-    const creds = getSupabaseCredentials();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (creds.url && creds.key) {
-      headers['x-supabase-url'] = creds.url;
-      headers['x-supabase-key'] = creds.key;
-    }
 
     try {
       if (editingCoord) {
@@ -2681,17 +2657,9 @@ export default function AdminPage() {
       title: 'Delete Coordinator',
       message: `Are you sure you want to remove coordinator "${name}"? They will no longer be able to log in.`,
       onConfirm: async () => {
-        const creds = getSupabaseCredentials();
-        const headers: Record<string, string> = {};
-        if (creds.url && creds.key) {
-          headers['x-supabase-url'] = creds.url;
-          headers['x-supabase-key'] = creds.key;
-        }
-
         try {
           const res = await fetch(`/api/coordinators?id=${encodeURIComponent(id)}`, {
             method: 'DELETE',
-            headers,
           });
           const data = await res.json();
           if (!res.ok || !data.success) {
@@ -2780,6 +2748,16 @@ export default function AdminPage() {
     setCoordinators([]);
     setDriveList([]);
     setDashboardSummary(null);
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('notehub_admin_id');
+        localStorage.removeItem('notehub_coordinators');
+        localStorage.removeItem('notehub_supabase_url');
+        localStorage.removeItem('notehub_supabase_anon_key');
+        localStorage.removeItem('notehub_gdrive_webhook_url');
+        localStorage.removeItem('notehub_gdrive_folder_id');
+      } catch {}
+    }
     loadedResourcesRef.current = {
       summary: false,
       materials: false,
@@ -2831,8 +2809,8 @@ export default function AdminPage() {
     }
 
     if (isPasswordChanging) {
-      if (cleanNewPass.length < 6) {
-        setPasswordChangeError('New password must be at least 6 characters long.');
+      if (cleanNewPass.length < 8) {
+        setPasswordChangeError('New password must be at least 8 characters long.');
         return;
       }
       if (cleanNewPass !== cleanConfirmPass) {
@@ -5162,10 +5140,10 @@ export default function AdminPage() {
                     )}
                     <span>{gdriveTestResult.message}</span>
                   </div>
-                  {gdriveTestResult.fileUrl && (
+                  {gdriveTestResult.fileUrl && normalizeSafeExternalUrl(gdriveTestResult.fileUrl) && (
                     <div className="pt-1">
                       <a
-                        href={gdriveTestResult.fileUrl}
+                        href={normalizeSafeExternalUrl(gdriveTestResult.fileUrl) || '#'}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center space-x-1 text-indigo-700 font-bold hover:underline"
@@ -7074,7 +7052,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                     required={!editingCoord}
                     value={coordForm.password}
                     onChange={(e) => setCoordForm({ ...coordForm, password: e.target.value })}
-                    placeholder={editingCoord ? 'Leave blank to keep existing password' : 'Enter secure password (e.g. rohit@123)'}
+                    placeholder={editingCoord ? 'Leave blank to keep existing password (min 8 chars)' : 'Enter strong password (min 8 chars)'}
                     className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
                   />
                   <button
@@ -7240,7 +7218,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                     type={showNewPassword ? 'text' : 'password'}
                     value={changePasswordForm.newPassword}
                     onChange={(e) => setChangePasswordForm({ ...changePasswordForm, newPassword: e.target.value })}
-                    placeholder="Leave blank to keep current password (min 6 chars)"
+                    placeholder="Leave blank to keep current password (min 8 chars)"
                     className="w-full pl-9 pr-10 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
                   />
                   <button

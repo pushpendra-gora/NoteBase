@@ -44,10 +44,39 @@ android {
         }
     }
 
+    signingConfigs {
+        def keystorePropsFile = rootProject.file("keystore.properties")
+        if (keystorePropsFile.exists()) {
+            def keystoreProps = new Properties()
+            keystorePropsFile.withInputStream { keystoreProps.load(it) }
+            def resolvedStoreFile = rootProject.file(keystoreProps.getProperty("storeFile", "notebase-release.jks"))
+            if (!resolvedStoreFile.exists()) {
+                resolvedStoreFile = file(keystoreProps.getProperty("storeFile", "../notebase-release.jks"))
+            }
+            release {
+                storeFile resolvedStoreFile
+                storePassword keystoreProps.getProperty("storePassword")
+                keyAlias keystoreProps.getProperty("keyAlias")
+                keyPassword keystoreProps.getProperty("keyPassword")
+            }
+        } else if (System.getenv("NOTEBASE_KEYSTORE_FILE")) {
+            release {
+                storeFile file(System.getenv("NOTEBASE_KEYSTORE_FILE"))
+                storePassword System.getenv("NOTEBASE_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("NOTEBASE_KEY_ALIAS")
+                keyPassword System.getenv("NOTEBASE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            minifyEnabled false
-            shrinkResources false
+            minifyEnabled true
+            shrinkResources true
+            def releaseSigning = signingConfigs.findByName("release")
+            if (releaseSigning != null) {
+                signingConfig releaseSigning
+            }
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {

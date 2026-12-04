@@ -1,57 +1,51 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
-export function getSupabaseCredentials(customUrl?: string, customKey?: string) {
-  const envUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
-  const serviceRoleKey = typeof window === 'undefined' ? (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim() : '';
+let warnedMissingServiceRole = false;
 
-  // 1. Explicitly provided credentials (e.g. from request headers or direct invocation)
-  if (customUrl && customKey) {
-    const cleanUrl = customUrl.trim();
-    const cleanKey = customKey.trim();
-    // On the server, never let a browser-forwarded anon key downgrade the configured project's service_role key
-    if (serviceRoleKey && envUrl && cleanUrl.replace(/\/+$/, '') === envUrl.replace(/\/+$/, '')) {
+export function getSupabaseCredentials(_customUrl?: string, _customKey?: string) {
+  const envUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+
+  if (typeof window === 'undefined') {
+    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    if (serviceRoleKey) {
       return { url: envUrl, key: serviceRoleKey };
     }
-    return { url: cleanUrl, key: cleanKey };
-  }
-
-  // 2. Client-side browser storage (allows Admin to set/override credentials in dashboard UI)
-  if (typeof window !== 'undefined') {
-    try {
-      const savedUrl = localStorage.getItem('notehub_supabase_url');
-      const savedKey = localStorage.getItem('notehub_supabase_anon_key');
-      if (savedUrl && savedKey && savedUrl.trim() && savedKey.trim()) {
-        return { url: savedUrl.trim(), key: savedKey.trim() };
+    if (process.env.NODE_ENV === 'production') {
+      if (!warnedMissingServiceRole) {
+        warnedMissingServiceRole = true;
+        console.error(
+          'Security Error: SUPABASE_SERVICE_ROLE_KEY is required on the server in production.'
+        );
       }
-    } catch {
-      // LocalStorage access may fail in restricted iframe environments
+      return { url: envUrl, key: '' };
     }
+    if (!warnedMissingServiceRole) {
+      warnedMissingServiceRole = true;
+      console.warn(
+        '[NoteBase DB] Using anon key in development. Set SUPABASE_SERVICE_ROLE_KEY for production.'
+      );
+    }
+    const devKey = (
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_KEY ||
+      process.env.SUPABASE_KEY ||
+      ''
+    ).trim();
+    return { url: envUrl, key: devKey };
   }
 
-  // 3. Server / Client Environment Variables
-  const envKey = serviceRoleKey
-    ? serviceRoleKey
-    : (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 
-       process.env.SUPABASE_ANON_KEY || 
-       process.env.NEXT_PUBLIC_SUPABASE_KEY || 
-       process.env.SUPABASE_KEY || 
-       '');
-
-  return { url: envUrl, key: envKey.trim() };
+  // Client-side browser environment strictly uses public read-only anon key (never localStorage overrides)
+  const publicKey = (
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_KEY ||
+    ''
+  ).trim();
+  return { url: envUrl, key: publicKey };
 }
 
-export function saveSupabaseCredentials(url: string, key: string) {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.setItem('notehub_supabase_url', url.trim());
-    localStorage.setItem('notehub_supabase_anon_key', key.trim());
-    // Invalidate client cache
-    cachedClient = null;
-    lastUsedUrl = '';
-    lastUsedKey = '';
-  } catch (err) {
-    console.error('Failed to save Supabase credentials to localStorage:', err);
-  }
+export function saveSupabaseCredentials(_url: string, _key: string) {
+  // No-op: credentials are managed strictly via server environment variables
 }
 
 export function clearSupabaseCredentials() {
@@ -63,7 +57,7 @@ export function clearSupabaseCredentials() {
     lastUsedUrl = '';
     lastUsedKey = '';
   } catch (err) {
-    console.error('Failed to clear Supabase credentials from localStorage:', err);
+    console.error('Failed to clear legacy Supabase credentials from localStorage:', err);
   }
 }
 
@@ -93,14 +87,13 @@ let cachedClient: SupabaseClient | null = null;
 let lastUsedUrl = '';
 let lastUsedKey = '';
 
-export function getSupabaseClient(customUrl?: string, customKey?: string): SupabaseClient | null {
-  const { url, key } = getSupabaseCredentials(customUrl, customKey);
+export function getSupabaseClient(_customUrl?: string, _customKey?: string): SupabaseClient | null {
+  const { url, key } = getSupabaseCredentials();
   if (!url || !key || !isAllowedSupabaseUrl(url)) {
     return null;
   }
 
-  const isCustomOverride = Boolean(customUrl && customKey);
-  if (!isCustomOverride && cachedClient && lastUsedUrl === url && lastUsedKey === key) {
+  if (cachedClient && lastUsedUrl === url && lastUsedKey === key) {
     return cachedClient;
   }
 
@@ -111,11 +104,9 @@ export function getSupabaseClient(customUrl?: string, customKey?: string): Supab
         autoRefreshToken: false,
       }
     });
-    if (!isCustomOverride) {
-      cachedClient = client;
-      lastUsedUrl = url;
-      lastUsedKey = key;
-    }
+    cachedClient = client;
+    lastUsedUrl = url;
+    lastUsedKey = key;
     return client;
   } catch (err) {
     console.error('Error creating Supabase client:', err);

@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
+  checkPersistentRateLimit,
   formatRetryDuration,
   getClientIp,
-  isLoginRateLimited,
-  recordFailedLoginAttempt,
+  recordPersistentFailedAttempt,
   safeReadJsonBody,
   verifyActiveAdminSession,
 } from '@/lib/serverAuth';
@@ -12,14 +12,6 @@ import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '@/data/notesData';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
-
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin
-    ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
-    : undefined;
-  return getSupabaseClient(customUrl, customKey);
-}
 
 function isMissingStudentIssuesTableError(error: any): boolean {
   const msg = String(error?.message || '').toLowerCase();
@@ -44,10 +36,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -78,7 +70,8 @@ export async function GET(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Student issues GET DB error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to load student issues.' }, { status: 500 });
     }
 
     return NextResponse.json({
@@ -88,7 +81,7 @@ export async function GET(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/student-issues GET error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error fetching student issues.' },
+      { success: false, error: 'Error fetching student issues.' },
       { status: 500 }
     );
   }
@@ -101,8 +94,16 @@ export async function GET(req: NextRequest) {
  */
 export async function POST(req: NextRequest) {
   try {
+    const client = getSupabaseClient();
+    if (!client) {
+      return NextResponse.json(
+        { success: false, error: 'Server database is currently unavailable.' },
+        { status: 503 }
+      );
+    }
+
     const rateKey = `student-issue:${getClientIp(req)}`;
-    const limit = isLoginRateLimited(rateKey, 5);
+    const limit = await checkPersistentRateLimit(client, rateKey, 5);
     if (!limit.allowed) {
       return NextResponse.json(
         {
@@ -164,14 +165,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const client = getSupabaseClient();
-    if (!client) {
-      return NextResponse.json(
-        { success: false, error: 'Server database is currently unavailable.' },
-        { status: 503 }
-      );
-    }
-
     const now = new Date().toISOString();
     const payload = {
       id: `st-issue-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -199,10 +192,11 @@ export async function POST(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Student issues POST DB error:', error);
+      return NextResponse.json({ success: false, error: 'Unable to submit issue right now.' }, { status: 500 });
     }
 
-    recordFailedLoginAttempt(rateKey, 5, 10 * 60 * 1000);
+    await recordPersistentFailedAttempt(client, rateKey, 5, 10 * 60 * 1000);
     await adjustMaterialCounts(client, { openStudentIssues: 1 });
 
     return NextResponse.json({
@@ -212,7 +206,7 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/student-issues POST error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Unable to submit issue right now.' },
+      { success: false, error: 'Unable to submit issue right now.' },
       { status: 500 }
     );
   }
@@ -239,16 +233,16 @@ export async function PATCH(req: NextRequest) {
     const id = typeof body.id === 'string' ? body.id.trim() : '';
     const status = body.status === 'Resolved' ? 'Resolved' : body.status === 'Open' ? 'Open' : null;
     const adminReply =
-      typeof body.admin_reply === 'string' ? body.admin_reply.trim() || null : undefined;
+      typeof body.admin_reply === 'string' ? body.admin_reply.trim().slice(0, 2000) || null : undefined;
 
     if (!id) {
       return NextResponse.json({ success: false, error: 'Issue ID is required.' }, { status: 400 });
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -267,7 +261,8 @@ export async function PATCH(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: lookupErr.message }, { status: 500 });
+      console.error('Student issues PATCH lookup error:', lookupErr);
+      return NextResponse.json({ success: false, error: 'Failed to look up student issue.' }, { status: 500 });
     }
     if (!existingIssue) {
       return NextResponse.json({ success: false, error: 'Student issue not found.' }, { status: 404 });
@@ -296,7 +291,8 @@ export async function PATCH(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Student issues PATCH update error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to update student issue.' }, { status: 500 });
     }
 
     if (!updatedRows || updatedRows.length === 0) {
@@ -322,7 +318,7 @@ export async function PATCH(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/student-issues PATCH error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error updating student issue.' },
+      { success: false, error: 'Error updating student issue.' },
       { status: 500 }
     );
   }
@@ -352,10 +348,10 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const client = resolveClient(req, true);
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
@@ -378,7 +374,8 @@ export async function DELETE(req: NextRequest) {
           { status: 503 }
         );
       }
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Student issues DELETE DB error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to delete student issue.' }, { status: 500 });
     }
 
     const deletedOpenCount = (deletedRows || []).filter((r: { status?: string }) => r.status === 'Open').length;
@@ -394,7 +391,7 @@ export async function DELETE(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/student-issues DELETE error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error deleting student issue.' },
+      { success: false, error: 'Error deleting student issue.' },
       { status: 500 }
     );
   }

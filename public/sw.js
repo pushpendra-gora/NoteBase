@@ -1,12 +1,59 @@
-const CACHE_VERSION = 'notebase-shell-v10';
+const CACHE_VERSION = 'notebase-shell-v12';
 const SHELL_URLS = ['/', '/results', '/logo.png?v=4', '/favicon.ico?v=4'];
 const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results']);
+const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|webmanifest)$/i;
+
+function isCacheableStaticResponse(response) {
+  if (!response || !response.ok || response.type !== 'basic') return false;
+  const cc = (response.headers.get('cache-control') || '').toLowerCase();
+  if (cc.includes('no-store') || cc.includes('private')) return false;
+  return true;
+}
+
+function buildNormalizedRscKey(requestUrl) {
+  const cleanUrl = new URL(requestUrl);
+  cleanUrl.searchParams.delete('_rsc');
+  return cleanUrl.toString();
+}
+
+async function warmHtmlStaticAssets(cache, htmlText) {
+  const assetUrls = new Set();
+  const assetRegex = /(?:src|href)=["'](\/_next\/static\/[^"']+)["']/gi;
+  let match;
+  while ((match = assetRegex.exec(htmlText)) !== null) {
+    assetUrls.add(match[1]);
+  }
+  await Promise.all(
+    Array.from(assetUrls).map(async (assetPath) => {
+      try {
+        const existing = await cache.match(assetPath);
+        if (existing) return;
+        const res = await fetch(assetPath);
+        if (isCacheableStaticResponse(res)) {
+          await cache.put(assetPath, res);
+        }
+      } catch {}
+    })
+  );
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_VERSION).then((cache) => {
-      return Promise.all(
-        SHELL_URLS.map((url) => cache.add(url).catch(() => null))
+    caches.open(CACHE_VERSION).then(async (cache) => {
+      await Promise.all(
+        SHELL_URLS.map(async (url) => {
+          try {
+            const res = await fetch(url);
+            if (isCacheableStaticResponse(res)) {
+              const copy = res.clone();
+              await cache.put(url, res);
+              if ((copy.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+                const html = await copy.text();
+                await warmHtmlStaticAssets(cache, html);
+              }
+            }
+          } catch {}
+        })
       );
     }).then(() => self.skipWaiting())
   );
@@ -42,7 +89,15 @@ self.addEventListener('fetch', (event) => {
         if (cached) return cached;
         try {
           const response = await fetch(request);
-          if (response && response.ok) {
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          const isValidAssetType =
+            ct.includes('javascript') ||
+            ct.includes('css') ||
+            ct.includes('font') ||
+            ct.includes('image/') ||
+            ct.includes('wasm') ||
+            ct.includes('json');
+          if (isCacheableStaticResponse(response) && isValidAssetType) {
             cache.put(request, response.clone());
           }
           return response;
@@ -62,7 +117,8 @@ self.addEventListener('fetch', (event) => {
       caches.open(CACHE_VERSION).then(async (cache) => {
         try {
           const response = await fetch(request);
-          if (response && response.ok && isPublicShellRoute) {
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          if (isCacheableStaticResponse(response) && isPublicShellRoute && ct.includes('text/html')) {
             const shellKey = url.pathname === '/results' ? '/results' : url.pathname;
             cache.put(shellKey, response.clone());
           }
@@ -70,10 +126,10 @@ self.addEventListener('fetch', (event) => {
         } catch {
           if (isPublicShellRoute) {
             const fallbackPath = url.pathname === '/results' ? '/results' : url.pathname;
-            const exact = await cache.match(request, { ignoreSearch: true });
-            if (exact) return exact;
             const shell = await cache.match(fallbackPath, { ignoreSearch: true });
-            if (shell) return shell;
+            if (shell && (shell.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+              return shell;
+            }
             return (
               (await cache.match('/')) ||
               new Response('Offline - Please reconnect to load NoteBase.', {
@@ -90,33 +146,39 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For Next.js RSC client-side transitions, cache only public student routes for offline back/forward
+  // For Next.js RSC client-side transitions, normalize _rsc param & match ignoring Vary so offline transitions work
   if (request.headers.get('RSC')) {
     const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
+    const rscKey = buildNormalizedRscKey(request.url);
     event.respondWith(
       fetch(request)
         .then(async (response) => {
-          if (response && response.ok && isPublicShellRoute) {
+          if (isCacheableStaticResponse(response) && isPublicShellRoute) {
             const cache = await caches.open(CACHE_VERSION);
-            cache.put(request, response.clone());
+            cache.put(rscKey, response.clone());
           }
           return response;
         })
         .catch(async () => {
+          if (!isPublicShellRoute) return Response.error();
           const cache = await caches.open(CACHE_VERSION);
-          return (await cache.match(request)) || Response.error();
+          return (await cache.match(rscKey, { ignoreVary: true })) || Response.error();
         })
     );
     return;
   }
 
-  // Other same-origin static assets (logo, manifest, chunks): Stale-While-Revalidate
+  // Only cache static asset extensions on same-origin Stale-While-Revalidate (never private HTML/JSON responses)
+  if (!STATIC_ASSET_EXT_REGEX.test(url.pathname)) {
+    return;
+  }
+
   event.respondWith(
     caches.open(CACHE_VERSION).then(async (cache) => {
       const cached = await cache.match(request);
       const fetchPromise = fetch(request)
         .then((response) => {
-          if (response && response.ok) {
+          if (isCacheableStaticResponse(response)) {
             cache.put(request, response.clone());
           }
           return response;

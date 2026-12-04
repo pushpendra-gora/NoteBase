@@ -1,16 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
-import { safeReadJsonBody, verifyActiveAdminSession, verifyActiveCoordinatorSession } from '@/lib/serverAuth';
-import { isBranchMatch } from '@/lib/coordinatorService';
+import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
+import {
+  safeReadJsonBody,
+  verifyActiveAdminSession,
+  verifyActiveCoordinatorSession,
+  verifyActiveStaffSession,
+} from '@/lib/serverAuth';
+import { getBranchFilterAliases, isBranchMatch } from '@/lib/coordinatorService';
 
 export const dynamic = 'force-dynamic';
 
-function resolveClient(req: NextRequest, isAdmin = false) {
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin
-    ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined)
-    : undefined;
-  return getSupabaseClient(customUrl, customKey);
+function sanitizeSnippetArray(raw: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(raw)) return fallback;
+  const cleaned = raw
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim().slice(0, 500))
+    .slice(0, 20);
+  return cleaned.length > 0 ? cleaned : fallback;
 }
 
 /**
@@ -23,35 +29,59 @@ export async function GET(req: NextRequest) {
     const year = searchParams.get('year');
     const branch = searchParams.get('branch');
     const semester = searchParams.get('semester');
+    const limitParam = searchParams.get('limit');
+    const offsetParam = searchParams.get('offset');
 
-    const isAdmin = Boolean(await verifyActiveAdminSession(req));
-    const client = resolveClient(req, isAdmin);
+    const isStaff = Boolean(await verifyActiveStaffSession(req));
+    const isScopedCatalog = Boolean(
+      year && year !== 'All' && branch && branch !== 'All' && semester && semester !== 'All'
+    );
+    const maxAllowedLimit = isStaff ? 500 : isScopedCatalog ? 150 : 100;
+    const limit = limitParam
+      ? Math.min(maxAllowedLimit, Math.max(1, parseInt(limitParam, 10) || 20))
+      : isStaff
+      ? null
+      : maxAllowedLimit;
+    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
+
+    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json(
-        { success: false, error: 'Supabase database is not configured.' },
+        { success: false, error: 'Database service is unavailable.' },
         { status: 503 }
       );
     }
 
-    const { data, error } = await fetchAllRowsPaginated(() => {
+    const buildQuery = () => {
       let query = client
         .from('subjects')
         .select('id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at')
         .order('created_at', { ascending: true });
 
       if (year && year !== 'All') query = query.eq('year', year);
-      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      if (branch && branch !== 'All') {
+        const aliases = getBranchFilterAliases(branch);
+        query = aliases.length === 1 ? query.eq('branch', aliases[0]) : query.in('branch', aliases);
+      }
       if (semester && semester !== 'All') query = query.eq('semester', semester);
       return query;
-    });
+    };
+
+    const { data, error } =
+      limit !== null
+        ? await fetchRangeChunked(buildQuery, offset, offset + limit - 1)
+        : await fetchAllRowsPaginated(buildQuery);
+
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Subjects GET error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to load subjects.' }, { status: 500 });
     }
 
     return NextResponse.json({ success: true, subjects: data || [] });
   } catch (err: any) {
+    console.error('Subjects GET exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error fetching subjects.' },
+      { success: false, error: 'Error fetching subjects.' },
       { status: 500 }
     );
   }
@@ -74,15 +104,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
     }
     const body = parsed.body;
-    const year = typeof body.year === 'string' ? body.year.trim() : '';
-    const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
-    const semester = typeof body.semester === 'string' ? body.semester.trim() : '';
+    const year = typeof body.year === 'string' ? body.year.trim().slice(0, 32) : '';
+    const branch = typeof body.branch === 'string' ? body.branch.trim().slice(0, 80) : '';
+    const semester = typeof body.semester === 'string' ? body.semester.trim().slice(0, 32) : '';
     const title = typeof body.title === 'string' ? body.title.trim() : '';
-    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim() : 'SUB101';
+    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim().slice(0, 32) : 'SUB101';
 
     if (!year || !branch || !semester || !title) {
       return NextResponse.json(
         { success: false, error: 'Year, Branch, Semester, and Subject Title are required.' },
+        { status: 400 }
+      );
+    }
+    if (title.length > 150) {
+      return NextResponse.json(
+        { success: false, error: 'Subject Title cannot exceed 150 characters.' },
         { status: 400 }
       );
     }
@@ -96,9 +132,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
-      return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+      return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
     const { data: existingSubjects, error: dupCheckErr } = await client
@@ -109,7 +145,8 @@ export async function POST(req: NextRequest) {
       .eq('semester', semester);
 
     if (dupCheckErr) {
-      return NextResponse.json({ success: false, error: dupCheckErr.message }, { status: 500 });
+      console.error('Subjects POST dup check error:', dupCheckErr);
+      return NextResponse.json({ success: false, error: 'Failed to verify existing subjects.' }, { status: 500 });
     }
 
     const normalizedTitle = title.toLowerCase();
@@ -130,23 +167,26 @@ export async function POST(req: NextRequest) {
         year,
         branch,
         semester,
-        unit_snippets: Array.isArray(body?.unitSnippets)
-          ? body.unitSnippets
-          : [`${title} Unit 1 concepts.`, `${title} Unit 2 examples.`],
-        pyq_snippets: Array.isArray(body?.pyqSnippets)
-          ? body.pyqSnippets
-          : [`Important University Question Paper for ${title}.`],
+        unit_snippets: sanitizeSnippetArray(body?.unitSnippets, [
+          `${title} Unit 1 concepts.`,
+          `${title} Unit 2 examples.`,
+        ]),
+        pyq_snippets: sanitizeSnippetArray(body?.pyqSnippets, [
+          `Important University Question Paper for ${title}.`,
+        ]),
       },
     ]);
 
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Subjects POST insert error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to save subject.' }, { status: 500 });
     }
 
     return NextResponse.json({ success: true });
   } catch (err: any) {
+    console.error('Subjects POST exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error adding subject.' },
+      { success: false, error: 'Error adding subject.' },
       { status: 500 }
     );
   }
@@ -183,6 +223,13 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
+    if (newTitle.length > 150 || newCode.length > 32) {
+      return NextResponse.json(
+        { success: false, error: 'Subject Title (max 150 chars) or Code (max 32 chars) exceeds limit.' },
+        { status: 400 }
+      );
+    }
+
     if (!adminSession && coordSession) {
       if (year !== coordSession.year || !coordSession.branch || !isBranchMatch(branch, coordSession.branch)) {
         return NextResponse.json(
@@ -192,16 +239,17 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
-      return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+      return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
+    const branchAliases = getBranchFilterAliases(branch);
     const { data: existingSubj } = await client
       .from('subjects')
       .select('id, code')
       .eq('year', year)
-      .eq('branch', branch)
+      .in('branch', branchAliases)
       .eq('semester', semester)
       .eq('title', oldTitle)
       .limit(1)
@@ -216,7 +264,7 @@ export async function PATCH(req: NextRequest) {
         .from('subjects')
         .select('id')
         .eq('year', year)
-        .eq('branch', branch)
+        .in('branch', branchAliases)
         .eq('semester', semester)
         .eq('title', newTitle)
         .neq('id', existingSubj.id)
@@ -237,7 +285,8 @@ export async function PATCH(req: NextRequest) {
       .select('id');
 
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Subjects PATCH error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to update subject.' }, { status: 500 });
     }
     if (!updatedRows || updatedRows.length === 0) {
       return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
@@ -251,19 +300,21 @@ export async function PATCH(req: NextRequest) {
       ]);
       const cascadeErr = nUpd.error || pUpd.error || lUpd.error;
       if (cascadeErr) {
+        console.error('Subjects PATCH cascade error:', cascadeErr);
         // Best-effort rollback so curriculum and materials stay consistent
         await client
           .from('subjects')
           .update({ title: oldTitle, code: existingSubj.code })
           .eq('id', existingSubj.id);
-        return NextResponse.json({ success: false, error: cascadeErr.message }, { status: 500 });
+        return NextResponse.json({ success: false, error: 'Failed to rename linked materials.' }, { status: 500 });
       }
     }
 
     return NextResponse.json({ success: true });
   } catch (err: any) {
+    console.error('Subjects PATCH exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error updating subject.' },
+      { success: false, error: 'Error updating subject.' },
       { status: 500 }
     );
   }
@@ -300,22 +351,24 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    const client = resolveClient(req, Boolean(adminSession));
+    const client = getSupabaseClient();
     if (!client) {
-      return NextResponse.json({ success: false, error: 'Supabase database is not configured.' }, { status: 503 });
+      return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
+    const branchAliases = getBranchFilterAliases(branch);
     const { data: deletedRows, error } = await client
       .from('subjects')
       .delete()
       .eq('year', year)
-      .eq('branch', branch)
+      .in('branch', branchAliases)
       .eq('semester', semester)
       .eq('title', title)
       .select('id');
 
     if (error) {
-      return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+      console.error('Subjects DELETE error:', error);
+      return NextResponse.json({ success: false, error: 'Failed to delete subject.' }, { status: 500 });
     }
     if (!deletedRows || deletedRows.length === 0) {
       return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
@@ -323,8 +376,9 @@ export async function DELETE(req: NextRequest) {
 
     return NextResponse.json({ success: true });
   } catch (err: any) {
+    console.error('Subjects DELETE exception:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Error deleting subject.' },
+      { success: false, error: 'Error deleting subject.' },
       { status: 500 }
     );
   }

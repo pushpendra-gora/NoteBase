@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -102,22 +103,56 @@ public class PdfCacheManager {
             return fileMatcher.group(1);
         }
 
-        if (trimmed.contains("drive.google.com") || trimmed.contains("drive.usercontent.google.com")) {
-            Matcher idMatcher = DRIVE_ID_QUERY_PATTERN.matcher(trimmed);
-            if (idMatcher.find()) {
-                return idMatcher.group(1);
+        try {
+            URI parsed = URI.create(trimmed);
+            String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.US) : "";
+            if ("drive.google.com".equals(host)
+                    || "drive.usercontent.google.com".equals(host)
+                    || "docs.google.com".equals(host)) {
+                Matcher idMatcher = DRIVE_ID_QUERY_PATTERN.matcher(trimmed);
+                if (idMatcher.find()) {
+                    return idMatcher.group(1);
+                }
             }
-        }
+        } catch (Exception ignored) {}
         return null;
+    }
+
+    public static boolean isAllowedDownloadSourceUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URI parsed = URI.create(rawUrl.trim());
+            String scheme = parsed.getScheme();
+            String host = parsed.getHost();
+            if (scheme == null || !"https".equalsIgnoreCase(scheme) || parsed.getUserInfo() != null || host == null) {
+                return false;
+            }
+            String lower = host.toLowerCase(Locale.US);
+            return "drive.google.com".equals(lower)
+                    || "drive.usercontent.google.com".equals(lower)
+                    || "docs.google.com".equals(lower)
+                    || "lh3.googleusercontent.com".equals(lower)
+                    || "notebase-sigma.vercel.app".equals(lower)
+                    || lower.endsWith(".googleusercontent.com");
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     public static String resolveDirectDownloadUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return null;
-        String driveId = extractGoogleDriveFileId(rawUrl);
+        String trimmed = rawUrl.trim();
+        String driveId = extractGoogleDriveFileId(trimmed);
         if (driveId != null) {
             return "https://drive.usercontent.google.com/download?id=" + driveId + "&export=download&confirm=t";
         }
-        return rawUrl.trim();
+        try {
+            URI parsed = URI.create(trimmed);
+            if ("https".equalsIgnoreCase(parsed.getScheme()) && parsed.getUserInfo() == null && parsed.getHost() != null) {
+                return trimmed;
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     public File getCachedFile(String docId) {
@@ -318,6 +353,9 @@ public class PdfCacheManager {
         try {
             String currentUrl = startUrl;
             for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
+                if (!isAllowedDownloadSourceUrl(currentUrl)) {
+                    return false;
+                }
                 URL url = new URL(currentUrl);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setInstanceFollowRedirects(false);
@@ -335,7 +373,9 @@ public class PdfCacheManager {
                     conn.disconnect();
                     conn = null;
                     if (location == null || location.isEmpty()) return false;
-                    currentUrl = new URL(url, location).toString();
+                    String nextUrl = new URL(url, location).toString();
+                    if (!isAllowedDownloadSourceUrl(nextUrl)) return false;
+                    currentUrl = nextUrl;
                     continue;
                 }
 
@@ -363,7 +403,7 @@ public class PdfCacheManager {
 
                     if (!containsPdfSignature(headerBuf, firstRead)) {
                         // Might be Google Drive confirmation HTML page
-                        if (driveId != null && (contentType == null || contentType.contains("html"))) {
+                        if (driveId != null && (contentType == null || contentType.toLowerCase(Locale.US).contains("html"))) {
                             ByteArrayOutputStream htmlOut = new ByteArrayOutputStream();
                             htmlOut.write(headerBuf, 0, firstRead);
                             byte[] restBuf = new byte[4096];
@@ -375,7 +415,7 @@ public class PdfCacheManager {
                             }
                             String html = htmlOut.toString(StandardCharsets.UTF_8.name());
                             String confirmUrl = extractDriveConfirmUrl(html, driveId);
-                            if (confirmUrl != null && !confirmUrl.equals(currentUrl)) {
+                            if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
                                 conn.disconnect();
                                 conn = null;
                                 currentUrl = confirmUrl;
@@ -568,22 +608,23 @@ public class PdfCacheManager {
                     out.write(buf, 0, n);
                 }
                 out.flush();
-            } catch (IOException e) {
-                resolver.delete(itemUri, null, null);
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(itemUri, values, null, null);
+                return true;
+            } catch (Exception e) {
+                try {
+                    resolver.delete(itemUri, null, null);
+                } catch (Exception ignored) {}
                 return false;
             }
-
-            values.clear();
-            values.put(MediaStore.Downloads.IS_PENDING, 0);
-            resolver.update(itemUri, values, null, null);
-            return true;
         } else {
             File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!downloadsDir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 downloadsDir.mkdirs();
             }
-            File dest = new File(downloadsDir, safeName);
+            File dest = resolveUniqueDownloadsFile(downloadsDir, safeName);
             try (InputStream in = new FileInputStream(cached);
                  OutputStream out = new FileOutputStream(dest)) {
                 byte[] buf = new byte[16 * 1024];
@@ -630,22 +671,23 @@ public class PdfCacheManager {
                 }
                 out.write(data);
                 out.flush();
-            } catch (IOException e) {
-                resolver.delete(itemUri, null, null);
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(itemUri, values, null, null);
+                return true;
+            } catch (Exception e) {
+                try {
+                    resolver.delete(itemUri, null, null);
+                } catch (Exception ignored) {}
                 return false;
             }
-
-            values.clear();
-            values.put(MediaStore.Downloads.IS_PENDING, 0);
-            resolver.update(itemUri, values, null, null);
-            return true;
         } else {
             File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!downloadsDir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 downloadsDir.mkdirs();
             }
-            File dest = new File(downloadsDir, safeName);
+            File dest = resolveUniqueDownloadsFile(downloadsDir, safeName);
             try (OutputStream out = new FileOutputStream(dest)) {
                 out.write(data);
                 out.flush();
@@ -657,14 +699,43 @@ public class PdfCacheManager {
         }
     }
 
+    private static File resolveUniqueDownloadsFile(File downloadsDir, String safeName) {
+        File candidate = new File(downloadsDir, safeName);
+        if (!candidate.exists()) return candidate;
+        int dot = safeName.lastIndexOf('.');
+        String base = dot > 0 ? safeName.substring(0, dot) : safeName;
+        String ext = dot > 0 ? safeName.substring(dot) : "";
+        for (int i = 1; i <= 999; i++) {
+            File next = new File(downloadsDir, base + " (" + i + ")" + ext);
+            if (!next.exists()) return next;
+        }
+        return new File(downloadsDir, base + "_" + System.currentTimeMillis() + ext);
+    }
+
     public static String sanitizeDownloadFilename(String rawName) {
         return sanitizeDownloadFilename(rawName, null);
     }
 
     public static String sanitizeDownloadFilename(String rawName, String mimeType) {
         String name = (rawName == null || rawName.trim().isEmpty()) ? "NoteBase_Document.pdf" : rawName.trim();
+        name = name.replaceAll("[\\x00-\\x1F\\x7F]", "");
         name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        name = name.replaceFirst("^\\.+", "");
+        if (name.trim().isEmpty()) {
+            name = "NoteBase_Document.pdf";
+        }
+        if (name.length() > 120) {
+            int dot = name.lastIndexOf('.');
+            String extPart = (dot > 0 && dot >= name.length() - 6) ? name.substring(dot) : "";
+            String basePart = !extPart.isEmpty() ? name.substring(0, dot) : name;
+            int maxBaseLen = Math.min(basePart.length(), Math.max(1, 120 - extPart.length()));
+            name = basePart.substring(0, maxBaseLen) + extPart;
+        }
         String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".apk")) {
+            name = name.substring(0, name.length() - 4);
+            lower = name.toLowerCase(Locale.US);
+        }
         boolean hasKnownExt = lower.endsWith(".pdf")
                 || lower.endsWith(".png")
                 || lower.endsWith(".jpg")
@@ -672,8 +743,7 @@ public class PdfCacheManager {
                 || lower.endsWith(".webp")
                 || lower.endsWith(".gif")
                 || lower.endsWith(".html")
-                || lower.endsWith(".htm")
-                || lower.endsWith(".apk");
+                || lower.endsWith(".htm");
         if (!hasKnownExt) {
             String ext = inferExtensionFromMime(mimeType);
             if (lower.endsWith(".bin") && name.length() > 4) {
@@ -692,7 +762,6 @@ public class PdfCacheManager {
         if ("image/webp".equals(m)) return ".webp";
         if ("image/gif".equals(m)) return ".gif";
         if ("text/html".equals(m)) return ".html";
-        if ("application/vnd.android.package-archive".equals(m)) return ".apk";
         return ".pdf";
     }
 
@@ -707,6 +776,10 @@ public class PdfCacheManager {
             return;
         }
         String driveId = extractGoogleDriveFileId(rawUrl);
+        if (driveId == null && !isAllowedDownloadSourceUrl(resolvedUrl)) {
+            mainHandler.post(() -> callback.onError("Blocked untrusted source host"));
+            return;
+        }
 
         if (downloadExecutor.isShutdown()) {
             mainHandler.post(() -> callback.onError("Download executor unavailable"));
@@ -727,6 +800,9 @@ public class PdfCacheManager {
                 try {
                     String currentUrl = candidateUrl;
                     for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
+                        if (!isAllowedDownloadSourceUrl(currentUrl)) {
+                            break;
+                        }
                         URL url = new URL(currentUrl);
                         conn = (HttpURLConnection) url.openConnection();
                         conn.setInstanceFollowRedirects(false);
@@ -744,7 +820,9 @@ public class PdfCacheManager {
                             conn.disconnect();
                             conn = null;
                             if (location == null || location.isEmpty()) break;
-                            currentUrl = new URL(url, location).toString();
+                            String nextUrl = new URL(url, location).toString();
+                            if (!isAllowedDownloadSourceUrl(nextUrl)) break;
+                            currentUrl = nextUrl;
                             continue;
                         }
 
@@ -790,22 +868,27 @@ public class PdfCacheManager {
 
                             if (looksLikeHtml) {
                                 String htmlPreview = new String(bytes, StandardCharsets.UTF_8);
-                                if (driveId != null && (htmlPreview.contains("drive.google.com/uc") || htmlPreview.contains("confirm="))) {
+                                if (driveId != null) {
                                     String confirmUrl = extractDriveConfirmUrl(htmlPreview, driveId);
-                                    if (confirmUrl != null && !confirmUrl.equals(currentUrl)) {
+                                    if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
                                         conn.disconnect();
                                         conn = null;
                                         currentUrl = confirmUrl;
                                         continue;
                                     }
                                 }
+                                String lowerHtml = htmlPreview.toLowerCase(Locale.US);
                                 boolean isDriveInterstitialOrAuth = expectsImage
                                         || htmlPreview.contains("accounts.google.com")
                                         || htmlPreview.contains("ServiceLogin")
                                         || htmlPreview.contains("Sign in - Google Accounts")
                                         || htmlPreview.contains("Virus scan warning")
                                         || htmlPreview.contains("drive.google.com/uc")
-                                        || htmlPreview.contains("Quota exceeded");
+                                        || htmlPreview.contains("Quota exceeded")
+                                        || lowerHtml.contains("you need access")
+                                        || lowerHtml.contains("request access")
+                                        || lowerHtml.contains("file you have requested does not exist")
+                                        || htmlPreview.contains("Google Drive - ");
                                 if (isDriveInterstitialOrAuth) {
                                     break;
                                 }

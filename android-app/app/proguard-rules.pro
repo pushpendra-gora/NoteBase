@@ -1,6 +1,6 @@
-# Preserve JavascriptInterface methods exposed to NoteBase WebView
--keepclassmembers class * {
+# Preserve only explicitly annotated JavascriptInterface methods exposed to NoteBase WebView
+-keepattributes JavascriptInterface
+-keepclassmembers class com.notebase.student.MainActivity$NoteBaseBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
--keepattributes JavascriptInterface
--keep class com.notebase.student.MainActivity$NoteBaseBridge { *; }
+-keepnames class com.notebase.student.MainActivity$NoteBaseBridge

@@ -1,28 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient, getSupabaseCredentials } from '@/lib/supabase';
-import { verifyActiveAdminSession, verifyActiveStaffSession } from '@/lib/serverAuth';
+import { verifyActiveAdminSession } from '@/lib/serverAuth';
 import { loadMultiDriveState } from '@/lib/serverDrive';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const adminSession = await verifyActiveAdminSession(req);
-  const isAdmin = Boolean(adminSession);
-  const isStaff = isAdmin || Boolean(await verifyActiveStaffSession(req));
-  const customUrl = isAdmin ? (req.headers.get('x-supabase-url') || undefined) : undefined;
-  const customKey = isAdmin ? (req.headers.get('x-supabase-key') || req.headers.get('x-supabase-anon-key') || undefined) : undefined;
+  const isAdmin = Boolean(await verifyActiveAdminSession(req));
 
-  const creds = getSupabaseCredentials(customUrl, customKey);
+  const creds = getSupabaseCredentials();
   const envMultiDrive = await loadMultiDriveState(null);
 
   if (!creds.url || !creds.key) {
     return NextResponse.json({
       success: false,
       connected: false,
-      ...(isStaff
+      ...(isAdmin
         ? {
-            error:
-              'Supabase credentials are missing. Please set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY on Vercel.',
+            error: 'Supabase credentials are missing on the server.',
             tables: {},
           }
         : {}),
@@ -32,15 +27,14 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  const client = getSupabaseClient(creds.url, creds.key);
+  const client = getSupabaseClient();
   if (!client) {
     return NextResponse.json({
       success: false,
       connected: false,
-      ...(isStaff
+      ...(isAdmin
         ? {
-            error:
-              'Failed to initialize Supabase client with provided URL and Key. Ensure URL starts with https:// and Key is valid.',
+            error: 'Failed to initialize Supabase client on the server.',
             tables: {},
           }
         : {}),
@@ -50,62 +44,44 @@ export async function GET(req: NextRequest) {
     });
   }
 
-  // Test real database connection and table availability
-  const tablesStatus: Record<string, { exists: boolean; error?: string }> = {};
+  const tablesStatus: Record<string, { exists: boolean }> = {};
 
-  // 1. Coordinators Table Check
-  try {
-    const { error } = await client.from('coordinators').select('id').limit(1);
-    tablesStatus.coordinators = { exists: !error, error: error?.message };
-  } catch (e: any) {
-    tablesStatus.coordinators = { exists: false, error: e?.message };
+  const publicCheckTables = ['notes', 'pyqs', 'subjects'] as const;
+  for (const tbl of publicCheckTables) {
+    try {
+      const { error } = await client.from(tbl).select('id').limit(1);
+      tablesStatus[tbl] = { exists: !error };
+    } catch {
+      tablesStatus[tbl] = { exists: false };
+    }
   }
 
-  // 2. Notes Table Check
-  try {
-    const { error } = await client.from('notes').select('id').limit(1);
-    tablesStatus.notes = { exists: !error, error: error?.message };
-  } catch (e: any) {
-    tablesStatus.notes = { exists: false, error: e?.message };
-  }
-
-  // 3. PYQs Table Check
-  try {
-    const { error } = await client.from('pyqs').select('id').limit(1);
-    tablesStatus.pyqs = { exists: !error, error: error?.message };
-  } catch (e: any) {
-    tablesStatus.pyqs = { exists: false, error: e?.message };
-  }
-
-  // 4. Subjects Table Check
-  try {
-    const { error } = await client.from('subjects').select('id').limit(1);
-    tablesStatus.subjects = { exists: !error, error: error?.message };
-  } catch (e: any) {
-    tablesStatus.subjects = { exists: false, error: e?.message };
-  }
-
-  // 5. Admin Credentials Table Check
-  try {
-    const adminRowId = (process.env.ADMIN_DEFAULT_ID || 'admin').trim();
-    const { error } = await client.from('admin_credentials').select('id').eq('id', adminRowId).limit(1).maybeSingle();
-    tablesStatus.admin_credentials = { exists: !error, error: error?.message };
-  } catch (e: any) {
-    tablesStatus.admin_credentials = { exists: false, error: e?.message };
+  if (isAdmin) {
+    try {
+      const { error } = await client.from('coordinators').select('id').limit(1);
+      tablesStatus.coordinators = { exists: !error };
+    } catch {
+      tablesStatus.coordinators = { exists: false };
+    }
+    try {
+      const { error } = await client.from('admin_credentials').select('id').limit(1).maybeSingle();
+      tablesStatus.admin_credentials = { exists: !error };
+    } catch {
+      tablesStatus.admin_credentials = { exists: false };
+    }
   }
 
   const multiState = await loadMultiDriveState(client);
   const hasAnyTableError = Object.values(tablesStatus).some((t) => !t.exists);
-  const primaryError = Object.entries(tablesStatus).find(([, t]) => !t.exists)?.[1]?.error;
 
   return NextResponse.json({
     success: !hasAnyTableError,
     connected: !hasAnyTableError,
-    ...(isStaff ? { tables: tablesStatus } : {}),
-    ...(isStaff
+    ...(isAdmin ? { tables: tablesStatus } : {}),
+    ...(isAdmin
       ? {
           error: hasAnyTableError
-            ? primaryError || 'One or more Supabase tables are missing. Please run supabase-schema.sql in Supabase SQL Editor.'
+            ? 'One or more Supabase tables are unavailable. Verify supabase-schema.sql and SUPABASE_SERVICE_ROLE_KEY.'
             : null,
         }
       : {}),

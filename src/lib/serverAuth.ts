@@ -1,10 +1,16 @@
 import crypto from 'crypto';
 import { NextRequest } from 'next/server';
+import { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseClient } from './supabase';
 
 export const ADMIN_COOKIE_NAME = 'notebase_admin_session';
 export const COORDINATOR_COOKIE_NAME = 'notebase_coordinator_session';
+export const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours max session
 export const COORDINATOR_IDLE_TIMEOUT_SECONDS = 60 * 60; // 1 hour inactivity limit
+
+const HMAC_COMPARE_KEY = crypto.randomBytes(32);
+const DUMMY_SCRYPT_SALT = crypto.randomBytes(16).toString('hex');
+const SCRYPT_OPTIONS = { N: 65536, r: 8, p: 1, maxmem: 128 * 1024 * 1024 } as const;
 
 export interface SessionPayload {
   role: 'admin' | 'coordinator';
@@ -42,37 +48,54 @@ export function isSessionTokenRevoked(jti?: string | null): boolean {
   return true;
 }
 
-// In-memory login attempt tracking per IP/action (mitigates brute-force & SQLi fuzzing)
+// In-memory login attempt tracking per IP/action (supplemented by Supabase `auth_rate_limits`)
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const MAX_RATE_LIMIT_ENTRIES = 2000;
 
+function sanitizeIpCandidate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  return /^[a-fA-F0-9:.]+$/.test(trimmed) ? trimmed : null;
+}
+
 export function getClientIp(req: NextRequest): string {
-  const vercelIp = req.headers.get('x-vercel-forwarded-for');
-  if (vercelIp) {
-    const first = vercelIp.split(',')[0]?.trim();
-    if (first) return first;
+  // Only trust Vercel's platform-injected edge header when running on Vercel
+  if (process.env.VERCEL === '1') {
+    const vercelIp = req.headers.get('x-vercel-forwarded-for');
+    if (vercelIp) {
+      const parts = vercelIp.split(',');
+      const candidate = sanitizeIpCandidate(parts[parts.length - 1]);
+      if (candidate) return candidate;
+    }
   }
-  const realIp = req.headers.get('x-real-ip')?.trim();
-  if (realIp) return realIp;
   const forwarded = req.headers.get('x-forwarded-for');
   if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
+    const parts = forwarded.split(',');
+    const rightmost = sanitizeIpCandidate(parts[parts.length - 1]);
+    if (rightmost) return rightmost;
   }
+  const realIp = sanitizeIpCandidate(req.headers.get('x-real-ip'));
+  if (realIp) return realIp;
   return 'unknown';
 }
 
 export const LOGIN_MAX_FAILED_ATTEMPTS = 3;
 export const LOGIN_LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 
-function pruneLoginAttemptsIfNeeded(now: number): void {
+function pruneLoginAttemptsIfNeeded(now: number, maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS): void {
   if (loginAttempts.size < MAX_RATE_LIMIT_ENTRIES) return;
   for (const [k, v] of loginAttempts.entries()) {
     if (now > v.resetAt) loginAttempts.delete(k);
   }
+  // Never flush actively locked entries when pruning under cap pressure
   if (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
-    const oldestKey = loginAttempts.keys().next().value;
-    if (oldestKey) loginAttempts.delete(oldestKey);
+    for (const [k, v] of loginAttempts.entries()) {
+      if (v.count < maxAttempts) {
+        loginAttempts.delete(k);
+        if (loginAttempts.size < MAX_RATE_LIMIT_ENTRIES) break;
+      }
+    }
   }
 }
 
@@ -113,7 +136,7 @@ export function recordFailedLoginAttempt(
   lockoutMs = LOGIN_LOCKOUT_WINDOW_MS
 ): { locked: boolean; attemptsRemaining: number; retryAfterSec: number } {
   const now = Date.now();
-  pruneLoginAttemptsIfNeeded(now);
+  pruneLoginAttemptsIfNeeded(now, maxAttempts);
 
   const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetAt) {
@@ -147,6 +170,103 @@ export function resetLoginRateLimit(key: string): void {
   loginAttempts.delete(key);
 }
 
+/**
+ * Distributed persistent rate-limit check backed by Supabase `auth_rate_limits`
+ * (gracefully merges with fast local in-memory tracking).
+ */
+export async function checkPersistentRateLimit(
+  client: SupabaseClient | null,
+  key: string,
+  maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const local = isLoginRateLimited(key, maxAttempts);
+  if (!local.allowed || !client) return local;
+
+  try {
+    const { data, error } = await client
+      .from('auth_rate_limits')
+      .select('attempts, locked_until, updated_at')
+      .eq('key', key)
+      .limit(1)
+      .maybeSingle();
+
+    if (error || !data) return { allowed: true, retryAfterSec: 0 };
+
+    const now = Date.now();
+    const lockedUntilMs = data.locked_until ? new Date(data.locked_until).getTime() : 0;
+    if (lockedUntilMs > now && (data.attempts || 0) >= maxAttempts) {
+      const retryAfterSec = Math.max(1, Math.ceil((lockedUntilMs - now) / 1000));
+      loginAttempts.set(key, { count: data.attempts, resetAt: lockedUntilMs });
+      return { allowed: false, retryAfterSec };
+    }
+    if (lockedUntilMs > 0 && lockedUntilMs <= now) {
+      await client.from('auth_rate_limits').delete().eq('key', key);
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  } catch {
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+export async function recordPersistentFailedAttempt(
+  client: SupabaseClient | null,
+  key: string,
+  maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS,
+  lockoutMs = LOGIN_LOCKOUT_WINDOW_MS
+): Promise<{ locked: boolean; attemptsRemaining: number; retryAfterSec: number }> {
+  const local = recordFailedLoginAttempt(key, maxAttempts, lockoutMs);
+  if (!client) return local;
+
+  try {
+    const now = Date.now();
+    const { data, error } = await client
+      .from('auth_rate_limits')
+      .select('attempts, locked_until, updated_at')
+      .eq('key', key)
+      .limit(1)
+      .maybeSingle();
+
+    if (error) return local;
+
+    const existingLockedUntil = data?.locked_until ? new Date(data.locked_until).getTime() : 0;
+    const isWindowActive = existingLockedUntil > now;
+    const prevAttempts = isWindowActive ? Number(data?.attempts || 0) : 0;
+    const nextAttempts = Math.max(local.locked ? maxAttempts : 1, prevAttempts + 1);
+    const nextResetAt = isWindowActive ? existingLockedUntil : now + lockoutMs;
+    const locked = nextAttempts >= maxAttempts;
+
+    loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
+
+    await client.from('auth_rate_limits').upsert({
+      key,
+      attempts: nextAttempts,
+      locked_until: new Date(locked ? now + lockoutMs : nextResetAt).toISOString(),
+      updated_at: new Date(now).toISOString(),
+    });
+
+    return {
+      locked,
+      attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
+      retryAfterSec: locked ? Math.ceil(lockoutMs / 1000) : 0,
+    };
+  } catch {
+    return local;
+  }
+}
+
+export async function resetPersistentRateLimit(
+  client: SupabaseClient | null,
+  key: string
+): Promise<void> {
+  resetLoginRateLimit(key);
+  if (!client) return;
+  try {
+    await client.from('auth_rate_limits').delete().eq('key', key);
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
 export function isSafeCredentialInput(value: unknown, maxLen = 128): value is string {
   if (typeof value !== 'string') return false;
   if (value.includes('\0')) return false;
@@ -154,23 +274,33 @@ export function isSafeCredentialInput(value: unknown, maxLen = 128): value is st
   return trimmed.length > 0 && trimmed.length <= maxLen;
 }
 
+export function isStrongPassword(value: unknown, minLen = 8, maxLen = 128): value is string {
+  if (typeof value !== 'string') return false;
+  if (value.includes('\0')) return false;
+  return value.length >= minLen && value.length <= maxLen;
+}
+
 export function timingSafeEqualString(a: string, b: string): boolean {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const aBuf = Buffer.from(a, 'utf8');
-  const bBuf = Buffer.from(b, 'utf8');
-  if (aBuf.length !== bBuf.length) {
-    // Compare dummy equal-length buffer so timing stays uniform
-    crypto.timingSafeEqual(aBuf, aBuf);
-    return false;
-  }
-  return crypto.timingSafeEqual(aBuf, bBuf);
+  const aMac = crypto.createHmac('sha256', HMAC_COMPARE_KEY).update(a, 'utf8').digest();
+  const bMac = crypto.createHmac('sha256', HMAC_COMPARE_KEY).update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(aMac, bMac);
 }
 
 export async function safeReadJsonBody<T = Record<string, any>>(
-  req: NextRequest
+  req: NextRequest,
+  maxBytes = 256 * 1024
 ): Promise<{ ok: true; body: T } | { ok: false }> {
   try {
-    const parsed = await req.json();
+    const contentType = (req.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('application/json') && !contentType.includes('+json')) {
+      return { ok: false };
+    }
+    const raw = await req.text();
+    if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+      return { ok: false };
+    }
+    const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { ok: false };
     }
@@ -183,77 +313,101 @@ export async function safeReadJsonBody<T = Record<string, any>>(
 let warnedMissingSigningSecret = false;
 
 function getSigningSecret(): string | null {
-  const explicit = process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET;
-  if (explicit && explicit.trim().length >= 16) {
-    return explicit.trim();
+  const explicit = (process.env.ADMIN_SESSION_SECRET || process.env.SESSION_SECRET || '').trim();
+  if (explicit.length >= 32) {
+    return explicit;
   }
 
-  const serverSecrets = [
-    process.env.SUPABASE_SERVICE_ROLE_KEY || '',
-    process.env.ADMIN_DEFAULT_PASSWORD || '',
-    process.env.GOOGLE_DRIVE_WEBHOOK_URL ||
-      process.env.GDRIVE_WEBHOOK_URL ||
-      process.env.GOOGLE_DRIVE_1_WEBHOOK_URL ||
-      '',
-    process.env.GOOGLE_DRIVE_2_WEBHOOK_URL ||
-      process.env.GOOGLE_DRIVE_WEBHOOK_URL_2 ||
-      process.env.GDRIVE_WEBHOOK_URL_2 ||
-      '',
-    process.env.GOOGLE_DRIVE_3_WEBHOOK_URL ||
-      process.env.GOOGLE_DRIVE_WEBHOOK_URL_3 ||
-      process.env.GDRIVE_WEBHOOK_URL_3 ||
-      '',
-    process.env.SUPABASE_URL || '',
-  ].map((s) => s.trim());
-
-  const hasServerSecret = serverSecrets.some((s) => s.length > 0);
-  if (!hasServerSecret) {
-    if (process.env.NODE_ENV === 'production') {
-      if (!warnedMissingSigningSecret) {
-        warnedMissingSigningSecret = true;
-        console.error(
-          'Security Error: Set ADMIN_SESSION_SECRET (or SUPABASE_SERVICE_ROLE_KEY / GOOGLE_DRIVE_WEBHOOK_URL) in environment variables.'
-        );
-      }
-      return null;
-    }
+  if (process.env.NODE_ENV === 'production') {
     if (!warnedMissingSigningSecret) {
       warnedMissingSigningSecret = true;
-      console.warn(
-        '[NoteBase Auth] Using development fallback session secret. Set ADMIN_SESSION_SECRET for production.'
+      console.error(
+        'Security Error: ADMIN_SESSION_SECRET (>= 32 chars) is required in production.'
       );
     }
-    const devSeed = `notebase-dev-seed|${process.env.NEXT_PUBLIC_SUPABASE_URL || ''}`;
-    return crypto.createHash('sha256').update(devSeed).digest('hex');
+    return null;
   }
 
-  const seed = [
-    ...serverSecrets,
-    process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  ].join('|');
-  return crypto.createHash('sha256').update(seed).digest('hex');
+  if (explicit.length >= 16) {
+    return explicit;
+  }
+
+  const devServiceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (devServiceKey.length >= 16) {
+    return crypto.createHash('sha256').update(`notebase-dev|${devServiceKey}`).digest('hex');
+  }
+
+  if (!warnedMissingSigningSecret) {
+    warnedMissingSigningSecret = true;
+    console.warn(
+      '[NoteBase Auth] Set ADMIN_SESSION_SECRET (>= 32 chars) in .env.local for session signing.'
+    );
+  }
+  return null;
+}
+
+function scryptDeriveAsync(
+  plain: string,
+  salt: string,
+  opts: { N: number; r: number; p: number; maxmem?: number }
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(plain, salt, 64, opts, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
 }
 
 export function hashPassword(plain: string): string {
+  if (typeof plain !== 'string' || plain.includes('\0') || !plain) {
+    throw new Error('Invalid password input.');
+  }
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(plain.trim(), salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
+  const derived = crypto.scryptSync(plain, salt, 64, SCRYPT_OPTIONS).toString('hex');
+  return `$scrypt$N=${SCRYPT_OPTIONS.N},r=${SCRYPT_OPTIONS.r},p=${SCRYPT_OPTIONS.p}$${salt}$${derived}`;
+}
+
+export async function hashPasswordAsync(plain: string): Promise<string> {
+  if (typeof plain !== 'string' || plain.includes('\0') || !plain) {
+    throw new Error('Invalid password input.');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptDeriveAsync(plain, salt, SCRYPT_OPTIONS)).toString('hex');
+  return `$scrypt$N=${SCRYPT_OPTIONS.N},r=${SCRYPT_OPTIONS.r},p=${SCRYPT_OPTIONS.p}$${salt}$${derived}`;
+}
+
+export function isLatestPasswordHashFormat(stored: string): boolean {
+  return typeof stored === 'string' && stored.startsWith(`$scrypt$N=${SCRYPT_OPTIONS.N},r=${SCRYPT_OPTIONS.r},p=${SCRYPT_OPTIONS.p}$`);
 }
 
 export function verifyPassword(plain: string, stored: string): boolean {
   if (typeof plain !== 'string' || typeof stored !== 'string') return false;
   if (plain.includes('\0') || stored.includes('\0')) return false;
+  if (!plain || !stored.trim()) return false;
 
-  const cleanPlain = plain.trim();
   const cleanStored = stored.trim();
-  if (!cleanPlain || !cleanStored) return false;
 
-  if (cleanStored.startsWith('scrypt$')) {
+  if (cleanStored.startsWith('$scrypt$')) {
     const parts = cleanStored.split('$');
-    if (parts.length !== 3) return false;
-    const [, salt, hexHash] = parts;
+    // ['', 'scrypt', 'N=65536,r=8,p=1', '<salt>', '<hex>']
+    if (parts.length !== 5) return false;
+    const [, , paramStr, salt, hexHash] = parts;
+    const params: Record<string, number> = {};
+    for (const seg of paramStr.split(',')) {
+      const [k, v] = seg.split('=');
+      if (k && v) params[k] = Number(v);
+    }
+    if (!Number.isFinite(params.N) || !Number.isFinite(params.r) || !Number.isFinite(params.p)) {
+      return false;
+    }
     try {
-      const derived = crypto.scryptSync(cleanPlain, salt, 64);
+      const derived = crypto.scryptSync(plain, salt, 64, {
+        N: params.N,
+        r: params.r,
+        p: params.p,
+        maxmem: 256 * 1024 * 1024,
+      });
       const expected = Buffer.from(hexHash, 'hex');
       if (derived.length !== expected.length) return false;
       return crypto.timingSafeEqual(derived, expected);
@@ -262,8 +416,82 @@ export function verifyPassword(plain: string, stored: string): boolean {
     }
   }
 
-  // Legacy plaintext compatibility with constant-time comparison
-  return timingSafeEqualString(cleanPlain, cleanStored);
+  if (cleanStored.startsWith('scrypt$')) {
+    const parts = cleanStored.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    try {
+      const derived = crypto.scryptSync(plain, salt, 64);
+      const expected = Buffer.from(hexHash, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy plaintext compatibility with fixed-length HMAC comparison
+  return timingSafeEqualString(plain, cleanStored);
+}
+
+export async function verifyPasswordAsync(plain: string, stored: string): Promise<boolean> {
+  if (typeof plain !== 'string' || typeof stored !== 'string') return false;
+  if (plain.includes('\0') || stored.includes('\0')) return false;
+  if (!plain || !stored.trim()) return false;
+
+  const cleanStored = stored.trim();
+
+  if (cleanStored.startsWith('$scrypt$')) {
+    const parts = cleanStored.split('$');
+    if (parts.length !== 5) return false;
+    const [, , paramStr, salt, hexHash] = parts;
+    const params: Record<string, number> = {};
+    for (const seg of paramStr.split(',')) {
+      const [k, v] = seg.split('=');
+      if (k && v) params[k] = Number(v);
+    }
+    if (!Number.isFinite(params.N) || !Number.isFinite(params.r) || !Number.isFinite(params.p)) {
+      return false;
+    }
+    try {
+      const derived = await scryptDeriveAsync(plain, salt, {
+        N: params.N,
+        r: params.r,
+        p: params.p,
+        maxmem: 256 * 1024 * 1024,
+      });
+      const expected = Buffer.from(hexHash, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  if (cleanStored.startsWith('scrypt$')) {
+    const parts = cleanStored.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    try {
+      const derived = await scryptDeriveAsync(plain, salt, { N: 16384, r: 8, p: 1 });
+      const expected = Buffer.from(hexHash, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy plaintext compatibility with fixed-length HMAC comparison
+  return timingSafeEqualString(plain, cleanStored);
+}
+
+export async function verifyDummyPasswordAsync(): Promise<void> {
+  try {
+    await scryptDeriveAsync('notebase-dummy-timing-guard', DUMMY_SCRYPT_SALT, SCRYPT_OPTIONS);
+  } catch {
+    // Ignore
+  }
 }
 
 export function createSignedSessionToken(
@@ -344,29 +572,15 @@ export function isMissingSessionColumnError(error: any): boolean {
   );
 }
 
-function isMissingAdminCredentialsTableError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
-  return (
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    (msg.includes('admin_credentials') && (msg.includes('does not exist') || msg.includes('schema cache')))
-  );
-}
-
 /**
- * Verifies the signed admin cookie against Supabase `admin_credentials`
- * so logged-out, renamed, or password-rotated Admin sessions are rejected across all instances.
+ * Fail-closed verification of the signed admin cookie against Supabase `admin_credentials`.
  */
 export async function verifyActiveAdminSession(req: NextRequest): Promise<SessionPayload | null> {
   const payload = getAdminSession(req);
-  if (!payload || !payload.id) return null;
+  if (!payload || !payload.id || !payload.jti) return null;
 
-  const defaultAdminId = (process.env.ADMIN_DEFAULT_ID || 'admin').trim() || 'admin';
   const client = getSupabaseClient();
-  if (!client) {
-    return payload.id === defaultAdminId ? payload : null;
-  }
+  if (!client) return null;
 
   try {
     const { data, error } = await client
@@ -376,37 +590,11 @@ export async function verifyActiveAdminSession(req: NextRequest): Promise<Sessio
       .limit(1)
       .maybeSingle();
 
-    if (error) {
-      if (isMissingAdminCredentialsTableError(error)) {
-        return payload.id === defaultAdminId ? payload : null;
-      }
-      if (isMissingSessionColumnError(error)) {
-        const { data: legacyRow, error: legacyErr } = await client
-          .from('admin_credentials')
-          .select('id, updated_at')
-          .eq('id', payload.id)
-          .limit(1)
-          .maybeSingle();
-        if (legacyErr) {
-          return isMissingAdminCredentialsTableError(legacyErr) && payload.id === defaultAdminId
-            ? payload
-            : null;
-        }
-        if (!legacyRow) return null;
-        if (legacyRow.updated_at && typeof payload.iat === 'number') {
-          const updatedSec = Math.floor(new Date(legacyRow.updated_at).getTime() / 1000);
-          if (Number.isFinite(updatedSec) && payload.iat < updatedSec - 2) {
-            return null;
-          }
-        }
-        return payload;
-      }
+    if (error || !data) {
       return null;
     }
 
-    if (!data) return null;
-
-    if (!payload.jti || !data.active_session_id || data.active_session_id !== payload.jti) {
+    if (!data.active_session_id || data.active_session_id !== payload.jti) {
       return null;
     }
 
@@ -417,12 +605,12 @@ export async function verifyActiveAdminSession(req: NextRequest): Promise<Sessio
 }
 
 /**
- * Verifies the signed coordinator cookie AND checks Supabase `coordinators.active_session_id`
+ * Fail-closed verification of the signed coordinator cookie against Supabase `coordinators.active_session_id`
  * so logged-out, expired, or superseded tokens can never be replayed anywhere.
  */
 export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<SessionPayload | null> {
   const payload = getCoordinatorSession(req);
-  if (!payload || !payload.id) return null;
+  if (!payload || !payload.id || !payload.jti) return null;
 
   const client = getSupabaseClient();
   if (!client) return null;
@@ -435,27 +623,8 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
       .limit(1)
       .maybeSingle();
 
-    if (error) {
-      if (isMissingSessionColumnError(error)) {
-        // Fallback check if SQL migration columns haven't been added yet
-        const { data: basicCoord, error: basicErr } = await client
-          .from('coordinators')
-          .select('id, name, status')
-          .eq('id', payload.id)
-          .limit(1)
-          .maybeSingle();
-        if (basicErr || !basicCoord || basicCoord.status === 'Inactive') return null;
-        return {
-          ...payload,
-          name: basicCoord.name || payload.name,
-        };
-      }
-      return null;
-    }
-
-    if (!data || data.status === 'Inactive') return null;
-    // Token without jti (legacy cookie) or logged-out session (active_session_id === null) or old superseded token
-    if (!payload.jti || !data.active_session_id || data.active_session_id !== payload.jti) {
+    if (error || !data || data.status === 'Inactive') return null;
+    if (!data.active_session_id || data.active_session_id !== payload.jti) {
       return null;
     }
     if (data.session_expires_at && new Date(data.session_expires_at).getTime() < Date.now()) {
@@ -495,7 +664,8 @@ export function isValidGoogleScriptUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl.trim());
     return (
       parsed.protocol === 'https:' &&
-      (parsed.hostname === 'script.google.com' || parsed.hostname === 'script.googleusercontent.com')
+      parsed.hostname === 'script.google.com' &&
+      /^\/macros\/s\/[a-zA-Z0-9_-]+\/exec$/.test(parsed.pathname)
     );
   } catch {
     return false;
