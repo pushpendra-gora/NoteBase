@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import {
+  consumeSingleUseTokenPersistent,
   createSignedSessionToken,
   isValidGoogleScriptUrl,
-  revokeSessionToken,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -383,19 +383,45 @@ export async function POST(req: NextRequest) {
           );
         }
         if (initPayload.jti) {
-          revokeSessionToken(initPayload.jti, initPayload.exp);
+          const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
+          if (!jtiFresh) {
+            return NextResponse.json(
+              { success: false, error: 'Upload session token has already been used.' },
+              { status: 403 }
+            );
+          }
         }
       }
 
-      // Server-side magic byte & content inspection on the first 4 KB of the Drive object
+      // Server-side magic byte & content inspection (up to 5 MB full scan for HTML files, 4 KB header check for PDF/Images)
+      const isHtmlUpload =
+        Boolean(driveMeta?.mimeType && driveMeta.mimeType.toLowerCase().includes('html')) ||
+        /\.(?:html|htm)$/i.test(String(driveMeta?.name || fileName || ''));
+      const driveSize = driveMeta?.size ? Number(driveMeta.size) : 0;
+      if (isHtmlUpload && driveSize > 5 * 1024 * 1024) {
+        await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${metaTokenJson.accessToken}` },
+            signal: AbortSignal.timeout(8_000),
+          }
+        ).catch(() => null);
+        return NextResponse.json(
+          { success: false, error: 'HTML study notes must be 5 MB or smaller.' },
+          { status: 400 }
+        );
+      }
+
+      const inspectMaxEnd = isHtmlUpload ? 5 * 1024 * 1024 - 1 : 4095;
       const driveHeadRes = await fetch(
         `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
         {
           headers: {
             Authorization: `Bearer ${metaTokenJson.accessToken}`,
-            Range: 'bytes=0-4095',
+            Range: `bytes=0-${inspectMaxEnd}`,
           },
-          signal: AbortSignal.timeout(12_000),
+          signal: AbortSignal.timeout(15_000),
         }
       );
       if (!driveHeadRes.ok) {
@@ -405,12 +431,12 @@ export async function POST(req: NextRequest) {
         );
       }
       const headBytes = new Uint8Array(await driveHeadRes.arrayBuffer());
-      const driveSize = driveMeta?.size ? Number(driveMeta.size) : headBytes.length;
+      const resolvedDriveSize = driveSize || headBytes.length;
       const serverCheck = inspectFileSignatureAndContent(
         String(driveMeta?.name || fileName || 'document.pdf'),
         driveMeta?.mimeType || undefined,
         headBytes,
-        driveSize
+        resolvedDriveSize
       );
       if (!serverCheck.valid) {
         await fetch(
@@ -561,7 +587,17 @@ export async function DELETE(req: NextRequest) {
         rollbackPayload && targetId && rollbackPayload.id === `rollback:${coordSession.id}:${targetId}`
       );
       if (hasValidRollback && rollbackPayload?.jti) {
-        revokeSessionToken(rollbackPayload.jti, rollbackPayload.exp);
+        const freshRollback = await consumeSingleUseTokenPersistent(
+          client,
+          rollbackPayload.jti,
+          rollbackPayload.exp
+        );
+        if (!freshRollback) {
+          return NextResponse.json(
+            { success: false, error: 'Rollback token has already been used.' },
+            { status: 403 }
+          );
+        }
       }
 
       if (!hasValidRollback) {

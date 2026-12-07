@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'notebase-shell-v12';
+const CACHE_VERSION = 'notebase-shell-v13';
 const SHELL_URLS = ['/', '/results', '/logo.png?v=4', '/favicon.ico?v=4'];
 const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results']);
 const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|webmanifest)$/i;
@@ -13,6 +13,7 @@ function isCacheableStaticResponse(response) {
 function buildNormalizedRscKey(requestUrl) {
   const cleanUrl = new URL(requestUrl);
   cleanUrl.searchParams.delete('_rsc');
+  cleanUrl.searchParams.set('__sw_rsc', '1');
   return cleanUrl.toString();
 }
 
@@ -130,13 +131,14 @@ self.addEventListener('fetch', (event) => {
             if (shell && (shell.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
               return shell;
             }
-            return (
-              (await cache.match('/')) ||
-              new Response('Offline - Please reconnect to load NoteBase.', {
-                status: 503,
-                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-              })
-            );
+            const rootShell = await cache.match('/');
+            if (rootShell && (rootShell.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+              return rootShell;
+            }
+            return new Response('Offline - Please reconnect to load NoteBase.', {
+              status: 503,
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            });
           }
           // Non-public portal routes (/admin, /coordinator/*) must fail as network errors offline so native/browser offline UI triggers
           return Response.error();

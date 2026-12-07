@@ -39,10 +39,11 @@ export function extractGoogleDriveFileId(rawUrl?: string | null): string | null 
     const isDriveHost =
       host === 'drive.google.com' ||
       host === 'drive.usercontent.google.com' ||
-      host === 'docs.google.com';
+      host === 'docs.google.com' ||
+      host === 'lh3.googleusercontent.com';
     if (!isDriveHost) return null;
 
-    const fileDMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    const fileDMatch = parsed.pathname.match(/(?:\/file)?\/d\/([a-zA-Z0-9_-]+)/);
     if (fileDMatch?.[1]) return fileDMatch[1];
 
     const idParam = parsed.searchParams.get('id');

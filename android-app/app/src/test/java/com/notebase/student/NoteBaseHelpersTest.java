@@ -88,7 +88,8 @@ public class NoteBaseHelpersTest {
     @Test
     public void isAllowedWebViewHost_blocksHttpUserInfoAndExternalHosts() {
         assertTrue(MainActivity.isAllowedWebViewHost("https://notebase-sigma.vercel.app/"));
-        assertTrue(MainActivity.isAllowedWebViewHost("https://accounts.google.com/o/oauth2/auth"));
+        assertTrue(MainActivity.isAllowedWebViewHost("https://drive.google.com/file/d/abc/preview"));
+        assertFalse(MainActivity.isAllowedWebViewHost("https://accounts.google.com/o/oauth2/auth"));
         assertFalse(MainActivity.isAllowedWebViewHost("http://notebase-sigma.vercel.app/"));
         assertFalse(MainActivity.isAllowedWebViewHost("https://notebase-sigma.vercel.app@evil.com/"));
         assertFalse(MainActivity.isAllowedWebViewHost("file:///etc/hosts"));

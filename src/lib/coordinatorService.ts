@@ -51,8 +51,16 @@ export function isBranchMatch(coordBranch: string, selectedBranch: string): bool
 
   const normalizeBranch = (str: string): string => {
     const raw = str.toLowerCase().replace(/[\s\-_()&]/g, '');
-    if (raw.includes('aiml') || raw.includes('aiandml') || (raw.includes('ai') && raw.includes('ml'))) return 'cse_aiml';
+    if (
+      raw.includes('aiml') ||
+      raw.includes('aiandml') ||
+      raw.includes('artificialintelligencemachinelearning') ||
+      (raw.includes('ai') && raw.includes('ml'))
+    ) {
+      return 'cse_aiml';
+    }
     if (raw.includes('ds') || raw.includes('datascience')) return 'cse_ds';
+    if (raw === 'it' || raw.includes('informationtechnology')) return 'it';
     if (raw.includes('petroleum')) return 'petroleum';
     if (raw.includes('chemical')) return 'chemical';
     if (raw.includes('civil')) return 'civil';

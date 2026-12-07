@@ -377,7 +377,7 @@ export async function PATCH(req: NextRequest) {
     const cleanNewName = typeof newName === 'string' ? newName.trim() : '';
     const rawNewPassword = typeof newPassword === 'string' ? newPassword : '';
 
-    if (typeof newName === 'string' && (!isSafeCredentialInput(newName, 80) || cleanNewName.length < 2)) {
+    if (cleanNewName.length > 0 && (!isSafeCredentialInput(newName, 80) || cleanNewName.length < 2)) {
       return NextResponse.json(
         { success: false, error: 'Coordinator Name must be between 2 and 80 characters.' },
         { status: 400 }

@@ -326,7 +326,8 @@ function ResultsContent() {
 
   // Restore localStorage caches on client mount/scope change to prevent SSR/hydration mismatch
   useEffect(() => {
-    if (!year || !branch || !semester) return;
+    if (!year || !branch || !semester || !type) return;
+    const restoredScope = `${year}___${branch}___${semester}___${type}`;
     try {
       const savedSubjs = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
       if (savedSubjs) {
@@ -360,8 +361,9 @@ function ResultsContent() {
             }
           }
         }
-        setSubjectLecturesCache(grouped);
-      } else if (type) {
+        setScopedLecturesState({ scope: restoredScope, data: grouped });
+        setScopedDocsState({ scope: restoredScope, data: {} });
+      } else {
         const docsKey = `notebase_docs_${year}_${branch}_${semester}_${type}`;
         const initial: Record<string, NoteDocument[]> = {};
         const savedDocs = localStorage.getItem(docsKey);
@@ -378,7 +380,8 @@ function ResultsContent() {
             }
           }
         }
-        setSubjectDocsCache(initial);
+        setScopedDocsState({ scope: restoredScope, data: initial });
+        setScopedLecturesState({ scope: restoredScope, data: {} });
       }
     } catch {}
   }, [year, branch, semester, type]);
@@ -536,16 +539,33 @@ function ResultsContent() {
     };
   }, []);
 
-  // Per-subject lecture cache (hydrated via useEffect for SSR parity)
-  const [subjectLecturesCache, setSubjectLecturesCache] = useState<Record<string, LectureItem[]>>({});
+  const activeScope = year && branch && semester && type ? `${year}___${branch}___${semester}___${type}` : '';
+  const scopeSeqRef = useRef(0);
+
+  // Per-subject lecture cache (hydrated via useEffect for SSR parity, isolated per scope)
+  const [scopedLecturesState, setScopedLecturesState] = useState<{
+    scope: string;
+    data: Record<string, LectureItem[]>;
+  }>({ scope: '', data: {} });
+  const subjectLecturesCache = useMemo(
+    () => (scopedLecturesState.scope === activeScope ? scopedLecturesState.data : {}),
+    [scopedLecturesState, activeScope]
+  );
   const subjectLecturesCacheRef = useRef(subjectLecturesCache);
   subjectLecturesCacheRef.current = subjectLecturesCache;
   const [isLoadingLectures, setIsLoadingLectures] = useState<boolean>(false);
   const fetchedLecturesRef = useRef<Set<string>>(new Set());
   const inFlightLecturesRef = useRef<Set<string>>(new Set());
 
-  // Per-subject progressive cache (hydrated via useEffect for SSR parity)
-  const [subjectDocsCache, setSubjectDocsCache] = useState<Record<string, NoteDocument[]>>({});
+  // Per-subject progressive cache (hydrated via useEffect for SSR parity, isolated per scope)
+  const [scopedDocsState, setScopedDocsState] = useState<{
+    scope: string;
+    data: Record<string, NoteDocument[]>;
+  }>({ scope: '', data: {} });
+  const subjectDocsCache = useMemo(
+    () => (scopedDocsState.scope === activeScope ? scopedDocsState.data : {}),
+    [scopedDocsState, activeScope]
+  );
   const subjectDocsCacheRef = useRef(subjectDocsCache);
   subjectDocsCacheRef.current = subjectDocsCache;
   const [isLoadingSubjectDocs, setIsLoadingSubjectDocs] = useState<boolean>(false);
@@ -554,6 +574,7 @@ function ResultsContent() {
   const inFlightSubjectsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    scopeSeqRef.current += 1;
     fetchedSubjectsRef.current.clear();
     inFlightSubjectsRef.current.clear();
     fetchedLecturesRef.current.clear();
@@ -670,15 +691,22 @@ function ResultsContent() {
     } catch {}
   };
 
-  // Sync subject documents to localStorage whenever updated
+  // Sync subject documents to localStorage only when state belongs to the active Notes/PYQ scope
   useEffect(() => {
-    if (typeof window !== 'undefined' && year && branch && semester && type && Object.keys(subjectDocsCache).length > 0) {
+    if (
+      typeof window !== 'undefined' &&
+      activeScope &&
+      type &&
+      type !== 'Lectures' &&
+      scopedDocsState.scope === activeScope &&
+      Object.keys(scopedDocsState.data).length > 0
+    ) {
       try {
         const key = `notebase_docs_${year}_${branch}_${semester}_${type}`;
-        localStorage.setItem(key, JSON.stringify(subjectDocsCache));
+        localStorage.setItem(key, JSON.stringify(scopedDocsState.data));
       } catch {}
     }
-  }, [subjectDocsCache, year, branch, semester, type]);
+  }, [scopedDocsState, activeScope, year, branch, semester, type]);
 
   // Lazy per-subject Lectures fetch: loads ONLY the selected subject once and caches it for instant back-switching
   useEffect(() => {
@@ -687,6 +715,8 @@ function ResultsContent() {
     }
 
     const subjToFetch = activeSubject;
+    const capturedScope = activeScope;
+    const capturedSeq = scopeSeqRef.current;
     const fetchKey = `${year}___${branch}___${semester}___Lectures___${subjToFetch}`;
 
     if (fetchedLecturesRef.current.has(fetchKey)) {
@@ -711,6 +741,9 @@ function ResultsContent() {
     const loadSubjectLectures = async () => {
       try {
         const cloudData = await fetchLecturesFromSupabase(year, branch, semester, subjToFetch);
+        if (unmountedRef.current || scopeSeqRef.current !== capturedSeq) {
+          return;
+        }
         if (Array.isArray(cloudData)) {
           fetchedLecturesRef.current.add(fetchKey);
           const mapped: LectureItem[] = cloudData.map((l) => ({
@@ -722,12 +755,13 @@ function ResultsContent() {
             link: l.link,
             date: l.date,
           }));
-          if (!unmountedRef.current) {
-            setSubjectLecturesCache((prev) => ({
-              ...prev,
+          setScopedLecturesState((prev) => ({
+            scope: capturedScope,
+            data: {
+              ...(prev.scope === capturedScope ? prev.data : {}),
               [subjToFetch]: mapped,
-            }));
-          }
+            },
+          }));
           try {
             const raw = localStorage.getItem('notehub_custom_lectures');
             const existing: any[] = raw ? JSON.parse(raw) : [];
@@ -747,14 +781,14 @@ function ResultsContent() {
         // Offline / transient failure: keep cached entries intact
       } finally {
         inFlightLecturesRef.current.delete(fetchKey);
-        if (!unmountedRef.current && activeSubjectRef.current === subjToFetch) {
+        if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
           setIsLoadingLectures(false);
         }
       }
     };
 
     loadSubjectLectures();
-  }, [year, branch, semester, type, activeSubject, isOffline]);
+  }, [year, branch, semester, type, activeSubject, activeScope, isOffline]);
 
   // Lazy per-subject Notes/PYQ fetch: fetches ONLY the active subject once; switching back uses in-memory cache with zero refetch
   useEffect(() => {
@@ -764,6 +798,8 @@ function ResultsContent() {
 
     const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
     const subjToFetch = activeSubject;
+    const capturedScope = activeScope;
+    const capturedSeq = scopeSeqRef.current;
     const fetchKey = `${year}___${branch}___${semester}___${targetType}___${subjToFetch}`;
 
     if (fetchedSubjectsRef.current.has(fetchKey)) {
@@ -780,9 +816,12 @@ function ResultsContent() {
       (d) => d.type === targetType && d.subject === subjToFetch
     );
     if (localDocs.length > 0 && (!subjectDocsCacheRef.current[subjToFetch] || subjectDocsCacheRef.current[subjToFetch].length === 0)) {
-      setSubjectDocsCache((prev) => ({
-        ...prev,
-        [subjToFetch]: localDocs,
+      setScopedDocsState((prev) => ({
+        scope: capturedScope,
+        data: {
+          ...(prev.scope === capturedScope ? prev.data : {}),
+          [subjToFetch]: localDocs,
+        },
       }));
     }
 
@@ -823,25 +862,32 @@ function ResultsContent() {
         inFlightSubjectsRef.current.delete(fetchKey);
       }
 
+      if (unmountedRef.current || scopeSeqRef.current !== capturedSeq) {
+        return;
+      }
+
       if (fetchSucceeded) {
         fetchedSubjectsRef.current.add(fetchKey);
         await reconcileServerDocsWithLocal(fetchedDocs, subjToFetch);
 
-        if (!unmountedRef.current) {
-          setSubjectDocsCache((prev) => ({
-            ...prev,
-            [subjToFetch]: fetchedDocs,
+        if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+          setScopedDocsState((prev) => ({
+            scope: capturedScope,
+            data: {
+              ...(prev.scope === capturedScope ? prev.data : {}),
+              [subjToFetch]: fetchedDocs,
+            },
           }));
         }
       }
 
-      if (!unmountedRef.current && activeSubjectRef.current === subjToFetch) {
+      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
         setIsLoadingSubjectDocs(false);
       }
     };
 
     loadSubjectMetadata();
-  }, [year, branch, semester, type, activeSubject, isOffline]);
+  }, [year, branch, semester, type, activeSubject, activeScope, isOffline]);
 
   // Filtered lectures strictly for current activeSubject from per-subject cache
   const displayedLectures = useMemo(() => {

@@ -1,4 +1,5 @@
 export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
+export const MAX_HTML_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB max for HTML study notes
 
 export type AllowedFileCategory = 'pdf' | 'image' | 'html';
 
@@ -160,8 +161,15 @@ export function validateFileMetadataOnly(
     if (!Number.isFinite(fileSize) || fileSize <= 0) {
       return { valid: false, error: 'Selected file is empty.' };
     }
-    if (fileSize > MAX_UPLOAD_BYTES) {
-      return { valid: false, error: 'File exceeds the maximum 500 MB Google Drive upload limit.' };
+    const maxLimit = rule.category === 'html' ? MAX_HTML_UPLOAD_BYTES : MAX_UPLOAD_BYTES;
+    if (fileSize > maxLimit) {
+      return {
+        valid: false,
+        error:
+          rule.category === 'html'
+            ? 'HTML study note exceeds the maximum 5 MB upload limit.'
+            : 'File exceeds the maximum 500 MB Google Drive upload limit.',
+      };
     }
   }
 
@@ -336,7 +344,8 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
   }
 
   try {
-    const slice = file.slice(0, 4096);
+    const sliceLimit = metaCheck.category === 'html' ? MAX_HTML_UPLOAD_BYTES : 4096;
+    const slice = file.slice(0, sliceLimit);
     const buf = await slice.arrayBuffer();
     const headBytes = new Uint8Array(buf);
     const inspected = inspectFileSignatureAndContent(file.name, file.type, headBytes, file.size);

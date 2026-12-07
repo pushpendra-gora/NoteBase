@@ -62,11 +62,12 @@ public class PdfCacheManager {
     private static final Pattern GDRIVE_SCHEME_PATTERN = Pattern.compile("^gdrive://([a-zA-Z0-9_-]+)");
     private static final Pattern CONFIRM_PARAM_PATTERN = Pattern.compile("confirm=([a-zA-Z0-9_-]+)");
     private static final Pattern INPUT_TAG_PATTERN = Pattern.compile("<input\\b([^>]*)>", Pattern.CASE_INSENSITIVE);
-    private static final Pattern NAME_ATTR_PATTERN = Pattern.compile("\\bname\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
-    private static final Pattern VALUE_ATTR_PATTERN = Pattern.compile("\\bvalue\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NAME_ATTR_PATTERN = Pattern.compile("\\bname\\s*=\\s*(?:[\"']([^\"']+)[\"']|([^\\s>]+))", Pattern.CASE_INSENSITIVE);
+    private static final Pattern VALUE_ATTR_PATTERN = Pattern.compile("\\bvalue\\s*=\\s*(?:[\"']([^\"']+)[\"']|([^\\s>]+))", Pattern.CASE_INSENSITIVE);
 
     private final Context appContext;
     private final File cacheDir;
+    private final Object cacheLock = new Object();
     private final ExecutorService downloadExecutor;
     private final Handler mainHandler;
     private final ConcurrentHashMap<String, List<LoadCallback>> pendingDownloads = new ConcurrentHashMap<>();
@@ -160,60 +161,68 @@ public class PdfCacheManager {
     }
 
     public boolean isCached(String docId) {
-        File file = getCachedFile(docId);
-        return file.exists() && file.length() > 100 && hasPdfHeader(file);
+        synchronized (cacheLock) {
+            File file = getCachedFile(docId);
+            return file.exists() && file.length() > 100 && hasPdfHeader(file);
+        }
     }
 
     public boolean removePdf(String docId) {
         if (docId == null || docId.isEmpty()) return false;
-        File file = getCachedFile(docId);
-        File tmpFile = new File(cacheDir, sanitizeDocId(docId) + ".tmp");
-        File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
-        if (tmpFile.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            tmpFile.delete();
+        synchronized (cacheLock) {
+            File file = getCachedFile(docId);
+            File tmpFile = new File(cacheDir, sanitizeDocId(docId) + ".tmp");
+            File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
+            if (tmpFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
+            }
+            if (metaFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                metaFile.delete();
+            }
+            if (file.exists()) {
+                return file.delete();
+            }
+            return false;
         }
-        if (metaFile.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            metaFile.delete();
-        }
-        if (file.exists()) {
-            return file.delete();
-        }
-        return false;
     }
 
     public void savePdfMeta(String docId, int pageCount, long sizeBytes) {
         if (docId == null || docId.trim().isEmpty() || pageCount <= 0) return;
-        File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
-        String content = pageCount + ":" + Math.max(0L, sizeBytes);
-        try (FileOutputStream out = new FileOutputStream(metaFile)) {
-            out.write(content.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ignored) {}
+        synchronized (cacheLock) {
+            File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
+            String content = pageCount + ":" + Math.max(0L, sizeBytes);
+            try (FileOutputStream out = new FileOutputStream(metaFile)) {
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {}
+        }
     }
 
     public String getCachedPdfMetaJson(String docId) {
         if (docId == null || docId.trim().isEmpty()) return null;
-        File pdfFile = getCachedFile(docId);
-        if (!pdfFile.exists() || pdfFile.length() <= 100) return null;
+        synchronized (cacheLock) {
+            File pdfFile = getCachedFile(docId);
+            if (!pdfFile.exists() || pdfFile.length() <= 100) return null;
 
-        long sizeBytes = pdfFile.length();
-        int pages = 0;
-        File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
-        if (metaFile.exists()) {
-            try (FileInputStream in = new FileInputStream(metaFile)) {
-                byte[] buf = new byte[64];
-                int n = in.read(buf);
-                if (n > 0) {
-                    String raw = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
-                    String[] parts = raw.split(":");
-                    if (parts.length >= 1) {
-                        pages = Integer.parseInt(parts[0].trim());
+            long sizeBytes = pdfFile.length();
+            int pages = 0;
+            File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
+            if (metaFile.exists()) {
+                try (FileInputStream in = new FileInputStream(metaFile)) {
+                    byte[] buf = new byte[64];
+                    int n = in.read(buf);
+                    if (n > 0) {
+                        String raw = new String(buf, 0, n, StandardCharsets.UTF_8).trim();
+                        String[] parts = raw.split(":");
+                        if (parts.length >= 1) {
+                            pages = Integer.parseInt(parts[0].trim());
+                        }
                     }
-                }
-            } catch (Exception ignored) {}
+                } catch (Exception ignored) {}
+            }
+            return "{\"pages\":" + pages + ",\"sizeBytes\":" + sizeBytes + "}";
         }
-        return "{\"pages\":" + pages + ",\"sizeBytes\":" + sizeBytes + "}";
     }
 
     public void getOrDownloadPdf(String docId, String rawUrl, LoadCallback callback) {
@@ -222,17 +231,25 @@ public class PdfCacheManager {
             return;
         }
 
-        File cached = getCachedFile(docId);
-        if (cached.exists() && cached.length() > 100 && hasPdfHeader(cached)) {
-            // Update LRU timestamp cleanly on access
-            //noinspection ResultOfMethodCallIgnored
-            cached.setLastModified(System.currentTimeMillis());
+        String cacheKey = sanitizeDocId(docId);
+        File cached;
+        boolean cacheValid;
+        synchronized (cacheLock) {
+            cached = getCachedFile(docId);
+            cacheValid = cached.exists() && cached.length() > 100 && hasPdfHeader(cached);
+            if (cacheValid) {
+                // Update LRU timestamp cleanly on access
+                //noinspection ResultOfMethodCallIgnored
+                cached.setLastModified(System.currentTimeMillis());
+            } else if (cached.exists()) {
+                // Clean up any invalid/partial file
+                //noinspection ResultOfMethodCallIgnored
+                cached.delete();
+            }
+        }
+        if (cacheValid) {
             postSuccess(callback, cached, true);
             return;
-        } else if (cached.exists()) {
-            // Clean up any invalid/partial file
-            //noinspection ResultOfMethodCallIgnored
-            cached.delete();
         }
 
         String resolvedUrl = resolveDirectDownloadUrl(rawUrl);
@@ -244,10 +261,10 @@ public class PdfCacheManager {
         List<LoadCallback> listeners;
         boolean shouldStart = false;
         synchronized (pendingDownloads) {
-            listeners = pendingDownloads.get(docId);
+            listeners = pendingDownloads.get(cacheKey);
             if (listeners == null) {
                 listeners = new CopyOnWriteArrayList<>();
-                pendingDownloads.put(docId, listeners);
+                pendingDownloads.put(cacheKey, listeners);
                 shouldStart = true;
             }
             if (callback != null) {
@@ -284,7 +301,7 @@ public class PdfCacheManager {
 
         if (downloadExecutor.isShutdown()) {
             synchronized (pendingDownloads) {
-                pendingDownloads.remove(docId);
+                pendingDownloads.remove(cacheKey);
             }
             postFallback(fanoutCallback, "Downloader shut down");
             return;
@@ -304,13 +321,13 @@ public class PdfCacheManager {
                     postFallback(fanoutCallback, e.getMessage() != null ? e.getMessage() : "Download error");
                 } finally {
                     synchronized (pendingDownloads) {
-                        pendingDownloads.remove(docId);
+                        pendingDownloads.remove(cacheKey);
                     }
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             synchronized (pendingDownloads) {
-                pendingDownloads.remove(docId);
+                pendingDownloads.remove(cacheKey);
             }
             postFallback(fanoutCallback, "Download executor unavailable");
         }
@@ -450,15 +467,24 @@ public class PdfCacheManager {
                             }
                         }
                         out.getFD().sync();
+                        if (contentLength > 0 && totalWritten < contentLength) {
+                            return false;
+                        }
                     }
 
-                    if (targetFile.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        targetFile.delete();
-                    }
-                    if (tempFile.renameTo(targetFile)) {
-                        postProgress(callback, 100);
-                        return true;
+                    synchronized (cacheLock) {
+                        if (tempFile.renameTo(targetFile)) {
+                            postProgress(callback, 100);
+                            return true;
+                        }
+                        if (targetFile.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            targetFile.delete();
+                            if (tempFile.renameTo(targetFile)) {
+                                postProgress(callback, 100);
+                                return true;
+                            }
+                        }
                     }
                     return false;
                 }
@@ -476,7 +502,7 @@ public class PdfCacheManager {
     private String extractDriveConfirmUrl(String html, String driveId) {
         if (html == null || html.isEmpty()) return null;
 
-        String confirm = "t";
+        String confirm = null;
         String uuid = null;
         String authToken = null;
 
@@ -487,8 +513,9 @@ public class PdfCacheManager {
             Matcher nm = NAME_ATTR_PATTERN.matcher(attrs);
             Matcher vm = VALUE_ATTR_PATTERN.matcher(attrs);
             if (nm.find() && vm.find()) {
-                String name = nm.group(1);
-                String val = vm.group(1);
+                String name = nm.group(1) != null ? nm.group(1) : nm.group(2);
+                String val = vm.group(1) != null ? vm.group(1) : vm.group(2);
+                if (name == null || val == null) continue;
                 if ("confirm".equalsIgnoreCase(name)) {
                     confirm = val;
                 } else if ("uuid".equalsIgnoreCase(name)) {
@@ -499,16 +526,22 @@ public class PdfCacheManager {
             }
         }
 
-        if ("t".equals(confirm)) {
+        if (confirm == null) {
             Matcher cpm = CONFIRM_PARAM_PATTERN.matcher(html);
             if (cpm.find()) {
                 confirm = cpm.group(1);
             }
         }
 
-        if (uuid != null && !uuid.isEmpty()) {
+        boolean hasDownloadFormAction = html.contains("drive.usercontent.google.com/download")
+                || html.contains("drive.google.com/uc");
+        if ((uuid != null && !uuid.isEmpty()) || (confirm != null && !confirm.isEmpty()) || hasDownloadFormAction) {
+            String resolvedConfirm = (confirm != null && !confirm.isEmpty()) ? confirm : "t";
             String url = "https://drive.usercontent.google.com/download?id=" + driveId
-                    + "&export=download&confirm=" + Uri.encode(confirm) + "&uuid=" + Uri.encode(uuid);
+                    + "&export=download&confirm=" + Uri.encode(resolvedConfirm);
+            if (uuid != null && !uuid.isEmpty()) {
+                url += "&uuid=" + Uri.encode(uuid);
+            }
             if (authToken != null && !authToken.isEmpty()) {
                 url += "&at=" + Uri.encode(authToken);
             }
@@ -551,25 +584,27 @@ public class PdfCacheManager {
     }
 
     private void evictIfExceedsCap() {
-        File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pdf"));
-        if (files == null || files.length == 0) return;
+        synchronized (cacheLock) {
+            File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pdf"));
+            if (files == null || files.length == 0) return;
 
-        long totalBytes = 0;
-        for (File f : files) {
-            totalBytes += f.length();
-        }
-        if (totalBytes <= MAX_CACHE_BYTES) return;
+            long totalBytes = 0;
+            for (File f : files) {
+                totalBytes += f.length();
+            }
+            if (totalBytes <= MAX_CACHE_BYTES) return;
 
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-        for (File f : files) {
-            if (totalBytes <= MAX_CACHE_BYTES) break;
-            long len = f.length();
-            if (f.delete()) {
-                totalBytes -= len;
-                File meta = new File(f.getParentFile(), f.getName().replaceFirst("\\.pdf$", ".meta"));
-                if (meta.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    meta.delete();
+            Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+            for (File f : files) {
+                if (totalBytes <= MAX_CACHE_BYTES) break;
+                long len = f.length();
+                if (f.delete()) {
+                    totalBytes -= len;
+                    File meta = new File(f.getParentFile(), f.getName().replaceFirst("\\.pdf$", ".meta"));
+                    if (meta.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        meta.delete();
+                    }
                 }
             }
         }
@@ -635,7 +670,226 @@ public class PdfCacheManager {
                 out.flush();
                 MediaScannerConnection.scanFile(appContext, new String[]{dest.getAbsolutePath()}, new String[]{"application/pdf"}, null);
                 return true;
-            } catch (IOException e) {
+            } catch (Exception e) {
+                if (dest.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dest.delete();
+                }
+                return false;
+            }
+        }
+    }
+
+    public interface DownloadToDownloadsCallback {
+        void onComplete(boolean success, String savedFilename, String error);
+    }
+
+    /**
+     * Streams a Google Drive file directly into Downloads, resolving virus-scan interstitial confirmation forms
+     * so large files (>100 MB) never download as broken HTML warning pages.
+     */
+    public void downloadVerifiedDriveFileToDownloadsAsync(
+            String rawUrl,
+            String desiredFileName,
+            String mimeType,
+            DownloadToDownloadsCallback callback
+    ) {
+        String resolvedUrl = resolveDirectDownloadUrl(rawUrl);
+        if (resolvedUrl == null || !isAllowedDownloadSourceUrl(resolvedUrl)) {
+            if (callback != null) mainHandler.post(() -> callback.onComplete(false, null, "Blocked untrusted download URL"));
+            return;
+        }
+        String driveId = extractGoogleDriveFileId(rawUrl);
+        if (downloadExecutor.isShutdown()) {
+            if (callback != null) mainHandler.post(() -> callback.onComplete(false, null, "Downloader unavailable"));
+            return;
+        }
+
+        try {
+            downloadExecutor.execute(() -> {
+                File tempDl = new File(cacheDir, "dl_" + System.currentTimeMillis() + ".tmp");
+                HttpURLConnection conn = null;
+                boolean ok = false;
+                String savedName = sanitizeDownloadFilename(desiredFileName, mimeType);
+                try {
+                    String currentUrl = resolvedUrl;
+                    for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
+                        if (!isAllowedDownloadSourceUrl(currentUrl)) break;
+                        URL url = new URL(currentUrl);
+                        conn = (HttpURLConnection) url.openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                        conn.setReadTimeout(READ_TIMEOUT_MS);
+                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
+
+                        int status = conn.getResponseCode();
+                        if (status == HttpURLConnection.HTTP_MOVED_PERM
+                                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                                || status == 303 || status == 307 || status == 308) {
+                            String location = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (location == null || location.isEmpty()) break;
+                            String nextUrl = new URL(url, location).toString();
+                            if (!isAllowedDownloadSourceUrl(nextUrl)) break;
+                            currentUrl = nextUrl;
+                            continue;
+                        }
+                        if (status < 200 || status >= 300) {
+                            conn.disconnect();
+                            conn = null;
+                            break;
+                        }
+
+                        String contentType = conn.getContentType();
+                        long contentLength = conn.getContentLengthLong();
+                        String resolvedMime = (contentType != null && !contentType.trim().isEmpty())
+                                ? contentType.split(";")[0].trim()
+                                : (mimeType != null ? mimeType : "application/pdf");
+                        if ("application/octet-stream".equalsIgnoreCase(resolvedMime) && mimeType != null) {
+                            resolvedMime = mimeType;
+                        }
+
+                        try (InputStream rawIn = new BufferedInputStream(conn.getInputStream())) {
+                            byte[] headerBuf = new byte[4096];
+                            int firstRead = 0;
+                            while (firstRead < 64) {
+                                int nRead = rawIn.read(headerBuf, firstRead, headerBuf.length - firstRead);
+                                if (nRead == -1) break;
+                                firstRead += nRead;
+                            }
+                            if (firstRead <= 0) break;
+
+                            boolean looksHtml = (contentType != null && contentType.toLowerCase(Locale.US).contains("html"))
+                                    || startsWithHtmlTag(Arrays.copyOf(headerBuf, firstRead));
+                            if (looksHtml && driveId != null) {
+                                ByteArrayOutputStream htmlOut = new ByteArrayOutputStream();
+                                htmlOut.write(headerBuf, 0, firstRead);
+                                byte[] restBuf = new byte[4096];
+                                int r;
+                                int totalHtml = firstRead;
+                                while (totalHtml < 128 * 1024 && (r = rawIn.read(restBuf)) != -1) {
+                                    htmlOut.write(restBuf, 0, r);
+                                    totalHtml += r;
+                                }
+                                String html = htmlOut.toString(StandardCharsets.UTF_8.name());
+                                String confirmUrl = extractDriveConfirmUrl(html, driveId);
+                                if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
+                                    conn.disconnect();
+                                    conn = null;
+                                    currentUrl = confirmUrl;
+                                    continue;
+                                }
+                                String lowerHtml = html.toLowerCase(Locale.US);
+                                boolean isDriveInterstitial = lowerHtml.contains("virus scan warning")
+                                        || lowerHtml.contains("servicelogin")
+                                        || lowerHtml.contains("accounts.google.com")
+                                        || lowerHtml.contains("quota exceeded")
+                                        || lowerHtml.contains("you need access")
+                                        || lowerHtml.contains("drive.usercontent.google.com/download");
+                                if (isDriveInterstitial) {
+                                    break;
+                                }
+                                // Valid HTML note document: save directly
+                                savedName = sanitizeDownloadFilename(desiredFileName, "text/html");
+                                ok = saveBytesToDownloads(htmlOut.toByteArray(), savedName, "text/html");
+                                break;
+                            }
+
+                            try (FileOutputStream out = new FileOutputStream(tempDl)) {
+                                out.write(headerBuf, 0, firstRead);
+                                long totalWritten = firstRead;
+                                byte[] buf = new byte[16 * 1024];
+                                int n;
+                                while ((n = rawIn.read(buf)) != -1) {
+                                    out.write(buf, 0, n);
+                                    totalWritten += n;
+                                }
+                                out.flush();
+                                if (contentLength > 0 && totalWritten < contentLength) {
+                                    break;
+                                }
+                            }
+                            savedName = sanitizeDownloadFilename(desiredFileName, resolvedMime);
+                            ok = exportTempFileToDownloads(tempDl, savedName, resolvedMime);
+                        }
+                        break;
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                    if (tempDl.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tempDl.delete();
+                    }
+                }
+                final boolean finalOk = ok;
+                final String finalName = savedName;
+                if (callback != null) {
+                    mainHandler.post(() -> callback.onComplete(finalOk, finalName, finalOk ? null : "Download failed"));
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            if (callback != null) mainHandler.post(() -> callback.onComplete(false, null, "Downloader busy"));
+        }
+    }
+
+    private boolean exportTempFileToDownloads(File srcFile, String safeName, String resolvedMime) {
+        if (!srcFile.exists() || srcFile.length() == 0) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = appContext.getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+            values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+            Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (itemUri == null) return false;
+
+            try (InputStream in = new FileInputStream(srcFile);
+                 OutputStream out = resolver.openOutputStream(itemUri)) {
+                if (out == null) {
+                    resolver.delete(itemUri, null, null);
+                    return false;
+                }
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(itemUri, values, null, null);
+                return true;
+            } catch (Exception e) {
+                try {
+                    resolver.delete(itemUri, null, null);
+                } catch (Exception ignored) {}
+                return false;
+            }
+        } else {
+            File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!downloadsDir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                downloadsDir.mkdirs();
+            }
+            File dest = resolveUniqueDownloadsFile(downloadsDir, safeName);
+            try (InputStream in = new FileInputStream(srcFile);
+                 OutputStream out = new FileOutputStream(dest)) {
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+                MediaScannerConnection.scanFile(appContext, new String[]{dest.getAbsolutePath()}, new String[]{resolvedMime}, null);
+                return true;
+            } catch (Exception e) {
+                if (dest.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dest.delete();
+                }
                 return false;
             }
         }
@@ -693,7 +947,11 @@ public class PdfCacheManager {
                 out.flush();
                 MediaScannerConnection.scanFile(appContext, new String[]{dest.getAbsolutePath()}, new String[]{resolvedMime}, null);
                 return true;
-            } catch (IOException e) {
+            } catch (Exception e) {
+                if (dest.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dest.delete();
+                }
                 return false;
             }
         }

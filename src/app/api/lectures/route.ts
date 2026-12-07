@@ -50,7 +50,8 @@ export async function GET(req: NextRequest) {
       let query = client
         .from('lectures')
         .select('id, title, subject, semester, year, branch, faculty, link, date, created_at')
-        .order('date', { ascending: false });
+        .order('date', { ascending: false })
+        .order('id', { ascending: false });
 
       if (year && year !== 'All') query = query.eq('year', year);
       if (branch && branch !== 'All') {
@@ -259,15 +260,21 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (!adminSession && coordSession) {
-      const { data: row } = await client
+      const { data: row, error: lookupErr } = await client
         .from('lectures')
         .select('year, branch')
         .eq('id', id)
         .limit(1)
         .maybeSingle();
 
+      if (lookupErr) {
+        console.error('Lectures PATCH lookup error:', lookupErr);
+        return NextResponse.json({ success: false, error: 'Failed to verify lecture ownership.' }, { status: 500 });
+      }
+      if (!row) {
+        return NextResponse.json({ success: false, error: 'Lecture not found.' }, { status: 404 });
+      }
       if (
-        !row ||
         row.year !== coordSession.year ||
         !coordSession.branch ||
         !isBranchMatch(row.branch, coordSession.branch)
@@ -325,15 +332,21 @@ export async function DELETE(req: NextRequest) {
     }
 
     if (!adminSession && coordSession) {
-      const { data: existingRow } = await client
+      const { data: existingRow, error: lookupErr } = await client
         .from('lectures')
         .select('year, branch')
         .eq('id', id)
         .limit(1)
         .maybeSingle();
 
+      if (lookupErr) {
+        console.error('Lectures DELETE lookup error:', lookupErr);
+        return NextResponse.json({ success: false, error: 'Failed to verify lecture ownership.' }, { status: 500 });
+      }
+      if (!existingRow) {
+        return NextResponse.json({ success: false, error: 'Lecture not found.' }, { status: 404 });
+      }
       if (
-        !existingRow ||
         existingRow.year !== coordSession.year ||
         !coordSession.branch ||
         !isBranchMatch(existingRow.branch, coordSession.branch)

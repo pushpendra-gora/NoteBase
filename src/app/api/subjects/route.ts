@@ -137,11 +137,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
+    const postBranchAliases = getBranchFilterAliases(branch);
     const { data: existingSubjects, error: dupCheckErr } = await client
       .from('subjects')
       .select('id, title, code')
       .eq('year', year)
-      .eq('branch', branch)
+      .in('branch', postBranchAliases)
       .eq('semester', semester);
 
     if (dupCheckErr) {
@@ -245,7 +246,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     const branchAliases = getBranchFilterAliases(branch);
-    const { data: existingSubj } = await client
+    const { data: existingSubj, error: existingSubjErr } = await client
       .from('subjects')
       .select('id, code')
       .eq('year', year)
@@ -255,12 +256,16 @@ export async function PATCH(req: NextRequest) {
       .limit(1)
       .maybeSingle();
 
+    if (existingSubjErr) {
+      console.error('Subjects PATCH lookup error:', existingSubjErr);
+      return NextResponse.json({ success: false, error: 'Failed to look up subject.' }, { status: 500 });
+    }
     if (!existingSubj) {
       return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
     }
 
     if (oldTitle !== newTitle) {
-      const { data: duplicateRows } = await client
+      const { data: duplicateRows, error: dupErr } = await client
         .from('subjects')
         .select('id')
         .eq('year', year)
@@ -270,12 +275,34 @@ export async function PATCH(req: NextRequest) {
         .neq('id', existingSubj.id)
         .limit(1);
 
+      if (dupErr) {
+        console.error('Subjects PATCH duplicate lookup error:', dupErr);
+        return NextResponse.json({ success: false, error: 'Failed to verify subject title uniqueness.' }, { status: 500 });
+      }
       if (duplicateRows && duplicateRows.length > 0) {
         return NextResponse.json(
           { success: false, error: `Subject "${newTitle}" already exists for ${year} / ${branch} / ${semester}.` },
           { status: 409 }
         );
       }
+    }
+
+    let prevNoteIds: string[] = [];
+    let prevPyqIds: string[] = [];
+    let prevLectureIds: string[] = [];
+    if (oldTitle !== newTitle) {
+      const [nSnap, pSnap, lSnap] = await Promise.all([
+        client.from('notes').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
+        client.from('pyqs').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
+        client.from('lectures').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
+      ]);
+      if (nSnap.error || pSnap.error || lSnap.error) {
+        console.error('Subjects PATCH snapshot error:', nSnap.error || pSnap.error || lSnap.error);
+        return NextResponse.json({ success: false, error: 'Failed to verify linked materials before rename.' }, { status: 500 });
+      }
+      prevNoteIds = (nSnap.data || []).map((r: any) => r.id).filter(Boolean);
+      prevPyqIds = (pSnap.data || []).map((r: any) => r.id).filter(Boolean);
+      prevLectureIds = (lSnap.data || []).map((r: any) => r.id).filter(Boolean);
     }
 
     const { data: updatedRows, error } = await client
@@ -294,18 +321,32 @@ export async function PATCH(req: NextRequest) {
 
     if (oldTitle !== newTitle) {
       const [nUpd, pUpd, lUpd] = await Promise.all([
-        client.from('notes').update({ subject: newTitle }).eq('year', year).eq('branch', branch).eq('semester', semester).eq('subject', oldTitle),
-        client.from('pyqs').update({ subject: newTitle }).eq('year', year).eq('branch', branch).eq('semester', semester).eq('subject', oldTitle),
-        client.from('lectures').update({ subject: newTitle }).eq('year', year).eq('branch', branch).eq('semester', semester).eq('subject', oldTitle),
+        prevNoteIds.length > 0
+          ? client.from('notes').update({ subject: newTitle }).in('id', prevNoteIds)
+          : Promise.resolve({ error: null }),
+        prevPyqIds.length > 0
+          ? client.from('pyqs').update({ subject: newTitle }).in('id', prevPyqIds)
+          : Promise.resolve({ error: null }),
+        prevLectureIds.length > 0
+          ? client.from('lectures').update({ subject: newTitle }).in('id', prevLectureIds)
+          : Promise.resolve({ error: null }),
       ]);
       const cascadeErr = nUpd.error || pUpd.error || lUpd.error;
       if (cascadeErr) {
         console.error('Subjects PATCH cascade error:', cascadeErr);
-        // Best-effort rollback so curriculum and materials stay consistent
-        await client
-          .from('subjects')
-          .update({ title: oldTitle, code: existingSubj.code })
-          .eq('id', existingSubj.id);
+        // Roll back subject row AND any material tables that succeeded before partial failure
+        await Promise.all([
+          client.from('subjects').update({ title: oldTitle, code: existingSubj.code }).eq('id', existingSubj.id),
+          !nUpd.error && prevNoteIds.length > 0
+            ? client.from('notes').update({ subject: oldTitle }).in('id', prevNoteIds)
+            : Promise.resolve(),
+          !pUpd.error && prevPyqIds.length > 0
+            ? client.from('pyqs').update({ subject: oldTitle }).in('id', prevPyqIds)
+            : Promise.resolve(),
+          !lUpd.error && prevLectureIds.length > 0
+            ? client.from('lectures').update({ subject: oldTitle }).in('id', prevLectureIds)
+            : Promise.resolve(),
+        ]);
         return NextResponse.json({ success: false, error: 'Failed to rename linked materials.' }, { status: 500 });
       }
     }

@@ -157,23 +157,25 @@ export async function POST(req: NextRequest) {
         : (await verifyDummyPasswordAsync(), false);
 
       if (!isIdMatch || !isPassMatch) {
-        const [ipAttempt] = await Promise.all([
+        const [ipAttempt, acctAttempt] = await Promise.all([
           recordPersistentFailedAttempt(client, ipKey),
           recordPersistentFailedAttempt(client, acctKey, 5),
         ]);
-        if (ipAttempt.locked) {
+        if (ipAttempt.locked || acctAttempt.locked) {
+          const retryAfter = Math.max(ipAttempt.retryAfterSec, acctAttempt.retryAfterSec);
           return NextResponse.json(
             {
               success: false,
-              error: `3 incorrect login attempts. Admin login is locked for ${formatRetryDuration(ipAttempt.retryAfterSec)}.`,
+              error: `Too many incorrect login attempts. Admin login is locked for ${formatRetryDuration(retryAfter)}.`,
             },
             { status: 429 }
           );
         }
+        const remaining = Math.min(ipAttempt.attemptsRemaining, acctAttempt.attemptsRemaining);
         return NextResponse.json(
           {
             success: false,
-            error: `Invalid Admin ID or Password. ${ipAttempt.attemptsRemaining} attempt(s) remaining before a 15-minute lockout.`,
+            error: `Invalid Admin ID or Password. ${remaining} attempt(s) remaining before a 15-minute lockout.`,
           },
           { status: 401 }
         );

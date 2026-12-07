@@ -107,7 +107,10 @@ async function verifyEdgeCoordinatorToken(token: string | undefined): Promise<Ed
   }
 }
 
-async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<boolean> {
+async function isSessionStillActiveInDb(
+  session: EdgeSessionPayload
+): Promise<'ok' | 'invalid' | 'error'> {
+  if (!session.jti) return 'invalid';
   const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
   const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const supabaseKey = serviceKey
@@ -121,7 +124,7 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
         process.env.SUPABASE_KEY ||
         ''
       ).trim();
-  if (!supabaseUrl || !supabaseKey) return false;
+  if (!supabaseUrl || !supabaseKey) return 'error';
 
   try {
     const controller = new AbortController();
@@ -141,7 +144,7 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
     clearTimeout(timeout);
 
     if (!res.ok) {
-      return false;
+      return res.status >= 500 ? 'error' : 'invalid';
     }
     const rows = (await res.json()) as Array<{
       id?: string;
@@ -150,23 +153,26 @@ async function isSessionStillActiveInDb(session: EdgeSessionPayload): Promise<bo
       session_expires_at?: string | null;
     }>;
     if (!Array.isArray(rows) || rows.length === 0) {
-      return false;
+      return 'invalid';
     }
     const row = rows[0];
-    if (row.status === 'Inactive') return false;
-    if (!row.active_session_id || row.active_session_id !== session.jti) return false;
+    if (row.status === 'Inactive') return 'invalid';
+    if (!row.active_session_id || row.active_session_id !== session.jti) return 'invalid';
     if (row.session_expires_at && new Date(row.session_expires_at).getTime() < Date.now()) {
-      return false;
+      return 'invalid';
     }
-    return true;
+    return 'ok';
   } catch {
-    return false;
+    return 'error';
   }
 }
 
-function redirectToCoordinatorLogin(req: NextRequest) {
-  const res = NextResponse.redirect(new URL('/coordinator', req.url));
-  res.cookies.delete(COORDINATOR_COOKIE_NAME);
+function redirectToCoordinatorLogin(req: NextRequest, clearCookie = true) {
+  const target = clearCookie ? '/coordinator' : '/coordinator?retry=1';
+  const res = NextResponse.redirect(new URL(target, req.url));
+  if (clearCookie) {
+    res.cookies.delete(COORDINATOR_COOKIE_NAME);
+  }
   res.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   return res;
 }
@@ -182,13 +188,17 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     return false;
   }
 
-  const expectedProto =
-    (req.headers.get('x-forwarded-proto') || req.nextUrl.protocol.replace(':', '') || 'https')
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
+  const trustForwarded = process.env.VERCEL === '1';
+  const expectedProto = (
+    (trustForwarded ? req.headers.get('x-forwarded-proto') : '') ||
+    req.nextUrl.protocol.replace(':', '') ||
+    'https'
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
   const expectedHost = (
-    req.headers.get('x-forwarded-host') ||
+    (trustForwarded ? req.headers.get('x-forwarded-host') : '') ||
     req.headers.get('host') ||
     req.nextUrl.host ||
     ''
@@ -196,7 +206,15 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     .split(',')[0]
     .trim()
     .toLowerCase();
-  const expectedOrigin = expectedHost ? `${expectedProto}://${expectedHost}` : req.nextUrl.origin.toLowerCase();
+
+  let expectedOrigin = req.nextUrl.origin.toLowerCase();
+  if (expectedHost) {
+    try {
+      expectedOrigin = new URL(`${expectedProto}://${expectedHost}`).origin.toLowerCase();
+    } catch {
+      expectedOrigin = req.nextUrl.origin.toLowerCase();
+    }
+  }
 
   const origin = (req.headers.get('origin') || '').trim();
   if (origin) {
@@ -219,7 +237,7 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     }
   }
 
-  return true;
+  return fetchSite === 'same-origin' || fetchSite === 'same-site' || fetchSite === 'none';
 }
 
 export async function middleware(req: NextRequest) {
@@ -259,12 +277,15 @@ export async function middleware(req: NextRequest) {
     const session = await verifyEdgeCoordinatorToken(token);
 
     if (!session || !session.year || !session.branch) {
-      return redirectToCoordinatorLogin(req);
+      return redirectToCoordinatorLogin(req, true);
     }
 
-    const active = await isSessionStillActiveInDb(session);
-    if (!active) {
-      return redirectToCoordinatorLogin(req);
+    const activeState = await isSessionStillActiveInDb(session);
+    if (activeState === 'invalid') {
+      return redirectToCoordinatorLogin(req, true);
+    }
+    if (activeState === 'error') {
+      return redirectToCoordinatorLogin(req, false);
     }
 
     // Never expose or rely on query parameters in the Coordinator dashboard URL

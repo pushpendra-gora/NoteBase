@@ -49,6 +49,12 @@ export default function CoordinatorLoginPage() {
       if (params.get('timeout') === '1') {
         setErrorMsg('Session expired after 1 hour of inactivity. Please login again.');
       }
+      const handlePageShow = () => {
+        setLoginSuccess(false);
+        setIsLoggingIn(false);
+      };
+      window.addEventListener('pageshow', handlePageShow);
+      return () => window.removeEventListener('pageshow', handlePageShow);
     }
   }, []);
 
@@ -148,7 +154,7 @@ export default function CoordinatorLoginPage() {
         }
 
         setLoginSuccess(true);
-        router.push('/coordinator/dashboard');
+        router.replace('/coordinator/dashboard');
         return;
       }
 
@@ -417,25 +423,34 @@ export default function CoordinatorLoginPage() {
                 <div><strong>Role:</strong> Academic Department Coordinator</div>
               </div>
 
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await fetch('/api/coordinator/auth', { method: 'DELETE' });
-                  } catch {}
-                  if (typeof window !== 'undefined') {
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => router.replace('/coordinator/dashboard')}
+                  className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors cursor-pointer"
+                >
+                  <span>Go to Dashboard</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
                     try {
-                      sessionStorage.removeItem('notehub_active_coordinator');
-                      localStorage.removeItem('notebase_coord_last_activity');
+                      await fetch('/api/coordinator/auth', { method: 'DELETE' });
                     } catch {}
-                  }
-                  setLoginSuccess(false);
-                  setPassword('');
-                }}
-                className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer"
-              >
-                <span>Logout / Switch User</span>
-              </button>
+                    if (typeof window !== 'undefined') {
+                      try {
+                        sessionStorage.removeItem('notehub_active_coordinator');
+                        localStorage.removeItem('notebase_coord_last_activity');
+                      } catch {}
+                    }
+                    setLoginSuccess(false);
+                    setPassword('');
+                  }}
+                  className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer"
+                >
+                  <span>Logout / Switch User</span>
+                </button>
+              </div>
             </div>
           )}
 

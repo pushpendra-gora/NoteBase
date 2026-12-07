@@ -124,12 +124,19 @@ export async function POST(req: NextRequest) {
         ? id.trim()
         : `coord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const { data: sameYearCoords } = await fetchAllRowsPaginated(() =>
+    const { data: sameYearCoords, error: sameYearErr } = await fetchAllRowsPaginated(() =>
       client
         .from('coordinators')
         .select('id, name, branch, year')
         .eq('year', cleanYear)
     );
+    if (sameYearErr) {
+      console.error('Coordinators POST duplicate lookup error:', sameYearErr);
+      return NextResponse.json(
+        { success: false, error: 'Failed to verify existing coordinators.' },
+        { status: 500 }
+      );
+    }
 
     const duplicateCoord = (sameYearCoords || []).find(
       (c: any) => c.id !== targetId && isBranchMatch(c.branch || '', cleanBranch)
@@ -144,12 +151,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { data: existingCoord } = await client
+    const { data: existingCoord, error: existingErr } = await client
       .from('coordinators')
       .select('id')
       .eq('id', targetId)
       .limit(1)
       .maybeSingle();
+    if (existingErr) {
+      console.error('Coordinators POST existing lookup error:', existingErr);
+      return NextResponse.json(
+        { success: false, error: 'Failed to check existing coordinator record.' },
+        { status: 500 }
+      );
+    }
 
     const record: Record<string, any> = {
       id: targetId,
@@ -284,23 +298,38 @@ export async function PUT(req: NextRequest) {
     }
 
     if (updatePayload.year || updatePayload.branch) {
-      const { data: currentRow } = await client
+      const { data: currentRow, error: currentErr } = await client
         .from('coordinators')
         .select('year, branch')
         .eq('id', cleanId)
         .limit(1)
         .maybeSingle();
 
+      if (currentErr) {
+        console.error('Coordinators PUT current lookup error:', currentErr);
+        return NextResponse.json(
+          { success: false, error: 'Failed to load existing coordinator details.' },
+          { status: 500 }
+        );
+      }
+
       const targetYear = updatePayload.year || currentRow?.year || '';
       const targetBranch = updatePayload.branch || currentRow?.branch || '';
 
       if (targetYear && targetBranch) {
-        const { data: sameYearCoords } = await fetchAllRowsPaginated(() =>
+        const { data: sameYearCoords, error: sameYearErr } = await fetchAllRowsPaginated(() =>
           client
             .from('coordinators')
             .select('id, name, branch, year')
             .eq('year', targetYear)
         );
+        if (sameYearErr) {
+          console.error('Coordinators PUT duplicate check error:', sameYearErr);
+          return NextResponse.json(
+            { success: false, error: 'Failed to verify coordinator branch uniqueness.' },
+            { status: 500 }
+          );
+        }
 
         const duplicateCoord = (sameYearCoords || []).find(
           (c: any) => c.id !== cleanId && isBranchMatch(c.branch || '', targetBranch)

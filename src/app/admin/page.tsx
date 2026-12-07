@@ -288,6 +288,9 @@ export default function AdminPage() {
     status: false,
   });
 
+  const unauthorizedLogoutRef = useRef<() => void>(() => {});
+  const adminMainRef = useRef<HTMLElement>(null);
+
   // 1. Lightweight Dashboard summary read from single `material_counts` DB column (0 full table scans!)
   const syncDashboardSummary = useCallback(async (force = false, recompute = false) => {
     if (!isLoggedIn) return;
@@ -298,6 +301,10 @@ export default function AdminPage() {
         method: recompute ? 'POST' : 'GET',
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       setCounterColumnMissing(Boolean(data?.counterColumnMissing));
       if (res.ok && data?.success && data.counts) {
@@ -448,6 +455,10 @@ export default function AdminPage() {
         cache: 'no-store',
         headers: buildAdminSupabaseHeaders(),
       });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.issues)) {
         loadedResourcesRef.current.issues = true;
@@ -475,6 +486,10 @@ export default function AdminPage() {
         cache: 'no-store',
         headers: buildAdminSupabaseHeaders(),
       });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.issues)) {
         loadedResourcesRef.current.studentIssues = true;
@@ -502,6 +517,10 @@ export default function AdminPage() {
         cache: 'no-store',
         headers: buildAdminSupabaseHeaders(),
       });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.logs)) {
         loadedResourcesRef.current.coordinatorLogs = true;
@@ -567,6 +586,10 @@ export default function AdminPage() {
         cache: 'no-store',
         headers: buildAdminSupabaseHeaders(),
       });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.messages)) {
         loadedResourcesRef.current.coordinatorMessages = true;
@@ -954,6 +977,10 @@ export default function AdminPage() {
     setIsLoadingCoordinators(true);
     try {
       const res = await fetch('/api/coordinators', { cache: 'no-store' });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.coordinators)) {
         loadedResourcesRef.current.coordinators = true;
@@ -1068,6 +1095,10 @@ export default function AdminPage() {
     if (!force && loadedResourcesRef.current.drives) return;
     try {
       const res = await fetch('/api/admin/config', { cache: 'no-store' });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (data?.success !== undefined) {
         loadedResourcesRef.current.drives = true;
@@ -1517,6 +1548,10 @@ export default function AdminPage() {
           });
           const data = await res.json();
           if (requestSeq !== recentMaterialsSeqRef.current) return;
+          if (res.status === 401) {
+            unauthorizedLogoutRef.current();
+            return;
+          }
           if (res.ok && data?.success && Array.isArray(data.lectures)) {
             const qStr = searchQuery.trim().toLowerCase();
             const allMatched: AdminMaterial[] = data.lectures
@@ -1550,6 +1585,10 @@ export default function AdminPage() {
                 return [...prev, ...nextSlice.filter((m) => !seen.has(m.id))];
               });
             }
+          } else {
+            if (reset) setRecentMaterials([]);
+            setHasMoreRecent(false);
+            showToast(data?.error || 'Failed to load lectures.', 'error');
           }
           return;
         }
@@ -1585,6 +1624,10 @@ export default function AdminPage() {
         ]);
 
         if (requestSeq !== recentMaterialsSeqRef.current) return;
+        if (res.status === 401) {
+          unauthorizedLogoutRef.current();
+          return;
+        }
         const data = await res.json();
         const lecData = lecRes ? await lecRes.json().catch(() => null) : null;
         if (requestSeq !== recentMaterialsSeqRef.current) return;
@@ -1638,10 +1681,16 @@ export default function AdminPage() {
               return [...prev, ...mappedDocs.filter((m) => !seen.has(m.id))];
             });
           }
+        } else {
+          if (reset) setRecentMaterials([]);
+          setHasMoreRecent(false);
+          showToast(data?.error || 'Failed to load materials.', 'error');
         }
       } catch (err: any) {
         if (err?.name === 'AbortError') return;
-        // Keep existing list on transient error
+        if (reset) setRecentMaterials([]);
+        setHasMoreRecent(false);
+        showToast('Network error while loading materials.', 'error');
       } finally {
         if (requestSeq === recentMaterialsSeqRef.current) {
           setIsLoadingRecent(false);
@@ -2065,12 +2114,15 @@ export default function AdminPage() {
 
         // Save to localStorage so student lecture view sees it
         if (typeof window !== 'undefined') {
-          const raw = localStorage.getItem('notehub_custom_lectures');
-          const existing = raw ? JSON.parse(raw) : [];
-          localStorage.setItem(
-            'notehub_custom_lectures',
-            JSON.stringify([{ ...newLec, year: uploadYear, branch: uploadBranch }, ...existing])
-          );
+          try {
+            const raw = localStorage.getItem('notehub_custom_lectures');
+            const parsed = raw ? JSON.parse(raw) : [];
+            const existing = Array.isArray(parsed) ? parsed : [];
+            localStorage.setItem(
+              'notehub_custom_lectures',
+              JSON.stringify([{ ...newLec, year: uploadYear, branch: uploadBranch }, ...existing])
+            );
+          } catch {}
         }
 
         // Add to Admin materials list
@@ -2087,6 +2139,7 @@ export default function AdminPage() {
         };
 
         setMaterials(prev => [newAdminMat, ...prev]);
+        setRecentMaterials(prev => [newAdminMat, ...prev]);
         loadedResourcesRef.current.summary = false;
         showToast(`Lecture "${cleanTitle}" published successfully!`, 'success');
 
@@ -2712,6 +2765,9 @@ export default function AdminPage() {
       }
 
       setIsSubmitting(false);
+      setPassword('');
+      setShowLoginPassword(false);
+      setLoginError('');
       setIsLoggedIn(true);
       if (data.adminId) {
         setStoredAdminId(data.adminId);
@@ -2737,6 +2793,10 @@ export default function AdminPage() {
       });
     } catch {}
     setIsLoggedIn(false);
+    setAdminId('');
+    setPassword('');
+    setShowLoginPassword(false);
+    setLoginError('');
     setMaterials([]);
     setRecentMaterials([]);
     setHasMoreRecent(false);
@@ -2771,6 +2831,83 @@ export default function AdminPage() {
       status: false,
     };
   };
+
+  unauthorizedLogoutRef.current = handleAdminLogout;
+
+  // Support Android hardware back press & browser back navigation to close Admin modals or mobile sidebar
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as any).__closeNoteBaseModalIfOpen = () => {
+      if (previewMaterial) {
+        try {
+          (window as any).NoteBaseAndroid?.closeNativePdf?.();
+        } catch {}
+        setPreviewMaterial(null);
+        return true;
+      }
+      if (deleteConfirm && !isDeletingConfirm) {
+        setDeleteConfirm(null);
+        return true;
+      }
+      if (isChangePasswordOpen) {
+        setIsChangePasswordOpen(false);
+        return true;
+      }
+      if (isAddCoordOpen) {
+        setIsAddCoordOpen(false);
+        return true;
+      }
+      if (isAddDriveModalOpen) {
+        setIsAddDriveModalOpen(false);
+        return true;
+      }
+      if (editingAdminSubject) {
+        setEditingAdminSubject(null);
+        return true;
+      }
+      if (editingMaterial) {
+        setEditingMaterial(null);
+        return true;
+      }
+      if (showProfileMenu) {
+        setShowProfileMenu(false);
+        return true;
+      }
+      if (isMobileSidebarOpen) {
+        setIsMobileSidebarOpen(false);
+        return true;
+      }
+      return false;
+    };
+
+    const handlePopState = () => {
+      setShowProfileMenu(false);
+      setIsMobileSidebarOpen(false);
+      setPreviewMaterial(null);
+      setEditingMaterial(null);
+      setEditingAdminSubject(null);
+      setIsAddCoordOpen(false);
+      setIsAddDriveModalOpen(false);
+      setIsChangePasswordOpen(false);
+      setDeleteConfirm(null);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      delete (window as any).__closeNoteBaseModalIfOpen;
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [
+    previewMaterial,
+    deleteConfirm,
+    isDeletingConfirm,
+    isChangePasswordOpen,
+    isAddCoordOpen,
+    isAddDriveModalOpen,
+    editingAdminSubject,
+    editingMaterial,
+    showProfileMenu,
+    isMobileSidebarOpen,
+  ]);
 
   if (!authChecked) {
     return (
@@ -3324,8 +3461,12 @@ export default function AdminPage() {
           <button 
             type="button"
             onClick={() => {
-              setShowProfileMenu(!showProfileMenu);
+              const nextOpen = !showProfileMenu;
+              setShowProfileMenu(nextOpen);
               setIsMobileSidebarOpen(false);
+              if (nextOpen) {
+                adminMainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }
             }}
             className="flex items-center space-x-3 text-left hover:opacity-80 transition-opacity cursor-pointer flex-1"
           >
@@ -3357,7 +3498,7 @@ export default function AdminPage() {
       {/* -------------------------------------------------------------------
           MAIN DASHBOARD BODY
          ------------------------------------------------------------------- */}
-      <main className="flex-1 p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto w-full overflow-y-auto">
+      <main ref={adminMainRef} className="flex-1 p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto w-full overflow-y-auto">
         
         {/* Top Header Bar */}
         <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">

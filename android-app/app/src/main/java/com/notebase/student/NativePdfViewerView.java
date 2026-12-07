@@ -514,10 +514,11 @@ public class NativePdfViewerView extends View {
     }
 
     private float getTierMultiplier(int tier) {
+        boolean lowCache = bitmapCache.maxSize() <= 32 * 1024;
         switch (tier) {
             case 1: return 1.35f;
-            case 2: return 2.25f;
-            default: return 3.2f;
+            case 2: return lowCache ? 1.85f : 2.25f;
+            default: return lowCache ? 2.35f : 3.2f;
         }
     }
 
@@ -529,6 +530,7 @@ public class NativePdfViewerView extends View {
         }
         if (lastLayoutWidth != getWidth()) {
             recomputePageLayout(getWidth());
+            clampOffsets();
         }
 
         int viewW = getWidth();

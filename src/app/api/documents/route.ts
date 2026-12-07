@@ -115,7 +115,11 @@ export async function GET(req: NextRequest) {
     if (type !== 'PYQ' && type !== 'PYQs') {
       const buildNotesQuery = () =>
         applyFilters(
-          client.from('notes').select(METADATA_COLUMNS).order('created_at', { ascending: false })
+          client
+            .from('notes')
+            .select(METADATA_COLUMNS)
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
         );
 
       const { data, error } =
@@ -138,7 +142,11 @@ export async function GET(req: NextRequest) {
       const isOnlyPyq = type === 'PYQ' || type === 'PYQs';
       const buildPyqsQuery = () =>
         applyFilters(
-          client.from('pyqs').select(METADATA_COLUMNS).order('created_at', { ascending: false })
+          client
+            .from('pyqs')
+            .select(METADATA_COLUMNS)
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
         );
 
       const { data, error } =
@@ -160,7 +168,8 @@ export async function GET(req: NextRequest) {
     allDocs.sort((a, b) => {
       const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
       const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
-      return tb - ta;
+      if (tb !== ta) return tb - ta;
+      return String(b.id || '').localeCompare(String(a.id || ''));
     });
 
     if (limit !== null) {
@@ -315,8 +324,20 @@ export async function POST(req: NextRequest) {
     }
 
     if (!adminSession && coordSession) {
-      const candidateDriveId = extractGoogleDriveFileId(safeFileUrl || safeFilePath || '');
-      if (candidateDriveId) {
+      const candidateDriveIds = Array.from(
+        new Set(
+          [safeFileUrl, safeFilePath]
+            .map((val) => extractGoogleDriveFileId(val || ''))
+            .filter((val): val is string => Boolean(val))
+        )
+      );
+      if (safeFileUrl?.includes('lh3.googleusercontent.com') && candidateDriveIds.length === 0) {
+        return NextResponse.json(
+          { success: false, error: 'Unsupported lh3 image URL format. Use standard Google Drive share URL.' },
+          { status: 400 }
+        );
+      }
+      for (const candidateDriveId of candidateDriveIds) {
         const [nDrive, pDrive] = await Promise.all([
           client
             .from('notes')
@@ -327,6 +348,13 @@ export async function POST(req: NextRequest) {
             .select('id, year, branch, file_url, file_path')
             .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
         ]);
+        if (nDrive.error || pDrive.error) {
+          console.error('Documents POST Drive-ID uniqueness lookup error:', nDrive.error || pDrive.error);
+          return NextResponse.json(
+            { success: false, error: 'Failed to verify Drive file ownership.' },
+            { status: 500 }
+          );
+        }
         const otherBranchRef = [...(nDrive.data || []), ...(pDrive.data || [])].some((r: any) => {
           const sameId = r.id === targetId;
           if (sameId) return false;
@@ -466,11 +494,18 @@ export async function PATCH(req: NextRequest) {
       const [nRes, pRes] = await Promise.all([
         type !== 'PYQ' && type !== 'PYQs'
           ? client.from('notes').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
-          : Promise.resolve({ data: null }),
+          : Promise.resolve({ data: null, error: null }),
         type !== 'Notes'
           ? client.from('pyqs').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
-          : Promise.resolve({ data: null }),
+          : Promise.resolve({ data: null, error: null }),
       ]);
+      if (nRes.error || pRes.error) {
+        console.error('Documents PATCH ownership lookup error:', nRes.error || pRes.error);
+        return NextResponse.json(
+          { success: false, error: 'Failed to verify document ownership.' },
+          { status: 500 }
+        );
+      }
       const ownsNotes = Boolean(
         nRes.data &&
           nRes.data.year === coordSession.year &&
@@ -586,21 +621,34 @@ export async function DELETE(req: NextRequest) {
     let dbRow: { year?: string; branch?: string; file_url?: string | null; file_path?: string | null; _table?: 'notes' | 'pyqs' } | null = null;
     try {
       if (type === 'PYQ' || type === 'PYQs') {
-        const { data } = await client.from('pyqs').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
+        const { data, error } = await client.from('pyqs').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
+        if (error) {
+          console.error('Documents DELETE pyqs lookup error:', error);
+          return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
+        }
         if (data) dbRow = { ...data, _table: 'pyqs' };
       } else if (type === 'Notes') {
-        const { data } = await client.from('notes').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
+        const { data, error } = await client.from('notes').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
+        if (error) {
+          console.error('Documents DELETE notes lookup error:', error);
+          return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
+        }
         if (data) dbRow = { ...data, _table: 'notes' };
       } else {
         const [nRes, pRes] = await Promise.all([
           client.from('notes').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
           client.from('pyqs').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
         ]);
+        if (nRes.error || pRes.error) {
+          console.error('Documents DELETE lookup error:', nRes.error || pRes.error);
+          return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
+        }
         if (nRes.data) dbRow = { ...nRes.data, _table: 'notes' };
         else if (pRes.data) dbRow = { ...pRes.data, _table: 'pyqs' };
       }
-    } catch {
-      // Ignore lookup error for Admin fallback
+    } catch (lookupErr) {
+      console.error('Documents DELETE lookup exception:', lookupErr);
+      return NextResponse.json({ success: false, error: 'Failed to verify document ownership.' }, { status: 500 });
     }
 
     if (!adminSession && coordSession) {

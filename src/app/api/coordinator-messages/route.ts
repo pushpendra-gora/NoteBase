@@ -568,10 +568,14 @@ export async function DELETE(req: NextRequest) {
         .select('id');
 
       if (error) {
+        console.error('Coordinator messages DELETE id error:', error);
         if (isMissingMessagesTableError(error)) {
-          return NextResponse.json({ success: false, tableMissing: true, error: error.message }, { status: 503 });
+          return NextResponse.json(
+            { success: false, tableMissing: true, error: 'Coordinator messages table is not initialized yet.' },
+            { status: 503 }
+          );
         }
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        return NextResponse.json({ success: false, error: 'Failed to delete message.' }, { status: 500 });
       }
       return NextResponse.json({
         success: true,
@@ -586,10 +590,14 @@ export async function DELETE(req: NextRequest) {
       }
       const { data: deletedRows, error } = await query.select('id');
       if (error) {
+        console.error('Coordinator messages DELETE seen error:', error);
         if (isMissingMessagesTableError(error)) {
-          return NextResponse.json({ success: false, tableMissing: true, error: error.message }, { status: 503 });
+          return NextResponse.json(
+            { success: false, tableMissing: true, error: 'Coordinator messages table is not initialized yet.' },
+            { status: 503 }
+          );
         }
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        return NextResponse.json({ success: false, error: 'Failed to delete seen messages.' }, { status: 500 });
       }
       return NextResponse.json({
         success: true,
@@ -604,10 +612,14 @@ export async function DELETE(req: NextRequest) {
       }
       const { data: deletedRows, error } = await query.select('id');
       if (error) {
+        console.error('Coordinator messages DELETE all error:', error);
         if (isMissingMessagesTableError(error)) {
-          return NextResponse.json({ success: false, tableMissing: true, error: error.message }, { status: 503 });
+          return NextResponse.json(
+            { success: false, tableMissing: true, error: 'Coordinator messages table is not initialized yet.' },
+            { status: 503 }
+          );
         }
-        return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+        return NextResponse.json({ success: false, error: 'Failed to clear messages.' }, { status: 500 });
       }
       return NextResponse.json({
         success: true,
@@ -622,7 +634,7 @@ export async function DELETE(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/coordinator-messages DELETE error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Failed to delete message(s).' },
+      { success: false, error: 'Failed to delete message(s).' },
       { status: 500 }
     );
   }

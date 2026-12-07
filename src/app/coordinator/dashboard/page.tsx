@@ -340,6 +340,10 @@ function DashboardContent() {
     setIssuesError(null);
     try {
       const res = await fetch('/api/issues?portal=coordinator', { cache: 'no-store' });
+      if (res.status === 401) {
+        await performCoordinatorLogout(false);
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.issues)) {
         loadedSectionsRef.current.issues = true;
@@ -411,10 +415,23 @@ function DashboardContent() {
     }
     try {
       const res = await fetch('/api/coordinator-messages?portal=coordinator', { cache: 'no-store' });
+      if (res.status === 401) {
+        await performCoordinatorLogout(false);
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.messages)) {
         loadedSectionsRef.current.adminMessages = true;
-        setAdminMessages(data.messages);
+        setAdminMessages((prev) => {
+          const locallySeenMap = new Map(
+            prev.filter((m) => m.is_seen).map((m) => [m.id, m.seen_at])
+          );
+          return (data.messages as CoordinatorMessage[]).map((m) =>
+            !m.is_seen && (locallySeenMap.has(m.id) || autoMarkingSeenRef.current.has(m.id))
+              ? { ...m, is_seen: true, seen_at: m.seen_at || locallySeenMap.get(m.id) || new Date().toISOString() }
+              : m
+          );
+        });
         setAdminMessagesTableMissing(false);
         setAdminMessagesError(null);
       } else if (!silent) {
@@ -445,6 +462,10 @@ function DashboardContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: freshIds, portal: 'coordinator' }),
       });
+      if (res.status === 401) {
+        await performCoordinatorLogout(false);
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success) {
         const updatedList: CoordinatorMessage[] = Array.isArray(data.messages) ? data.messages : [];
@@ -707,6 +728,10 @@ function DashboardContent() {
       const res = await fetch(`/api/documents?${query.toString()}`, {
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        await performCoordinatorLogout(false);
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success) {
         loadedSectionsRef.current.counts = true;
@@ -773,6 +798,10 @@ function DashboardContent() {
         const res = await fetch(`/api/documents?${query.toString()}`, {
           cache: 'no-store',
         });
+        if (res.status === 401) {
+          await performCoordinatorLogout(false);
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           if (data?.success && Array.isArray(data.documents)) {
@@ -1503,6 +1532,15 @@ function DashboardContent() {
         return;
       }
 
+      const bridge = typeof window !== 'undefined' ? (window as any).NoteBaseAndroid : null;
+      if (bridge?.downloadPdf) {
+        try {
+          bridge.downloadPdf(file.id, verifiedDownloadUrl, filename);
+          showToast(`📥 Downloading "${filename}"...`);
+          return;
+        } catch {}
+      }
+
       const link = document.createElement('a');
       link.href = verifiedDownloadUrl;
       link.setAttribute('download', filename);
@@ -1973,8 +2011,12 @@ function DashboardContent() {
         <div className="pt-6 border-t border-slate-100 flex items-center justify-between">
           <button 
             onClick={() => {
-              setShowUserMenu(!showUserMenu);
+              const nextOpen = !showUserMenu;
+              setShowUserMenu(nextOpen);
               setIsMobileSidebarOpen(false);
+              if (nextOpen) {
+                mainContentRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }
             }}
             className="flex items-center space-x-3 text-left hover:opacity-80 transition-opacity cursor-pointer flex-1"
           >

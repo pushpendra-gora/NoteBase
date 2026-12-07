@@ -179,8 +179,9 @@ export async function checkPersistentRateLimit(
   key: string,
   maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
-  const local = isLoginRateLimited(key, maxAttempts);
-  if (!local.allowed || !client) return local;
+  if (!client) {
+    return isLoginRateLimited(key, maxAttempts);
+  }
 
   try {
     const { data, error } = await client
@@ -190,7 +191,14 @@ export async function checkPersistentRateLimit(
       .limit(1)
       .maybeSingle();
 
-    if (error || !data) return { allowed: true, retryAfterSec: 0 };
+    if (error) {
+      return isLoginRateLimited(key, maxAttempts);
+    }
+
+    if (!data) {
+      loginAttempts.delete(key);
+      return { allowed: true, retryAfterSec: 0 };
+    }
 
     const now = Date.now();
     const lockedUntilMs = data.locked_until ? new Date(data.locked_until).getTime() : 0;
@@ -200,11 +208,12 @@ export async function checkPersistentRateLimit(
       return { allowed: false, retryAfterSec };
     }
     if (lockedUntilMs > 0 && lockedUntilMs <= now) {
+      loginAttempts.delete(key);
       await client.from('auth_rate_limits').delete().eq('key', key);
     }
     return { allowed: true, retryAfterSec: 0 };
   } catch {
-    return { allowed: true, retryAfterSec: 0 };
+    return isLoginRateLimited(key, maxAttempts);
   }
 }
 
@@ -264,6 +273,53 @@ export async function resetPersistentRateLimit(
     await client.from('auth_rate_limits').delete().eq('key', key);
   } catch {
     // Non-fatal cleanup
+  }
+}
+
+/**
+ * Atomically marks a single-use uploadInitToken JTI as consumed across serverless instances.
+ * Returns true if first use (allowed), false if already consumed (replay).
+ */
+export async function consumeSingleUseTokenPersistent(
+  client: SupabaseClient | null,
+  jti: string,
+  expEpochSec?: number
+): Promise<boolean> {
+  if (!jti) return false;
+  if (isSessionTokenRevoked(jti)) return false;
+
+  const expiresMs =
+    typeof expEpochSec === 'number' && Number.isFinite(expEpochSec)
+      ? Math.max(Date.now() + 60_000, expEpochSec * 1000)
+      : Date.now() + 15 * 60 * 1000;
+
+  if (!client) {
+    revokeSessionToken(jti, expEpochSec);
+    return true;
+  }
+
+  const key = `upload_jti:${jti}`;
+  try {
+    const { error } = await client.from('auth_rate_limits').insert({
+      key,
+      attempts: 1,
+      locked_until: new Date(expiresMs).toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    if (error) {
+      if (error.code === '23505' || (error.message || '').toLowerCase().includes('duplicate')) {
+        revokeSessionToken(jti, expEpochSec);
+        return false;
+      }
+      // Fall back to in-memory check if table unavailable
+      revokeSessionToken(jti, expEpochSec);
+      return true;
+    }
+    revokeSessionToken(jti, expEpochSec);
+    return true;
+  } catch {
+    revokeSessionToken(jti, expEpochSec);
+    return true;
   }
 }
 

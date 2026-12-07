@@ -404,7 +404,11 @@ export default function PdfPreviewModal({
 
     if (fileCategory === 'html') {
       setUseWebPdfFallback(true);
-      setIsIframeLoading(Boolean(rawUrl));
+      const htmlEmbedCheck = normalizeTrustedEmbedUrl(
+        getPdfEmbedUrl(doc.file_url || doc.file_path) || rawUrl,
+        TRUSTED_DOCUMENT_EMBED_HOSTS
+      );
+      setIsIframeLoading(Boolean(htmlEmbedCheck));
 
       (async () => {
         if (isApp) {
@@ -559,6 +563,16 @@ export default function PdfPreviewModal({
         setPreviewError(
           'This PDF is not saved in your offline app cache yet. Please connect to the internet once to open and store it offline.'
         );
+        return;
+      }
+      const allowedHosts =
+        doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawUrl))
+          ? TRUSTED_LECTURE_EMBED_HOSTS
+          : TRUSTED_DOCUMENT_EMBED_HOSTS;
+      const fallbackTrusted = normalizeTrustedEmbedUrl(getPdfEmbedUrl(doc.file_url || doc.file_path), allowedHosts);
+      if (!fallbackTrusted) {
+        setIsIframeLoading(false);
+        setPreviewError('Inline preview is restricted for this external URL. Use Download or Open externally.');
         return;
       }
       setIsIframeLoading(true);
