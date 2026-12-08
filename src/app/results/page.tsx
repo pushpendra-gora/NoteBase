@@ -1297,15 +1297,15 @@ function ResultsContent() {
           )}
         </div>
 
-        {/* 1. SUBJECTS SECTION (Modern Minimal Pill Selector) */}
-        <div className="bg-white rounded-[26px] sm:rounded-[28px] border border-slate-100/90 p-5 sm:p-6 shadow-[0_6px_26px_rgba(15,23,42,0.04)] space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center space-x-3.5 min-w-0">
-              <div className="w-11 h-11 rounded-2xl bg-slate-100/90 text-slate-900 flex items-center justify-center shrink-0">
+        {/* 1. SUBJECTS SECTION (Borderless App-Style Full-Width Pill Strip) */}
+        <div className="space-y-3 py-0.5">
+          <div className="flex items-center justify-between gap-3 px-0.5">
+            <div className="flex items-center space-x-3 min-w-0">
+              <div className="w-10 h-10 rounded-2xl bg-white/95 border border-white shadow-[0_2px_10px_rgba(15,23,42,0.04)] text-slate-900 flex items-center justify-center shrink-0">
                 <BookOpen className="w-5 h-5 stroke-[2.1]" />
               </div>
               <div className="min-w-0">
-                <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-950 leading-tight">
+                <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-950 leading-tight">
                   Select Subject
                 </h2>
                 <p className="text-xs sm:text-sm text-slate-500 font-medium truncate mt-0.5">
@@ -1319,17 +1319,17 @@ function ResultsContent() {
 
           {/* Subject Horizontal Scroll Strip + Sleek Indicator */}
           {isLoadingSubjects && subjectsList.length === 0 ? (
-            <div className="py-6 px-4 text-center rounded-2xl bg-slate-50/70 border border-slate-100 flex flex-col items-center justify-center space-y-2">
+            <div className="py-6 px-4 text-center rounded-2xl bg-white/70 border border-white flex flex-col items-center justify-center space-y-2 shadow-xs">
               <Loader2 className="w-5 h-5 text-slate-800 animate-spin" />
               <p className="text-xs font-semibold text-slate-600">Loading curriculum subjects for {branch}...</p>
             </div>
           ) : subjectsList.length > 0 ? (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               <div
                 ref={subjectStripRef}
                 onScroll={updateSubjectScrollBar}
                 style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
-                className="w-full flex flex-nowrap items-center gap-2 sm:gap-2.5 overflow-x-auto py-0.5 scroll-smooth [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+                className="-mx-3.5 px-3.5 sm:mx-0 sm:px-0.5 flex flex-nowrap items-center gap-2 sm:gap-2.5 overflow-x-auto py-1 scroll-smooth [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
               >
                 {subjectsList.map((subj) => {
                   const isSelected = activeSubject === subj.title;
@@ -1341,8 +1341,8 @@ function ResultsContent() {
                       onClick={() => handleSelectSubject(subj.title)}
                       className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-full text-xs sm:text-[13px] font-semibold transition-all border inline-flex items-center space-x-2 cursor-pointer active:scale-[0.98] ${
                         isSelected
-                          ? 'bg-[#0B0D12] text-white border-[#0B0D12] shadow-[0_4px_14px_rgba(11,13,18,0.18)]'
-                          : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200/90 hover:border-slate-300 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'
+                          ? 'bg-[#0B0D12] text-white border-[#0B0D12] shadow-[0_6px_16px_rgba(11,13,18,0.22)]'
+                          : 'bg-white/95 hover:bg-white text-slate-800 border-white hover:border-slate-200 shadow-[0_2px_10px_rgba(15,23,42,0.05)]'
                       }`}
                     >
                       {renderSubjectIcon(subj.title, isSelected)}
@@ -1353,9 +1353,9 @@ function ResultsContent() {
               </div>
 
               {subjectScrollBar.scrollable && (
-                <div className="w-full h-[3px] rounded-full bg-slate-100 overflow-hidden relative">
+                <div className="w-full h-[3px] rounded-full bg-slate-900/10 overflow-hidden relative">
                   <div
-                    className="h-full rounded-full bg-slate-950 transition-[left,width] duration-75 ease-out absolute top-0"
+                    className="h-full rounded-full bg-[#0B0D12] transition-[left,width] duration-75 ease-out absolute top-0"
                     style={{
                       width: `${subjectScrollBar.thumbPct}%`,
                       left: `${subjectScrollBar.leftPct}%`,
@@ -1365,7 +1365,7 @@ function ResultsContent() {
               )}
             </div>
           ) : (
-            <div className="py-10 px-4 text-center rounded-2xl bg-slate-50/70 border border-dashed border-slate-200 space-y-2">
+            <div className="py-10 px-4 text-center rounded-3xl bg-white/80 border border-white shadow-xs space-y-2">
               <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
               <p className="text-sm font-bold text-slate-800">No Subjects Added Yet</p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
