@@ -58,9 +58,9 @@ export default function CoordinatorLoginPage() {
     }
   }, []);
 
-  // Close dropdowns on outside click
+  // Close dropdowns on outside tap/click (pointerdown for iOS Safari reliability)
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
+    function handleClickOutside(event: Event) {
       if (yearRef.current && !yearRef.current.contains(event.target as Node)) {
         setYearOpen(false);
       }
@@ -68,8 +68,8 @@ export default function CoordinatorLoginPage() {
         setBranchOpen(false);
       }
     }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handleClickOutside);
+    return () => document.removeEventListener('pointerdown', handleClickOutside);
   }, []);
 
   const isYearSelected = selectedYear !== null;

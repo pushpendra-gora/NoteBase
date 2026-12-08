@@ -143,6 +143,8 @@ export default function PdfPreviewModal({
   onNativeReadyRef.current = onNativeReady;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onWebLoadedRef = useRef(onWebLoaded);
+  onWebLoadedRef.current = onWebLoaded;
 
   useEffect(() => {
     if (!doc || typeof window === 'undefined') return;
@@ -224,8 +226,10 @@ export default function PdfPreviewModal({
       const deltaY = e.touches[0].clientY - lastTouchPosRef.current.y;
       lastTouchPosRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
 
-      const maxPanX = Math.max(0, ((currentZoom - 100) / 100) * 220);
-      const maxPanY = Math.max(0, ((currentZoom - 100) / 100) * 320);
+      const cw = pdfContainerRef.current?.clientWidth || 360;
+      const ch = pdfContainerRef.current?.clientHeight || 560;
+      const maxPanX = Math.max(0, ((currentZoom - 100) / 100) * (cw * 0.45));
+      const maxPanY = Math.max(0, ((currentZoom - 100) / 100) * (ch * 0.45));
       setPanPosition((prev) => ({
         x: Math.max(-maxPanX, Math.min(maxPanX, prev.x + deltaX)),
         y: Math.max(-maxPanY, Math.min(maxPanY, prev.y + deltaY)),
@@ -283,6 +287,7 @@ export default function PdfPreviewModal({
     let cancelled = false;
     let activeObjectUrl: string | null = null;
     const bgController = new AbortController();
+    const directDriveCleanups = new Set<() => void>();
     setOfflineBlobUrl(null);
 
     const bridge = getAndroidBridge();
@@ -293,6 +298,12 @@ export default function PdfPreviewModal({
     const cleanupEffect = () => {
       cancelled = true;
       bgController.abort();
+      for (const cleanup of Array.from(directDriveCleanups)) {
+        try {
+          cleanup();
+        } catch {}
+      }
+      directDriveCleanups.clear();
       if (activeObjectUrl) {
         URL.revokeObjectURL(activeObjectUrl);
         activeObjectUrl = null;
@@ -310,10 +321,30 @@ export default function PdfPreviewModal({
         const requestId = `drv_${doc.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const readyMap = ((window as any).__directDriveReady ||= {});
         const errMap = ((window as any).__directDriveError ||= {});
+        let settled = false;
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
-        readyMap[requestId] = (b64: string, mime: string) => {
+        const teardown = (result: { blob: Blob; mimeType: string } | null) => {
+          if (settled) return;
+          settled = true;
+          if (timeoutId) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
           delete readyMap[requestId];
           delete errMap[requestId];
+          directDriveCleanups.delete(cancelCleanup);
+          resolve(result);
+        };
+
+        const cancelCleanup = () => teardown(null);
+        directDriveCleanups.add(cancelCleanup);
+
+        timeoutId = setTimeout(() => {
+          teardown(null);
+        }, 25000);
+
+        readyMap[requestId] = (b64: string, mime: string) => {
           try {
             const binary = atob(b64);
             const bytes = new Uint8Array(binary.length);
@@ -321,15 +352,13 @@ export default function PdfPreviewModal({
               bytes[i] = binary.charCodeAt(i);
             }
             const cleanMime = mime || 'application/octet-stream';
-            resolve({ blob: new Blob([bytes], { type: cleanMime }), mimeType: cleanMime });
+            teardown({ blob: new Blob([bytes], { type: cleanMime }), mimeType: cleanMime });
           } catch {
-            resolve(null);
+            teardown(null);
           }
         };
         errMap[requestId] = () => {
-          delete readyMap[requestId];
-          delete errMap[requestId];
-          resolve(null);
+          teardown(null);
         };
 
         if (!(window as any).__onDirectDriveHookInstalled) {
@@ -345,9 +374,7 @@ export default function PdfPreviewModal({
         try {
           bridge.fetchDirectDriveBase64(requestId, targetUrl);
         } catch {
-          delete readyMap[requestId];
-          delete errMap[requestId];
-          resolve(null);
+          teardown(null);
         }
       });
     };
@@ -371,7 +398,7 @@ export default function PdfPreviewModal({
           activeObjectUrl = URL.createObjectURL(cached.blob);
           setOfflineBlobUrl(activeObjectUrl);
           setIsIframeLoading(false);
-          onWebLoaded?.(doc.id, true);
+          onWebLoadedRef.current?.(doc.id, true);
           return;
         }
         if (offlineNow) {
@@ -393,7 +420,7 @@ export default function PdfPreviewModal({
             );
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
-              onWebLoaded?.(doc.id, true);
+              onWebLoadedRef.current?.(doc.id, true);
             }
           }
         }
@@ -420,7 +447,7 @@ export default function PdfPreviewModal({
             if (text) {
               setHtmlContent(text);
               setIsIframeLoading(false);
-              onWebLoaded?.(doc.id, true);
+              onWebLoadedRef.current?.(doc.id, true);
               return;
             }
           }
@@ -451,14 +478,14 @@ export default function PdfPreviewModal({
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
               }
-              onWebLoaded?.(doc.id, Boolean(saved));
+              onWebLoadedRef.current?.(doc.id, Boolean(saved));
               return;
             }
           }
         }
 
-        // Browser / Direct Google Drive embed: renders directly from Google Drive iframe (zero Vercel traffic)
-        setIsIframeLoading(true);
+        // Browser / Direct Google Drive embed: only wait for iframe onLoad when trusted iframe is mounted
+        setIsIframeLoading(Boolean(htmlEmbedCheck));
       })();
 
       return cleanupEffect;
@@ -493,7 +520,7 @@ export default function PdfPreviewModal({
           setOfflineBlobUrl(activeObjectUrl);
           setIsIframeLoading(false);
           markDocAsCachedOffline(doc.id);
-          onWebLoaded?.(doc.id, true);
+          onWebLoadedRef.current?.(doc.id, true);
           return;
         }
         if (offlineNow) {
@@ -510,7 +537,7 @@ export default function PdfPreviewModal({
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
-              onWebLoaded?.(doc.id, true);
+              onWebLoadedRef.current?.(doc.id, true);
             }
           }
         }
@@ -583,7 +610,7 @@ export default function PdfPreviewModal({
       try {
         bridge.openNativePdf(doc.id, rawUrl, ratios.left, ratios.top, ratios.width, ratios.height);
       } catch {
-        setUseWebPdfFallback(true);
+        (window as any).onNativePdfFallback?.(doc.id);
       }
     });
 
@@ -679,12 +706,12 @@ export default function PdfPreviewModal({
 
           <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
             {fileCategory === 'image' && hasPdfSource && (
-              <div className="hidden sm:inline-flex items-center bg-slate-200/70 rounded-xl p-0.5 mr-1">
+              <div className="inline-flex items-center bg-slate-200/70 rounded-xl p-0.5 mr-1">
                 <button
                   type="button"
                   onClick={() => adjustZoom(-25)}
                   disabled={zoomLevel <= 100}
-                  className="p-1.5 rounded-lg hover:bg-white disabled:opacity-40 text-slate-700 transition-colors cursor-pointer"
+                  className="p-1 sm:p-1.5 rounded-lg hover:bg-white disabled:opacity-40 text-slate-700 transition-colors cursor-pointer"
                   title="Zoom Out"
                 >
                   <ZoomOut className="w-3.5 h-3.5" />
@@ -696,7 +723,7 @@ export default function PdfPreviewModal({
                     setZoomLevel(100);
                     setPanPosition({ x: 0, y: 0 });
                   }}
-                  className="px-2 text-[11px] font-bold text-slate-700 tabular-nums cursor-pointer"
+                  className="px-1.5 sm:px-2 text-[11px] font-bold text-slate-700 tabular-nums cursor-pointer"
                   title="Reset Zoom"
                 >
                   {zoomLevel}%
@@ -705,7 +732,7 @@ export default function PdfPreviewModal({
                   type="button"
                   onClick={() => adjustZoom(25)}
                   disabled={zoomLevel >= 300}
-                  className="p-1.5 rounded-lg hover:bg-white disabled:opacity-40 text-slate-700 transition-colors cursor-pointer"
+                  className="p-1 sm:p-1.5 rounded-lg hover:bg-white disabled:opacity-40 text-slate-700 transition-colors cursor-pointer"
                   title="Zoom In"
                 >
                   <ZoomIn className="w-3.5 h-3.5" />
@@ -743,13 +770,18 @@ export default function PdfPreviewModal({
         {/* FILE VIEWER BODY (PDF, Image, or Sandboxed HTML strictly inside the 4-sided border) */}
         <div
           ref={pdfContainerRef}
-          onTouchStart={fileCategory === 'html' ? undefined : handlePdfTouchStart}
-          onTouchMove={fileCategory === 'html' ? undefined : handlePdfTouchMove}
-          onTouchEnd={fileCategory === 'html' ? undefined : handlePdfTouchEnd}
-          className={`flex-1 min-h-0 w-full bg-slate-100 relative overflow-hidden flex flex-col ${
-            fileCategory === 'html' ? '' : 'select-none'
+          onTouchStart={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchStart : undefined}
+          onTouchMove={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchMove : undefined}
+          onTouchEnd={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchEnd : undefined}
+          className={`flex-1 min-h-0 w-full bg-slate-100 relative flex flex-col ${
+            fileCategory === 'image' && !usingDriveIframeFallbackForImage
+              ? 'overflow-hidden select-none'
+              : 'overflow-auto [-webkit-overflow-scrolling:touch]'
           }`}
-          style={{ touchAction: fileCategory === 'html' ? 'auto' : 'none' }}
+          style={{
+            touchAction:
+              fileCategory === 'image' && !usingDriveIframeFallbackForImage ? 'none' : 'auto',
+          }}
         >
           {hasPdfSource ? (
             <>
@@ -875,10 +907,10 @@ export default function PdfPreviewModal({
                         e.stopPropagation();
                         handlePdfTouchEnd(e);
                       }}
-                      className={`absolute inset-0 z-20 cursor-grab active:cursor-grabbing ${
-                        zoomLevel <= 100 ? 'pointer-events-none' : ''
+                      className={`absolute inset-0 z-20 ${
+                        zoomLevel > 100 ? 'cursor-grab active:cursor-grabbing' : ''
                       }`}
-                      style={{ touchAction: 'none' }}
+                      style={{ touchAction: zoomLevel > 100 ? 'none' : 'pinch-zoom pan-y' }}
                     />
                   )}
                 </>
@@ -891,7 +923,7 @@ export default function PdfPreviewModal({
                       sandbox=""
                       onLoad={() => {
                         setIsIframeLoading(false);
-                        onWebLoaded?.(doc.id, true);
+                        onWebLoadedRef.current?.(doc.id, true);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
@@ -899,10 +931,10 @@ export default function PdfPreviewModal({
                     <iframe
                       title={doc.title}
                       src={trustedHtmlEmbedUrl}
-                      sandbox="allow-scripts allow-same-origin allow-popups"
+                      sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
                       onLoad={() => {
                         setIsIframeLoading(false);
-                        onWebLoaded?.(doc.id, false);
+                        onWebLoadedRef.current?.(doc.id, false);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                       allow="fullscreen"
@@ -925,14 +957,14 @@ export default function PdfPreviewModal({
                     }}
                     className="flex-1 w-full h-full flex flex-col"
                   >
-                    {offlineBlobUrl ? (
+                    {!isAndroidStudentApp() && offlineBlobUrl ? (
                       <iframe
                         src={offlineBlobUrl}
                         title={doc.title}
                         loading="eager"
                         onLoad={() => {
                           setIsIframeLoading(false);
-                          onWebLoaded?.(doc.id, true);
+                          onWebLoadedRef.current?.(doc.id, true);
                         }}
                         className="w-full h-full flex-1 border-0 bg-white"
                         allow="fullscreen"
@@ -944,13 +976,13 @@ export default function PdfPreviewModal({
                         loading="eager"
                         onLoad={() => {
                           setIsIframeLoading(false);
-                          onWebLoaded?.(doc.id, false);
+                          onWebLoadedRef.current?.(doc.id, false);
                         }}
                         className="w-full h-full flex-1 border-0 bg-white"
                         sandbox={
                           isLecturePreview
-                            ? 'allow-scripts allow-same-origin allow-presentation allow-popups'
-                            : 'allow-scripts allow-same-origin allow-popups'
+                            ? 'allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox'
+                            : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'
                         }
                         allow={
                           isLecturePreview
@@ -964,26 +996,6 @@ export default function PdfPreviewModal({
                       </div>
                     )}
                   </div>
-
-                  {/* Web Pinch/Pan Overlay */}
-                  <div
-                    onTouchStart={(e) => {
-                      e.stopPropagation();
-                      handlePdfTouchStart(e);
-                    }}
-                    onTouchMove={(e) => {
-                      e.stopPropagation();
-                      handlePdfTouchMove(e);
-                    }}
-                    onTouchEnd={(e) => {
-                      e.stopPropagation();
-                      handlePdfTouchEnd(e);
-                    }}
-                    className={`absolute inset-0 z-20 cursor-grab active:cursor-grabbing ${
-                      zoomLevel <= 100 ? 'pointer-events-none' : ''
-                    }`}
-                    style={{ touchAction: 'none' }}
-                  />
                 </>
               ) : null}
             </>

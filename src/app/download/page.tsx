@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { ArrowLeft, Calendar, Download, FileArchive, ShieldCheck, Tag } from 'lucide-react';
 import { getLatestApkRelease } from '../../lib/githubRelease';
 import ShareDownloadLinkButton from '../../components/ShareDownloadLinkButton';
+import DownloadPlatformHint from '../../components/DownloadPlatformHint';
 
 export const revalidate = 120;
 
@@ -120,6 +121,7 @@ export default async function DownloadApkPage() {
             <p className="mt-3 text-center text-[11px] font-medium text-slate-400">
               Android 7.0+ • {release.assetName}
             </p>
+            <DownloadPlatformHint />
           </div>
         </section>
 

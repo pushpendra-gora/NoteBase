@@ -101,6 +101,9 @@ public class NativePdfViewerView extends View {
     private volatile boolean isViewDestroyed = false;
     private boolean touchMoved = false;
     private volatile long lastCacheEvictionMs = 0L;
+    private volatile int currentDesiredTier = 1;
+    private int cachePressureRetries = 0;
+    private boolean downgradeTierOnSmallCache = false;
 
     public NativePdfViewerView(Context context) {
         super(context);
@@ -109,9 +112,12 @@ public class NativePdfViewerView extends View {
         this.pagePaddingPx = 8f * density;
         this.pageGapPx = 10f * density;
 
-        // Allocate up to 1/3rd of JVM heap (24 MB - 72 MB) so zoomed ARGB_8888 pages never thrash
+        // Bound cache carefully on API 24-25 (bitmaps live in Java heap) while scaling up to 72 MB on modern devices
         int maxMemKb = (int) (Runtime.getRuntime().maxMemory() / 1024L);
-        int cacheSizeKb = Math.min(72 * 1024, Math.max(24 * 1024, maxMemKb / 3));
+        int divisor = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ? 5 : 3;
+        int minCapKb = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ? 8 * 1024 : 16 * 1024;
+        int safeCeilingKb = Math.max(4 * 1024, maxMemKb / 2);
+        int cacheSizeKb = Math.min(72 * 1024, Math.min(safeCeilingKb, Math.max(minCapKb, maxMemKb / divisor)));
         this.bitmapCache = new LruCache<String, Bitmap>(cacheSizeKb) {
             @Override
             protected int sizeOf(String key, Bitmap bitmap) {
@@ -122,6 +128,9 @@ public class NativePdfViewerView extends View {
             protected void entryRemoved(boolean evicted, String key, Bitmap oldValue, Bitmap newValue) {
                 if (evicted) {
                     lastCacheEvictionMs = android.os.SystemClock.uptimeMillis();
+                    if (currentDesiredTier >= 3 && maxSize() < 48 * 1024) {
+                        downgradeTierOnSmallCache = true;
+                    }
                 }
             }
         };
@@ -188,7 +197,7 @@ public class NativePdfViewerView extends View {
             @Override
             public void onScaleEnd(ScaleGestureDetector detector) {
                 isScaling = false;
-                skipScrollEventsAfterScale = 2;
+                skipScrollEventsAfterScale = 3;
                 mainHandler.removeCallbacks(settledRerenderRunnable);
                 mainHandler.postDelayed(settledRerenderRunnable, 120);
             }
@@ -204,7 +213,9 @@ public class NativePdfViewerView extends View {
 
             @Override
             public boolean onScroll(MotionEvent e1, MotionEvent e2, float distanceX, float distanceY) {
-                if (isScaling) return false;
+                if (isScaling || (e2 != null && e2.getPointerCount() > 1)) {
+                    return false;
+                }
                 if (skipScrollEventsAfterScale > 0) {
                     skipScrollEventsAfterScale--;
                     return true;
@@ -298,7 +309,9 @@ public class NativePdfViewerView extends View {
                     renderer.close();
                     pfd.close();
                     mainHandler.post(() -> {
-                        if (listener != null) listener.onOpenFailed("Empty PDF document");
+                        if (gen == documentGeneration && listener != null) {
+                            listener.onOpenFailed("Empty PDF document");
+                        }
                     });
                     return;
                 }
@@ -374,6 +387,9 @@ public class NativePdfViewerView extends View {
         this.scaleFactor = 1.0f;
         this.offsetX = 0f;
         this.offsetY = 0f;
+        this.cachePressureRetries = 0;
+        this.downgradeTierOnSmallCache = false;
+        this.currentDesiredTier = 1;
         this.inFlightKeys.clear();
         this.bitmapCache.evictAll();
 
@@ -418,11 +434,21 @@ public class NativePdfViewerView extends View {
         if (w > 0 && pageCount > 0) {
             boolean widthChanged = w != lastLayoutWidth;
             if (widthChanged) {
+                float prevTotalH = totalBaseHeight;
+                float prevBaseW = lastLayoutWidth > 0 ? lastLayoutWidth : w;
+                float normY = prevTotalH > 0f ? (-offsetY / (prevTotalH * scaleFactor)) : 0f;
+                float normX = prevBaseW > 0f ? (-offsetX / (prevBaseW * scaleFactor)) : 0f;
+
                 if (oldw > 0 && w != oldw) {
                     inFlightKeys.clear();
                     bitmapCache.evictAll();
                 }
                 recomputePageLayout(w);
+
+                if (prevTotalH > 0f && totalBaseHeight > 0f) {
+                    offsetY = -normY * totalBaseHeight * scaleFactor;
+                    offsetX = -normX * w * scaleFactor;
+                }
             }
             if (widthChanged || h != oldh) {
                 clampOffsets();
@@ -497,13 +523,17 @@ public class NativePdfViewerView extends View {
             touchMoved = false;
         } else if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_POINTER_DOWN) {
             touchMoved = true;
+            if (event.getPointerCount() > 1) {
+                skipScrollEventsAfterScale = Math.max(skipScrollEventsAfterScale, 3);
+            }
+        } else if (action == MotionEvent.ACTION_POINTER_UP) {
+            skipScrollEventsAfterScale = Math.max(skipScrollEventsAfterScale, 3);
         } else if (action == MotionEvent.ACTION_UP && !touchMoved && !isScaling) {
             performClick();
         }
         boolean handled = scaleDetector.onTouchEvent(event);
-        if (!scaleDetector.isInProgress()) {
-            handled = gestureDetector.onTouchEvent(event) || handled;
-        }
+        // Always feed events to gestureDetector so mLastFocusX/Y stays synced when lifting 1 pinch finger
+        handled = gestureDetector.onTouchEvent(event) || handled;
         return handled || super.onTouchEvent(event);
     }
 
@@ -535,11 +565,18 @@ public class NativePdfViewerView extends View {
 
         int viewW = getWidth();
         int viewH = getHeight();
-        int desiredTier = getCurrentResolutionTier();
+        int rawDesiredTier = getCurrentResolutionTier();
+        if (rawDesiredTier <= 2) {
+            downgradeTierOnSmallCache = false;
+            cachePressureRetries = 0;
+        }
+        int desiredTier = downgradeTierOnSmallCache ? Math.min(rawDesiredTier, 2) : rawDesiredTier;
+        currentDesiredTier = desiredTier;
 
         // Visible vertical range in unscaled base coordinates
         float visTop = Math.max(0f, -offsetY / scaleFactor);
         float visBottom = (viewH - offsetY) / scaleFactor;
+        float preloadPad = bitmapCache.maxSize() <= 20 * 1024 ? 0f : viewH * 0.25f;
 
         int firstVisiblePage = -1;
 
@@ -548,10 +585,10 @@ public class NativePdfViewerView extends View {
             float pageH = pageHeights[i];
             float pageBottom = pageTop + pageH;
 
-            if (pageBottom < visTop - viewH * 0.25f) {
+            if (pageBottom < visTop - preloadPad) {
                 continue;
             }
-            if (pageTop > visBottom + viewH * 0.25f) {
+            if (pageTop > visBottom + preloadPad) {
                 break;
             }
 
@@ -585,7 +622,7 @@ public class NativePdfViewerView extends View {
                 if (!cachePressured) {
                     requestPageRender(i, desiredTier);
                 } else {
-                    scheduleCachePressureRetry();
+                    scheduleCachePressureRetry(desiredTier);
                 }
             }
         }
@@ -649,14 +686,21 @@ public class NativePdfViewerView extends View {
         float aspect = (float) pageNaturalHeights[pageIndex] / (float) pageNaturalWidths[pageIndex];
         int targetH = Math.max(120, Math.round(targetW * aspect));
 
-        if (targetW > MAX_RENDER_WIDTH_PX) {
-            float ratio = (float) MAX_RENDER_WIDTH_PX / targetW;
-            targetW = MAX_RENDER_WIDTH_PX;
+        int maxW = MAX_RENDER_WIDTH_PX;
+        int maxH = MAX_RENDER_HEIGHT_PX;
+        if (tier == 1 && bitmapCache.maxSize() <= 24 * 1024) {
+            maxW = bitmapCache.maxSize() <= 14 * 1024 ? 720 : 960;
+            maxH = bitmapCache.maxSize() <= 14 * 1024 ? 1020 : 1360;
+        }
+
+        if (targetW > maxW) {
+            float ratio = (float) maxW / targetW;
+            targetW = maxW;
             targetH = Math.max(120, Math.round(targetH * ratio));
         }
-        if (targetH > MAX_RENDER_HEIGHT_PX) {
-            float ratio = (float) MAX_RENDER_HEIGHT_PX / targetH;
-            targetH = MAX_RENDER_HEIGHT_PX;
+        if (targetH > maxH) {
+            float ratio = (float) maxH / targetH;
+            targetH = maxH;
             targetW = Math.max(120, Math.round(targetW * ratio));
         }
 
@@ -722,7 +766,14 @@ public class NativePdfViewerView extends View {
         }
     }
 
-    private void scheduleCachePressureRetry() {
+    private void scheduleCachePressureRetry(int desiredTier) {
+        if (cachePressureRetries >= 2) {
+            if (desiredTier >= 3) {
+                downgradeTierOnSmallCache = true;
+            }
+            return;
+        }
+        cachePressureRetries++;
         long elapsed = android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs;
         long delayMs = Math.max(50L, 1520L - elapsed);
         mainHandler.removeCallbacks(cachePressureRetryRunnable);

@@ -1,6 +1,7 @@
-const CACHE_VERSION = 'notebase-shell-v13';
-const SHELL_URLS = ['/', '/results', '/logo.png?v=4', '/favicon.ico?v=4'];
-const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results']);
+const CACHE_VERSION = 'notebase-shell-v14';
+const STATIC_CACHE_NAME = 'notebase-static-v1';
+const SHELL_URLS = ['/', '/results', '/download', '/logo.png?v=4', '/favicon.ico?v=4'];
+const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results', '/download']);
 const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|webmanifest)$/i;
 
 function isCacheableStaticResponse(response) {
@@ -17,7 +18,7 @@ function buildNormalizedRscKey(requestUrl) {
   return cleanUrl.toString();
 }
 
-async function warmHtmlStaticAssets(cache, htmlText) {
+async function warmHtmlStaticAssets(staticCache, htmlText) {
   const assetUrls = new Set();
   const assetRegex = /(?:src|href)=["'](\/_next\/static\/[^"']+)["']/gi;
   let match;
@@ -27,11 +28,11 @@ async function warmHtmlStaticAssets(cache, htmlText) {
   await Promise.all(
     Array.from(assetUrls).map(async (assetPath) => {
       try {
-        const existing = await cache.match(assetPath);
+        const existing = await staticCache.match(assetPath);
         if (existing) return;
         const res = await fetch(assetPath);
         if (isCacheableStaticResponse(res)) {
-          await cache.put(assetPath, res);
+          await staticCache.put(assetPath, res);
         }
       } catch {}
     })
@@ -40,23 +41,39 @@ async function warmHtmlStaticAssets(cache, htmlText) {
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_VERSION).then(async (cache) => {
-      await Promise.all(
-        SHELL_URLS.map(async (url) => {
-          try {
-            const res = await fetch(url);
-            if (isCacheableStaticResponse(res)) {
-              const copy = res.clone();
-              await cache.put(url, res);
-              if ((copy.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
-                const html = await copy.text();
-                await warmHtmlStaticAssets(cache, html);
+    Promise.all([caches.open(CACHE_VERSION), caches.open(STATIC_CACHE_NAME)])
+      .then(async ([shellCache, staticCache]) => {
+        await Promise.all(
+          SHELL_URLS.map(async (url) => {
+            try {
+              const targetCache = url.startsWith('/_next/static/') ? staticCache : shellCache;
+              const res = await fetch(url);
+              if (isCacheableStaticResponse(res)) {
+                const copy = res.clone();
+                await targetCache.put(url, res);
+                if ((copy.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+                  const html = await copy.text();
+                  await warmHtmlStaticAssets(staticCache, html);
+                }
               }
-            }
-          } catch {}
-        })
-      );
-    }).then(() => self.skipWaiting())
+            } catch {}
+          })
+        );
+
+        // Warm RSC transition payloads for core public routes so offline <Link> works
+        await Promise.all(
+          Array.from(PUBLIC_CACHEABLE_PAGES).map(async (routePath) => {
+            try {
+              const routeUrl = new URL(routePath, self.location.origin).toString();
+              const rscRes = await fetch(routeUrl, { headers: { RSC: '1' } });
+              if (isCacheableStaticResponse(rscRes)) {
+                await shellCache.put(buildNormalizedRscKey(routeUrl), rscRes);
+              }
+            } catch {}
+          })
+        );
+      })
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -65,7 +82,8 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys
-          .filter((key) => key !== CACHE_VERSION)
+          // Keep STATIC_CACHE_NAME across deploys so open tabs don't lose active /_next/static/* chunks
+          .filter((key) => key !== CACHE_VERSION && key !== STATIC_CACHE_NAME)
           .map((key) => caches.delete(key))
       );
     }).then(() => self.clients.claim())
@@ -82,10 +100,10 @@ self.addEventListener('fetch', (event) => {
   // Never intercept API routes (real-time data & server deletion sync live in JS/localStorage)
   if (url.pathname.startsWith('/api/')) return;
 
-  // Immutable Next.js hashed assets: Cache-First for instant cold/warm starts
+  // Immutable Next.js hashed assets: Cache-First in preserved STATIC_CACHE_NAME
   if (url.pathname.startsWith('/_next/static/')) {
     event.respondWith(
-      caches.open(CACHE_VERSION).then(async (cache) => {
+      caches.open(STATIC_CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(request);
         if (cached) return cached;
         try {
@@ -99,7 +117,7 @@ self.addEventListener('fetch', (event) => {
             ct.includes('wasm') ||
             ct.includes('json');
           if (isCacheableStaticResponse(response) && isValidAssetType) {
-            cache.put(request, response.clone());
+            event.waitUntil(cache.put(request, response.clone()));
           }
           return response;
         } catch (err) {
@@ -110,8 +128,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Page navigations ('/' and '/results?...'): Network-First so updates appear immediately online,
-  // falling back cleanly to cached public app shell when offline. Never cache private portal routes (/admin, /coordinator/*).
+  // Page navigations ('/', '/results?...', '/download'): Network-First with clean route-specific shell fallback
   if (request.mode === 'navigate') {
     const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
     event.respondWith(
@@ -121,7 +138,7 @@ self.addEventListener('fetch', (event) => {
           const ct = (response.headers.get('content-type') || '').toLowerCase();
           if (isCacheableStaticResponse(response) && isPublicShellRoute && ct.includes('text/html')) {
             const shellKey = url.pathname === '/results' ? '/results' : url.pathname;
-            cache.put(shellKey, response.clone());
+            event.waitUntil(cache.put(shellKey, response.clone()));
           }
           return response;
         } catch {
@@ -131,16 +148,12 @@ self.addEventListener('fetch', (event) => {
             if (shell && (shell.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
               return shell;
             }
-            const rootShell = await cache.match('/');
-            if (rootShell && (rootShell.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
-              return rootShell;
-            }
             return new Response('Offline - Please reconnect to load NoteBase.', {
               status: 503,
               headers: { 'Content-Type': 'text/plain; charset=utf-8' },
             });
           }
-          // Non-public portal routes (/admin, /coordinator/*) must fail as network errors offline so native/browser offline UI triggers
+          // Non-public portal routes (/admin, /coordinator/*) must fail as network errors offline
           return Response.error();
         }
       })
@@ -148,24 +161,36 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // For Next.js RSC client-side transitions, normalize _rsc param & match ignoring Vary so offline transitions work
+  // For Next.js RSC client-side transitions, time-box network requests (5s) for Lie-Fi and fall back cleanly
   if (request.headers.get('RSC')) {
     const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
     const rscKey = buildNormalizedRscKey(request.url);
+    const pathRscKey = buildNormalizedRscKey(new URL(url.pathname, self.location.origin).toString());
     event.respondWith(
-      fetch(request)
-        .then(async (response) => {
+      (async () => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timerId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        try {
+          const response = await fetch(
+            controller ? new Request(request, { signal: controller.signal }) : request
+          );
+          if (timerId) clearTimeout(timerId);
           if (isCacheableStaticResponse(response) && isPublicShellRoute) {
             const cache = await caches.open(CACHE_VERSION);
-            cache.put(rscKey, response.clone());
+            event.waitUntil(cache.put(rscKey, response.clone()));
           }
           return response;
-        })
-        .catch(async () => {
+        } catch {
+          if (timerId) clearTimeout(timerId);
           if (!isPublicShellRoute) return Response.error();
           const cache = await caches.open(CACHE_VERSION);
-          return (await cache.match(rscKey, { ignoreVary: true })) || Response.error();
-        })
+          return (
+            (await cache.match(rscKey, { ignoreVary: true })) ||
+            (await cache.match(pathRscKey, { ignoreVary: true })) ||
+            Response.error()
+          );
+        }
+      })()
     );
     return;
   }
@@ -179,14 +204,18 @@ self.addEventListener('fetch', (event) => {
     caches.open(CACHE_VERSION).then(async (cache) => {
       const cached = await cache.match(request);
       const fetchPromise = fetch(request)
-        .then((response) => {
+        .then(async (response) => {
           if (isCacheableStaticResponse(response)) {
-            cache.put(request, response.clone());
+            await cache.put(request, response.clone());
           }
           return response;
         })
         .catch(() => cached || Response.error());
-      return cached || fetchPromise;
+      if (cached) {
+        event.waitUntil(fetchPromise);
+        return cached;
+      }
+      return fetchPromise;
     })
   );
 });

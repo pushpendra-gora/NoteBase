@@ -3,6 +3,7 @@ import { getSupabaseClient } from '@/lib/supabase';
 import {
   consumeSingleUseTokenPersistent,
   createSignedSessionToken,
+  isSingleUseTokenConsumedPersistent,
   isValidGoogleScriptUrl,
   safeReadJsonBody,
   verifyActiveAdminSession,
@@ -383,8 +384,8 @@ export async function POST(req: NextRequest) {
           );
         }
         if (initPayload.jti) {
-          const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
-          if (!jtiFresh) {
+          const alreadyUsed = await isSingleUseTokenConsumedPersistent(client, initPayload.jti);
+          if (alreadyUsed) {
             return NextResponse.json(
               { success: false, error: 'Upload session token has already been used.' },
               { status: 403 }
@@ -491,6 +492,16 @@ export async function POST(req: NextRequest) {
           },
           { status: 502 }
         );
+      }
+
+      if (!adminSession && coordSession && initPayload?.jti) {
+        const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
+        if (!jtiFresh) {
+          return NextResponse.json(
+            { success: false, error: 'Upload session token has already been used.' },
+            { status: 403 }
+          );
+        }
       }
 
       const rollbackToken =
@@ -608,7 +619,7 @@ export async function DELETE(req: NextRequest) {
           );
         }
 
-        const [notesAll, pyqsAll] = await Promise.all([
+        const [notesAll, pyqsAll, lecturesAll] = await Promise.all([
           client
             .from('notes')
             .select('year, branch, file_url, file_path')
@@ -617,9 +628,33 @@ export async function DELETE(req: NextRequest) {
             .from('pyqs')
             .select('year, branch, file_url, file_path')
             .or(`file_url.ilike.%${targetId}%,file_path.ilike.%${targetId}%`),
+          client
+            .from('lectures')
+            .select('year, branch, link')
+            .ilike('link', `%${targetId}%`),
         ]);
 
-        const matchingRows = [...(notesAll.data || []), ...(pyqsAll.data || [])].filter(
+        if (notesAll.error || pyqsAll.error || lecturesAll.error) {
+          console.error(
+            'Upload-drive DELETE reference lookup error:',
+            notesAll.error || pyqsAll.error || lecturesAll.error
+          );
+          return NextResponse.json(
+            { success: false, error: 'Failed to verify document ownership for Drive deletion.' },
+            { status: 500 }
+          );
+        }
+
+        const matchingRows = [
+          ...(notesAll.data || []),
+          ...(pyqsAll.data || []),
+          ...(lecturesAll.data || []).map((l: any) => ({
+            year: l.year,
+            branch: l.branch,
+            file_url: l.link,
+            file_path: null,
+          })),
+        ].filter(
           (r: any) =>
             extractGoogleDriveFileId(r.file_url) === targetId ||
             extractGoogleDriveFileId(r.file_path) === targetId

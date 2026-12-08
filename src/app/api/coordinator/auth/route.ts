@@ -27,23 +27,10 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
-function setCoordinatorCookie(
-  response: NextResponse,
-  claims: { id: string; name?: string; branch?: string; year?: string; jti: string }
-) {
+function setCoordinatorCookie(response: NextResponse, signedToken: string) {
   response.cookies.set({
     name: COORDINATOR_COOKIE_NAME,
-    value: createSignedSessionToken(
-      'coordinator',
-      {
-        id: claims.id,
-        name: claims.name,
-        branch: claims.branch,
-        year: claims.year,
-        jti: claims.jti,
-      },
-      COORDINATOR_IDLE_TIMEOUT_SECONDS
-    ),
+    value: signedToken,
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'lax',
@@ -87,6 +74,18 @@ export async function PUT(req: NextRequest) {
     return response;
   }
 
+  const refreshedToken = createSignedSessionToken(
+    'coordinator',
+    {
+      id: session.id,
+      name: session.name,
+      branch: session.branch,
+      year: session.year,
+      jti: session.jti,
+    },
+    COORDINATOR_IDLE_TIMEOUT_SECONDS
+  );
+
   const client = getSupabaseClient();
   if (client) {
     const { error: touchErr } = await client
@@ -110,13 +109,7 @@ export async function PUT(req: NextRequest) {
     { authenticated: true },
     { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
   );
-  setCoordinatorCookie(response, {
-    id: session.id,
-    name: session.name,
-    branch: session.branch,
-    year: session.year,
-    jti: session.jti,
-  });
+  setCoordinatorCookie(response, refreshedToken);
   return response;
 }
 
@@ -264,7 +257,19 @@ export async function POST(req: NextRequest) {
     await resetPersistentRateLimit(client, rateKey);
 
     // Always issue a brand-new revocable session token ID (`jti`) on every fresh login
+    // Sign before mutating DB so missing signing secret fails cleanly without dirty session state
     const newSessionId = crypto.randomBytes(16).toString('hex');
+    const signedCoordinatorToken = createSignedSessionToken(
+      'coordinator',
+      {
+        id: matchingCoord.id,
+        name: matchingCoord.name,
+        branch: matchingCoord.branch,
+        year: matchingCoord.year,
+        jti: newSessionId,
+      },
+      COORDINATOR_IDLE_TIMEOUT_SECONDS
+    );
     const expiresAtIso = new Date(
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
@@ -313,13 +318,7 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    setCoordinatorCookie(response, {
-      id: matchingCoord.id,
-      name: matchingCoord.name,
-      branch: matchingCoord.branch,
-      year: matchingCoord.year,
-      jti: newSessionId,
-    });
+    setCoordinatorCookie(response, signedCoordinatorToken);
 
     return response;
   } catch (error: any) {
@@ -471,6 +470,17 @@ export async function PATCH(req: NextRequest) {
     }
 
     const rotatedSessionId = crypto.randomBytes(16).toString('hex');
+    const signedRotatedToken = createSignedSessionToken(
+      'coordinator',
+      {
+        id: session.id,
+        name: finalName,
+        branch: session.branch,
+        year: session.year,
+        jti: rotatedSessionId,
+      },
+      COORDINATOR_IDLE_TIMEOUT_SECONDS
+    );
     const rotatedExpiresAt = new Date(
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
@@ -506,13 +516,7 @@ export async function PATCH(req: NextRequest) {
           ? 'Coordinator name updated in Supabase database.'
           : 'Password updated successfully in Supabase database.',
     });
-    setCoordinatorCookie(response, {
-      id: session.id,
-      name: finalName,
-      branch: session.branch,
-      year: session.year,
-      jti: rotatedSessionId,
-    });
+    setCoordinatorCookie(response, signedRotatedToken);
     return response;
   } catch (error: any) {
     console.error('Coordinator profile PATCH error:', error);

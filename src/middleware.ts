@@ -188,17 +188,19 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     return false;
   }
 
-  const trustForwarded = process.env.VERCEL === '1';
+  const rawForwardedProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  const forwardedProto = rawForwardedProto === 'http' || rawForwardedProto === 'https' ? rawForwardedProto : '';
+  const rawForwardedHost = (req.headers.get('x-forwarded-host') || '').split(',')[0].trim().toLowerCase();
+  const validForwardedHost =
+    rawForwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(rawForwardedHost) ? rawForwardedHost : '';
+
   const expectedProto = (
-    (trustForwarded ? req.headers.get('x-forwarded-proto') : '') ||
+    forwardedProto ||
     req.nextUrl.protocol.replace(':', '') ||
     'https'
-  )
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
+  ).toLowerCase();
   const expectedHost = (
-    (trustForwarded ? req.headers.get('x-forwarded-host') : '') ||
+    validForwardedHost ||
     req.headers.get('host') ||
     req.nextUrl.host ||
     ''

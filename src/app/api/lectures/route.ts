@@ -155,12 +155,20 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
-    const { data: existingLec } = await client
+    const { data: existingLec, error: existingLecErr } = await client
       .from('lectures')
       .select('id, year, branch, created_at')
       .eq('id', id)
       .limit(1)
       .maybeSingle();
+
+    if (existingLecErr) {
+      console.error('Lectures POST lookup error:', existingLecErr);
+      return NextResponse.json(
+        { success: false, error: 'Failed to verify existing lecture.' },
+        { status: 500 }
+      );
+    }
 
     if (!adminSession && coordSession && existingLec) {
       if (

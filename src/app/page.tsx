@@ -32,7 +32,7 @@ export default function NoteBaseHome() {
   const [selectedSemester, setSelectedSemester] = useState<SemesterOption | null>(null);
   const [selectedType, setSelectedType] = useState<'Notes' | 'PYQ' | 'Lectures' | null>(null);
   const [isSearching, setIsSearching] = useState(false);
-  const hasRestoredFiltersRef = useRef(false);
+  const [hasRestoredFilters, setHasRestoredFilters] = useState(false);
 
   // Restore saved filters strictly on client after hydration
   useEffect(() => {
@@ -68,12 +68,12 @@ export default function NoteBaseHome() {
       if (validSemester) setSelectedSemester(validSemester);
       if (validType) setSelectedType(validType);
     } catch {}
-    hasRestoredFiltersRef.current = true;
+    setHasRestoredFilters(true);
   }, []);
 
-  // Sync selected filters to local storage after initial restore
+  // Sync selected filters to local storage strictly after restored state commits
   useEffect(() => {
-    if (typeof window !== 'undefined' && hasRestoredFiltersRef.current) {
+    if (typeof window !== 'undefined' && hasRestoredFilters) {
       try {
         if (selectedYear) localStorage.setItem('notebase_filter_year', selectedYear);
         else localStorage.removeItem('notebase_filter_year');
@@ -88,7 +88,7 @@ export default function NoteBaseHome() {
         else localStorage.removeItem('notebase_filter_type');
       } catch {}
     }
-  }, [selectedYear, selectedBranch, selectedSemester, selectedType]);
+  }, [hasRestoredFilters, selectedYear, selectedBranch, selectedSemester, selectedType]);
 
   // Reset search button spinner when returning back to Home (including bfcache restore) and prefetch results shell
   useEffect(() => {
@@ -141,10 +141,10 @@ export default function NoteBaseHome() {
       setTypeOpen(false);
     };
 
-    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handleClickOutside);
     window.addEventListener('popstate', handlePopState);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handleClickOutside);
       window.removeEventListener('popstate', handlePopState);
     };
   }, []);
@@ -244,6 +244,10 @@ export default function NoteBaseHome() {
       return;
     }
 
+    // Safety timeout on Lie-Fi cellular networks if Next.js router transition stalls
+    window.setTimeout(() => {
+      setIsSearching(false);
+    }, 5500);
     router.push(targetUrl);
   };
 

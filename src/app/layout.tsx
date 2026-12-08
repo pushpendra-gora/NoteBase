@@ -5,6 +5,12 @@ import ServiceWorkerRegistrar from '../components/ServiceWorkerRegistrar';
 export const metadata: Metadata = {
   title: 'NoteBase | Student Resource & Notes Portal',
   description: 'Instant access to verified handwritten notes, PYQs, and lectures on NoteBase.',
+  manifest: '/manifest.json',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'default',
+    title: 'NoteBase',
+  },
   icons: {
     icon: [
       { url: '/favicon.ico?v=4', sizes: 'any' },
@@ -21,6 +27,7 @@ export const viewport: Viewport = {
   maximumScale: 1,
   userScalable: false,
   viewportFit: 'cover',
+  interactiveWidget: 'resizes-content',
   themeColor: '#ffffff',
 };
 

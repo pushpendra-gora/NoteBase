@@ -564,18 +564,18 @@ function DashboardContent() {
   const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
-  // Close user profile dropdown on click outside
+  // Close user profile dropdown on click/tap outside
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
+    function handleClickOutside(event: Event) {
       if (userMenuRef.current && !userMenuRef.current.contains(event.target as Node)) {
         setShowUserMenu(false);
       }
     }
     if (showUserMenu) {
-      document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('pointerdown', handleClickOutside);
     }
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handleClickOutside);
     };
   }, [showUserMenu]);
 
@@ -615,8 +615,8 @@ function DashboardContent() {
   useEffect(() => {
     if (!openActionMenuId) return;
     const closeMenu = () => setOpenActionMenuId(null);
-    document.addEventListener('click', closeMenu);
-    return () => document.removeEventListener('click', closeMenu);
+    document.addEventListener('pointerdown', closeMenu);
+    return () => document.removeEventListener('pointerdown', closeMenu);
   }, [openActionMenuId]);
 
   // Global Delete Confirmation Modal State
@@ -652,12 +652,41 @@ function DashboardContent() {
   // Supabase Cloud State
   const [supabaseConnected, setSupabaseConnected] = useState(false);
 
-  // Handle mobile native back button / gestures to close open modals smoothly
+  // Handle mobile native back button / gestures to close open modals & drawer smoothly
+  const hasPushedCoordOverlayRef = useRef(false);
+  const anyCoordOverlayOpen = Boolean(
+    previewFile ||
+      deleteConfirm ||
+      showChangePasswordModal ||
+      editingSubject ||
+      editingLecture ||
+      editingFile ||
+      showStorageModal ||
+      isMobileSidebarOpen
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (anyCoordOverlayOpen && !hasPushedCoordOverlayRef.current) {
+      window.history.pushState({ modal: 'coord-overlay' }, '');
+      hasPushedCoordOverlayRef.current = true;
+    } else if (!anyCoordOverlayOpen && hasPushedCoordOverlayRef.current) {
+      hasPushedCoordOverlayRef.current = false;
+      if (window.history.state?.modal === 'coord-overlay') {
+        window.history.back();
+      }
+    }
+  }, [anyCoordOverlayOpen]);
+
   useEffect(() => {
     const handlePopState = () => {
+      hasPushedCoordOverlayRef.current = false;
+      setIsMobileSidebarOpen(false);
       setShowUserMenu(false);
       setShowStorageModal(false);
       setShowChangePasswordModal(false);
+      setEditingSubject(null);
+      setEditingLecture(null);
       setPreviewFile(null);
       setEditingFile(null);
       setDeleteConfirm(null);
@@ -1801,20 +1830,6 @@ function DashboardContent() {
 
   return (
     <div className="h-[100dvh] max-h-[100dvh] w-full bg-[#f8fafc] flex flex-col md:flex-row text-slate-800 selection:bg-purple-200 overflow-hidden">
-      
-      {/* GLOBAL TOAST NOTIFICATION */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-5 py-3.5 rounded-2xl shadow-2xl flex items-center space-x-3 text-xs sm:text-sm font-semibold border border-slate-700 animate-in slide-in-from-bottom-5 duration-200">
-          <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
-          <span>{toastMessage}</span>
-          <button 
-            onClick={() => setToastMessage(null)}
-            className="ml-2 text-slate-400 hover:text-white"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
 
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
@@ -2557,7 +2572,7 @@ function DashboardContent() {
               </div>
 
               {/* Files List */}
-              <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1 pb-10">
+              <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1 pb-32 sm:pb-10">
                 {(activeNav === 'PYQs' ? isLoadingPyqs : isLoadingNotes) && filteredFiles.length === 0 ? (
                   <div className="p-10 text-center text-slate-500 text-xs bg-slate-50 rounded-2xl flex flex-col items-center justify-center space-y-2">
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
@@ -2650,7 +2665,11 @@ function DashboardContent() {
                       </div>
 
                       {/* Right (Mobile Mode): Single 3-Dot Menu Button so filename gets full width */}
-                      <div className="sm:hidden relative shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <div
+                        className="sm:hidden relative shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
                           onClick={() => setOpenActionMenuId((prev) => (prev === file.id ? null : file.id))}
@@ -3864,6 +3883,20 @@ function DashboardContent() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* GLOBAL TOAST NOTIFICATION (Rendered above all modals) */}
+      {toastMessage && (
+        <div className="fixed bottom-[max(env(safe-area-inset-bottom),1.25rem)] left-4 right-4 sm:left-auto sm:right-6 sm:max-w-md z-[60] bg-slate-900 text-white px-4 py-3.5 rounded-2xl shadow-2xl flex items-center space-x-3 text-xs sm:text-sm font-semibold border border-slate-700 animate-in slide-in-from-bottom-5 duration-200">
+          <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+          <span className="min-w-0 flex-1 break-words">{toastMessage}</span>
+          <button
+            onClick={() => setToastMessage(null)}
+            className="ml-2 text-slate-400 hover:text-white shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 

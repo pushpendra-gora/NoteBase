@@ -133,7 +133,19 @@ export function validateFileMetadataOnly(
     return { valid: false, error: 'File name is missing.' };
   }
 
-  const ext = getFileExtension(cleanName);
+  const normalizedMime = (mimeType || '').trim().toLowerCase().split(';')[0];
+  let ext = getFileExtension(cleanName);
+
+  // Android content providers sometimes supply extensionless display names paired with a valid MIME type
+  if (!ext && normalizedMime) {
+    const inferredEntry = Object.entries(EXTENSION_MIME_MAP).find(([, entry]) =>
+      entry.allowedMimes.includes(normalizedMime)
+    );
+    if (inferredEntry) {
+      ext = inferredEntry[0];
+    }
+  }
+
   if (!ext || !ALLOWED_EXTENSIONS.has(ext)) {
     return {
       valid: false,
@@ -143,7 +155,6 @@ export function validateFileMetadataOnly(
   }
 
   const rule = EXTENSION_MIME_MAP[ext];
-  const normalizedMime = (mimeType || '').trim().toLowerCase().split(';')[0];
   const isGenericBinaryMime =
     normalizedMime === '' ||
     normalizedMime === 'application/octet-stream' ||
@@ -310,7 +321,7 @@ export function inspectFileSignatureAndContent(
         text
       );
     const hasActiveScriptContent =
-      /<script[\s>]|<\/script>|(?:href|src|action|formaction)\s*=\s*['"]?\s*javascript:|<\s*(?:iframe|object|embed|base)\b|<[^>]+\son[a-z]{2,}\s*=|<meta[^>]+http-equiv\s*=\s*['"]?\s*(?:refresh|set-cookie|content-security-policy)\b/i.test(
+      /<script[\s>/]|<\/script[\s>]|(?:href|src|action|formaction|poster|data)\s*=\s*['"]?\s*(?:javascript|vbscript):|(?:href|src|action|formaction|data)\s*=\s*['"]?\s*data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)|<\s*(?:iframe|object|embed|base)\b|<[^>]+\son[a-z]{2,}\s*=|<meta[^>]+http-equiv\s*=\s*['"]?\s*(?:refresh|set-cookie|content-security-policy)\b/i.test(
         text
       );
     if (!hasHtmlTag) {

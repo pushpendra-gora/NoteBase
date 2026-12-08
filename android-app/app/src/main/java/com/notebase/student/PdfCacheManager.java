@@ -684,6 +684,31 @@ public class PdfCacheManager {
         void onComplete(boolean success, String savedFilename, String error);
     }
 
+    private static String extractHeaderFilename(String contentDisposition) {
+        if (contentDisposition == null || contentDisposition.trim().isEmpty()) return null;
+        try {
+            Matcher star = Pattern.compile("filename\\*\\s*=\\s*(?:UTF-8''|[^']*')([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE)
+                    .matcher(contentDisposition);
+            if (star.find()) {
+                String decoded = java.net.URLDecoder.decode(star.group(1).trim(), "UTF-8");
+                if (!decoded.isEmpty()) return decoded;
+            }
+            Matcher quoted = Pattern.compile("filename\\s*=\\s*\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
+                    .matcher(contentDisposition);
+            if (quoted.find()) {
+                String val = quoted.group(1).trim();
+                if (!val.isEmpty()) return val;
+            }
+            Matcher unquoted = Pattern.compile("filename\\s*=\\s*([^;\\r\\n]+)", Pattern.CASE_INSENSITIVE)
+                    .matcher(contentDisposition);
+            if (unquoted.find()) {
+                String val = unquoted.group(1).trim();
+                if (!val.isEmpty()) return val;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     /**
      * Streams a Google Drive file directly into Downloads, resolving virus-scan interstitial confirmation forms
      * so large files (>100 MB) never download as broken HTML warning pages.
@@ -742,6 +767,16 @@ public class PdfCacheManager {
                         }
 
                         String contentType = conn.getContentType();
+                        String headerFileName = extractHeaderFilename(conn.getHeaderField("Content-Disposition"));
+                        String effectiveDesiredName = (headerFileName != null && !headerFileName.isEmpty())
+                                ? headerFileName
+                                : desiredFileName;
+                        boolean isPlaceholderDesiredName = effectiveDesiredName == null
+                                || effectiveDesiredName.equalsIgnoreCase("uc.pdf")
+                                || effectiveDesiredName.equalsIgnoreCase("uc.html")
+                                || effectiveDesiredName.equalsIgnoreCase("uc.bin")
+                                || effectiveDesiredName.equalsIgnoreCase("downloadfile.bin")
+                                || effectiveDesiredName.equalsIgnoreCase("NoteBase_Document.pdf");
                         long contentLength = conn.getContentLengthLong();
                         String resolvedMime = (contentType != null && !contentType.trim().isEmpty())
                                 ? contentType.split(";")[0].trim()
@@ -765,12 +800,17 @@ public class PdfCacheManager {
                             if (looksHtml && driveId != null) {
                                 ByteArrayOutputStream htmlOut = new ByteArrayOutputStream();
                                 htmlOut.write(headerBuf, 0, firstRead);
-                                byte[] restBuf = new byte[4096];
+                                byte[] restBuf = new byte[8192];
                                 int r;
                                 int totalHtml = firstRead;
-                                while (totalHtml < 128 * 1024 && (r = rawIn.read(restBuf)) != -1) {
+                                boolean truncatedAtProbeCap = false;
+                                while ((r = rawIn.read(restBuf)) != -1) {
                                     htmlOut.write(restBuf, 0, r);
                                     totalHtml += r;
+                                    if (totalHtml >= 256 * 1024) {
+                                        truncatedAtProbeCap = true;
+                                        break;
+                                    }
                                 }
                                 String html = htmlOut.toString(StandardCharsets.UTF_8.name());
                                 String confirmUrl = extractDriveConfirmUrl(html, driveId);
@@ -783,16 +823,54 @@ public class PdfCacheManager {
                                 String lowerHtml = html.toLowerCase(Locale.US);
                                 boolean isDriveInterstitial = lowerHtml.contains("virus scan warning")
                                         || lowerHtml.contains("servicelogin")
+                                        || lowerHtml.contains("sign in - google accounts")
                                         || lowerHtml.contains("accounts.google.com")
+                                        || lowerHtml.contains("drive.google.com/uc")
                                         || lowerHtml.contains("quota exceeded")
                                         || lowerHtml.contains("you need access")
+                                        || lowerHtml.contains("request access")
+                                        || lowerHtml.contains("file you have requested does not exist")
+                                        || lowerHtml.contains("google drive - ")
                                         || lowerHtml.contains("drive.usercontent.google.com/download");
-                                if (isDriveInterstitial) {
+                                String desiredLower = effectiveDesiredName != null ? effectiveDesiredName.toLowerCase(Locale.US) : "";
+                                String origMimeLower = mimeType != null ? mimeType.toLowerCase(Locale.US) : "";
+                                boolean hasExplicitNonHtmlExt = !isPlaceholderDesiredName
+                                        && (desiredLower.endsWith(".pdf")
+                                        || desiredLower.endsWith(".png")
+                                        || desiredLower.endsWith(".jpg")
+                                        || desiredLower.endsWith(".jpeg")
+                                        || desiredLower.endsWith(".webp")
+                                        || desiredLower.endsWith(".gif"));
+                                boolean expectsNonHtml = (!origMimeLower.isEmpty() && !origMimeLower.contains("html") && !origMimeLower.equals("application/octet-stream"))
+                                        || hasExplicitNonHtmlExt;
+                                if (isDriveInterstitial || expectsNonHtml) {
                                     break;
                                 }
-                                // Valid HTML note document: save directly
-                                savedName = sanitizeDownloadFilename(desiredFileName, "text/html");
-                                ok = saveBytesToDownloads(htmlOut.toByteArray(), savedName, "text/html");
+
+                                // Valid HTML note document: stream remainder (if > 256 KB) cleanly to temp file and export
+                                String htmlBaseName = isPlaceholderDesiredName
+                                        ? "NoteBase_Document.html"
+                                        : (desiredLower.endsWith(".pdf") ? effectiveDesiredName.substring(0, effectiveDesiredName.length() - 4) + ".html" : effectiveDesiredName);
+                                savedName = sanitizeDownloadFilename(htmlBaseName, "text/html");
+                                if (!truncatedAtProbeCap) {
+                                    ok = saveBytesToDownloads(htmlOut.toByteArray(), savedName, "text/html");
+                                } else {
+                                    try (FileOutputStream out = new FileOutputStream(tempDl)) {
+                                        out.write(htmlOut.toByteArray());
+                                        long totalHtmlWritten = totalHtml;
+                                        byte[] streamBuf = new byte[16 * 1024];
+                                        int sr;
+                                        while ((sr = rawIn.read(streamBuf)) != -1) {
+                                            out.write(streamBuf, 0, sr);
+                                            totalHtmlWritten += sr;
+                                        }
+                                        out.flush();
+                                        if (contentLength > 0 && totalHtmlWritten < contentLength) {
+                                            break;
+                                        }
+                                    }
+                                    ok = exportTempFileToDownloads(tempDl, savedName, "text/html");
+                                }
                                 break;
                             }
 
@@ -810,7 +888,19 @@ public class PdfCacheManager {
                                     break;
                                 }
                             }
-                            savedName = sanitizeDownloadFilename(desiredFileName, resolvedMime);
+                            String targetNameForMime = effectiveDesiredName;
+                            String lowerResolved = resolvedMime.toLowerCase(Locale.US);
+                            if (targetNameForMime != null && !lowerResolved.contains("html")) {
+                                String lowerDesired = targetNameForMime.toLowerCase(Locale.US);
+                                if (lowerDesired.endsWith(".html")) {
+                                    targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 5);
+                                } else if (lowerDesired.endsWith(".htm")) {
+                                    targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
+                                } else if (lowerResolved.startsWith("image/") && lowerDesired.endsWith(".pdf")) {
+                                    targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
+                                }
+                            }
+                            savedName = sanitizeDownloadFilename(targetNameForMime, resolvedMime);
                             ok = exportTempFileToDownloads(tempDl, savedName, resolvedMime);
                         }
                         break;

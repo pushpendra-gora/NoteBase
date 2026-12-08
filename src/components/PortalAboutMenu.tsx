@@ -64,28 +64,45 @@ export default function PortalAboutMenu({
     resetIssueForm();
   }, [resetIssueForm]);
 
+  const hasPushedHistoryRef = useRef(false);
+  const anyPortalModalOpen = aboutOpen || issueOpen;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (anyPortalModalOpen && !hasPushedHistoryRef.current) {
+      window.history.pushState({ modal: 'portal-about' }, '');
+      hasPushedHistoryRef.current = true;
+    } else if (!anyPortalModalOpen && hasPushedHistoryRef.current) {
+      hasPushedHistoryRef.current = false;
+      if (window.history.state?.modal === 'portal-about') {
+        window.history.back();
+      }
+    }
+  }, [anyPortalModalOpen]);
+
   useEffect(() => {
     setMounted(true);
   }, []);
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
+    const handleClickOutside = (event: Event) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setMenuOpen(false);
       }
     };
 
     const handlePopState = () => {
+      hasPushedHistoryRef.current = false;
       setMenuOpen(false);
       setAboutOpen(false);
       setIssueOpen(false);
       resetIssueForm();
     };
 
-    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handleClickOutside);
     window.addEventListener('popstate', handlePopState);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handleClickOutside);
       window.removeEventListener('popstate', handlePopState);
     };
   }, [resetIssueForm]);

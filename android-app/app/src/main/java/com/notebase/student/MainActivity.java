@@ -16,6 +16,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
@@ -40,6 +43,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -89,8 +93,22 @@ public class MainActivity extends AppCompatActivity {
     private final String bridgeSecret = generateBridgeSecret();
     private boolean hasRetriedOfflineCache = false;
     private boolean hasMainFrameError = false;
+    private boolean wasPdfOverlayVisibleBeforeFullscreen = false;
     private boolean networkCallbackRegistered = false;
-    private Runnable pendingStorageAction;
+    private volatile boolean isEvaluatingBackPress = false;
+    private Boolean lastReportedOnlineState = null;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable deferredOfflineRunnable = () -> {
+        if (isFinishing() || isDestroyed() || isDeviceOnline()) return;
+        updateWebViewCacheMode(false);
+        if (lastReportedOnlineState == null || lastReportedOnlineState) {
+            lastReportedOnlineState = false;
+            if (webView != null) {
+                webView.evaluateJavascript("window.dispatchEvent(new Event('offline'));", null);
+            }
+        }
+    };
+    private final List<Runnable> pendingStorageActions = new ArrayList<>();
 
     private static String generateBridgeSecret() {
         byte[] bytes = new byte[16];
@@ -104,14 +122,42 @@ public class MainActivity extends AppCompatActivity {
 
     private final ActivityResultLauncher<String> storagePermissionLauncher =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
-                Runnable action = pendingStorageAction;
-                pendingStorageAction = null;
-                if (isGranted && action != null) {
-                    action.run();
-                } else if (!isGranted) {
-                    Toast.makeText(this, "Storage permission is required to save downloads on Android 9 or earlier.", Toast.LENGTH_LONG).show();
+                List<Runnable> queued = new ArrayList<>(pendingStorageActions);
+                pendingStorageActions.clear();
+                if (isGranted) {
+                    for (Runnable action : queued) {
+                        if (action != null) action.run();
+                    }
+                } else {
+                    boolean canAskAgain = ActivityCompat.shouldShowRequestPermissionRationale(
+                            this,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    );
+                    if (!canAskAgain) {
+                        Toast.makeText(
+                                this,
+                                "Storage permission denied. Enable Storage in App Settings to save downloads.",
+                                Toast.LENGTH_LONG
+                        ).show();
+                        try {
+                            Intent settingsIntent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                            settingsIntent.setData(Uri.fromParts("package", getPackageName(), null));
+                            startActivity(settingsIntent);
+                        } catch (Exception ignored) {}
+                    } else {
+                        Toast.makeText(this, "Storage permission is required to save downloads on Android 9 or earlier.", Toast.LENGTH_LONG).show();
+                    }
                 }
             });
+
+    private void enqueueStoragePermissionAndRun(Runnable action) {
+        if (action == null) return;
+        boolean shouldLaunch = pendingStorageActions.isEmpty();
+        pendingStorageActions.add(action);
+        if (shouldLaunch) {
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        }
+    }
 
     private boolean hasLegacyWritePermission() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -190,6 +236,10 @@ public class MainActivity extends AppCompatActivity {
         pdfNativeContainer = findViewById(R.id.pdfNativeContainer);
         offlineErrorLayout = findViewById(R.id.offlineErrorLayout);
         splashOverlay = findViewById(R.id.splashOverlay);
+        if (IS_COORDINATOR_APP) {
+            if (offlineErrorLayout != null) offlineErrorLayout.setBackgroundColor(0xFFFFFFFF);
+            if (splashOverlay != null) splashOverlay.setBackgroundColor(0xFFFFFFFF);
+        }
         MaterialButton btnRetryConnection = findViewById(R.id.btnRetryConnection);
         if (savedInstanceState != null && splashOverlay != null) {
             splashOverlay.setVisibility(View.GONE);
@@ -273,7 +323,11 @@ public class MainActivity extends AppCompatActivity {
                 }
 
                 if (url.startsWith("vnd.youtube:") || isYouTubeHostUrl(url)) {
-                    if (!isMainFrame) return true;
+                    // Allow embedded iframe initial loads (/embed/ without user gesture) inline;
+                    // open external YouTube watch links (or user-tapped links inside embed) in YouTube app
+                    if (!isMainFrame && (!hasGesture || url.toLowerCase(Locale.US).contains("/embed/"))) {
+                        return false;
+                    }
                     launchYouTubeApp(url);
                     return true;
                 }
@@ -315,7 +369,13 @@ public class MainActivity extends AppCompatActivity {
                 String path = Uri.parse(url).getPath();
                 String lowerPath = path != null ? path.toLowerCase(java.util.Locale.US) : "";
                 if (isMainFrame && lowerPath.endsWith(".apk")) {
-                    Toast.makeText(MainActivity.this, "APK downloads are blocked for security.", Toast.LENGTH_SHORT).show();
+                    if (hasGesture && isTrustedAppUrl(lastMainFrameUrl) && isTrustedOfficialReleaseApkUrl(url)) {
+                        try {
+                            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                        } catch (Exception ignored) {}
+                    } else {
+                        Toast.makeText(MainActivity.this, "APK downloads are blocked for security.", Toast.LENGTH_SHORT).show();
+                    }
                     return true;
                 }
                 if (isMainFrame && (url.contains("export=download") || lowerPath.endsWith(".pdf"))) {
@@ -371,7 +431,10 @@ public class MainActivity extends AppCompatActivity {
             public void onPageCommitVisible(WebView view, String url) {
                 super.onPageCommitVisible(view, url);
                 installBridgeWrapper(view, url);
-                dismissSplashOverlay();
+                boolean isErrorPage = url != null && url.startsWith("chrome-error:");
+                if (!isErrorPage && !(hasMainFrameError && !hasRetriedOfflineCache)) {
+                    dismissSplashOverlay();
+                }
             }
 
             @Override
@@ -399,7 +462,9 @@ public class MainActivity extends AppCompatActivity {
                 if (request != null && request.isForMainFrame()) {
                     hasMainFrameError = true;
                     final String failedUrl = request.getUrl() != null ? request.getUrl().toString() : APP_URL;
-                    if (!hasRetriedOfflineCache) {
+                    boolean alreadyUsingCache =
+                            webView != null && webView.getSettings().getCacheMode() == WebSettings.LOAD_CACHE_ELSE_NETWORK;
+                    if (!hasRetriedOfflineCache && !alreadyUsingCache) {
                         hasRetriedOfflineCache = true;
                         webView.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
                         final String retryUrl = isAllowedWebViewHost(failedUrl) ? failedUrl : APP_URL;
@@ -409,6 +474,7 @@ public class MainActivity extends AppCompatActivity {
                             }
                         });
                     } else {
+                        hasRetriedOfflineCache = true;
                         progressBar.setVisibility(View.GONE);
                         dismissSplashOverlay();
                         updateWebViewCacheMode(isDeviceOnline());
@@ -455,6 +521,8 @@ public class MainActivity extends AppCompatActivity {
                 }
                 customView = view;
                 customViewCallback = callback;
+                wasPdfOverlayVisibleBeforeFullscreen =
+                        pdfNativeContainer != null && pdfNativeContainer.getVisibility() == View.VISIBLE;
                 webView.setVisibility(View.GONE);
                 pdfNativeContainer.setVisibility(View.GONE);
                 customViewContainer.setVisibility(View.VISIBLE);
@@ -487,6 +555,12 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 if (offlineErrorLayout != null && offlineErrorLayout.getVisibility() == View.VISIBLE) {
+                    if (webView != null && webView.canGoBack()) {
+                        offlineErrorLayout.setVisibility(View.GONE);
+                        hasMainFrameError = false;
+                        webView.goBack();
+                        return;
+                    }
                     handleExitPrompt();
                     return;
                 }
@@ -495,32 +569,39 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
 
+                // Close native PDF overlay immediately & synchronously so double-tapping Back cannot race
+                boolean closedNativePdfSync = false;
+                if (pdfNativeContainer != null && pdfNativeContainer.getVisibility() == View.VISIBLE) {
+                    pdfSessionToken++;
+                    pdfNativeContainer.setVisibility(View.GONE);
+                    if (nativePdfViewerView != null) {
+                        nativePdfViewerView.closeDocument();
+                    }
+                    closedNativePdfSync = true;
+                }
+
+                if (closedNativePdfSync) {
+                    webView.evaluateJavascript(
+                            "window.__closeNoteBasePdfIfOpen ? window.__closeNoteBasePdfIfOpen() : false",
+                            null
+                    );
+                    return;
+                }
+
+                if (isEvaluatingBackPress) {
+                    return;
+                }
+                isEvaluatingBackPress = true;
                 webView.evaluateJavascript(
                         "window.__closeNoteBaseModalIfOpen ? window.__closeNoteBaseModalIfOpen() : false",
                         value -> {
+                            isEvaluatingBackPress = false;
                             if (isFinishing() || isDestroyed()) {
                                 return;
                             }
                             if ("true".equals(value)) {
-                                if (pdfNativeContainer != null && pdfNativeContainer.getVisibility() == View.VISIBLE) {
-                                    pdfSessionToken++;
-                                    pdfNativeContainer.setVisibility(View.GONE);
-                                    if (nativePdfViewerView != null) {
-                                        nativePdfViewerView.closeDocument();
-                                    }
-                                }
                                 return;
                             }
-
-                            if (pdfNativeContainer != null && pdfNativeContainer.getVisibility() == View.VISIBLE) {
-                                pdfSessionToken++;
-                                pdfNativeContainer.setVisibility(View.GONE);
-                                if (nativePdfViewerView != null) {
-                                    nativePdfViewerView.closeDocument();
-                                }
-                                return;
-                            }
-
                             navigateBackFromWebView();
                         }
                 );
@@ -540,6 +621,10 @@ public class MainActivity extends AppCompatActivity {
                 String target = isTrustedAppUrl(lastMainFrameUrl) ? lastMainFrameUrl : APP_URL;
                 hasMainFrameError = false;
                 webView.loadUrl(target);
+            } else if (hasMainFrameError) {
+                progressBar.setVisibility(View.GONE);
+                dismissSplashOverlay();
+                offlineErrorLayout.setVisibility(View.VISIBLE);
             }
         }
     }
@@ -586,6 +671,23 @@ public class MainActivity extends AppCompatActivity {
     private static void setLegacyFileAccessDisabled(WebSettings settings) {
         settings.setAllowFileAccessFromFileURLs(false);
         settings.setAllowUniversalAccessFromFileURLs(false);
+    }
+
+    public static boolean isTrustedOfficialReleaseApkUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            URI parsed = URI.create(url.trim());
+            if (!"https".equalsIgnoreCase(parsed.getScheme())) return false;
+            String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.US) : "";
+            String path = parsed.getPath() != null ? parsed.getPath() : "";
+            if ("github.com".equals(host)) {
+                return path.startsWith("/pushpendra-gora/NoteBase/");
+            }
+            return "objects.githubusercontent.com".equals(host)
+                    || "release-assets.githubusercontent.com".equals(host);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static boolean isTrustedAppUrl(String url) {
@@ -752,7 +854,9 @@ public class MainActivity extends AppCompatActivity {
                     WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
             if (controller != null) {
                 controller.setAppearanceLightStatusBars(true);
-                controller.setAppearanceLightNavigationBars(true);
+                controller.setAppearanceLightNavigationBars(
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+                );
             }
         } catch (Exception ignored) {}
     }
@@ -763,6 +867,10 @@ public class MainActivity extends AppCompatActivity {
         customView = null;
         customViewContainer.setVisibility(View.GONE);
         webView.setVisibility(View.VISIBLE);
+        if (wasPdfOverlayVisibleBeforeFullscreen && pdfNativeContainer != null) {
+            pdfNativeContainer.setVisibility(View.VISIBLE);
+        }
+        wasPdfOverlayVisibleBeforeFullscreen = false;
         setFullscreenSystemBars(false);
         applyLightSystemBars();
         if (contentContainer != null) {
@@ -781,6 +889,8 @@ public class MainActivity extends AppCompatActivity {
                     WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
             if (controller != null) {
                 if (fullscreen) {
+                    controller.setAppearanceLightStatusBars(false);
+                    controller.setAppearanceLightNavigationBars(false);
                     controller.hide(WindowInsetsCompat.Type.systemBars());
                     controller.setSystemBarsBehavior(
                             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -810,32 +920,37 @@ public class MainActivity extends AppCompatActivity {
 
     private void registerLiveNetworkMonitor() {
         if (connectivityManager == null || networkCallbackRegistered) return;
+        lastReportedOnlineState = isDeviceOnline();
         networkCallback = new ConnectivityManager.NetworkCallback() {
             private void handleNetworkTransition() {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     boolean onlineNow = isDeviceOnline();
-                    updateWebViewCacheMode(onlineNow);
-                    if (onlineNow && offlineErrorLayout != null && offlineErrorLayout.getVisibility() == View.VISIBLE) {
-                        offlineErrorLayout.setVisibility(View.GONE);
-                        hasRetriedOfflineCache = false;
-                        hasMainFrameError = false;
-                        if (webView != null) {
-                            String currentUrl = webView.getUrl();
-                            if (isTrustedAppUrl(currentUrl)) {
-                                webView.reload();
-                            } else {
-                                String target = isTrustedAppUrl(lastMainFrameUrl) ? lastMainFrameUrl : APP_URL;
-                                webView.loadUrl(target);
+                    if (onlineNow) {
+                        mainHandler.removeCallbacks(deferredOfflineRunnable);
+                        updateWebViewCacheMode(true);
+                        boolean changed = lastReportedOnlineState == null || !lastReportedOnlineState;
+                        lastReportedOnlineState = true;
+                        if (offlineErrorLayout != null && offlineErrorLayout.getVisibility() == View.VISIBLE) {
+                            offlineErrorLayout.setVisibility(View.GONE);
+                            hasRetriedOfflineCache = false;
+                            hasMainFrameError = false;
+                            if (webView != null) {
+                                String currentUrl = webView.getUrl();
+                                if (isTrustedAppUrl(currentUrl)) {
+                                    webView.reload();
+                                } else {
+                                    String target = isTrustedAppUrl(lastMainFrameUrl) ? lastMainFrameUrl : APP_URL;
+                                    webView.loadUrl(target);
+                                }
                             }
+                        } else if (changed && webView != null) {
+                            webView.evaluateJavascript("window.dispatchEvent(new Event('online'));", null);
                         }
-                    } else if (webView != null) {
-                        webView.evaluateJavascript(
-                                onlineNow
-                                        ? "window.dispatchEvent(new Event('online'));"
-                                        : "window.dispatchEvent(new Event('offline'));",
-                                null
-                        );
+                    } else if (lastReportedOnlineState == null || lastReportedOnlineState) {
+                        // Debounce brief Wi-Fi <-> 4G/5G handoffs before declaring offline
+                        mainHandler.removeCallbacks(deferredOfflineRunnable);
+                        mainHandler.postDelayed(deferredOfflineRunnable, 750L);
                     }
                 });
             }
@@ -854,10 +969,9 @@ public class MainActivity extends AppCompatActivity {
             public void onLost(@NonNull Network network) {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    boolean stillOnline = isDeviceOnline();
-                    updateWebViewCacheMode(stillOnline);
-                    if (!stillOnline && webView != null) {
-                        webView.evaluateJavascript("window.dispatchEvent(new Event('offline'));", null);
+                    if (!isDeviceOnline()) {
+                        mainHandler.removeCallbacks(deferredOfflineRunnable);
+                        mainHandler.postDelayed(deferredOfflineRunnable, 750L);
                     }
                 });
             }
@@ -866,6 +980,16 @@ public class MainActivity extends AppCompatActivity {
             connectivityManager.registerDefaultNetworkCallback(networkCallback);
             networkCallbackRegistered = true;
         } catch (Exception ignored) {}
+    }
+
+    private void unregisterLiveNetworkMonitor() {
+        mainHandler.removeCallbacks(deferredOfflineRunnable);
+        if (connectivityManager != null && networkCallback != null && networkCallbackRegistered) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {}
+            networkCallbackRegistered = false;
+        }
     }
 
     private void applyPdfOverlayBounds(float leftRatio, float topRatio, float widthRatio, float heightRatio) {
@@ -1008,40 +1132,76 @@ public class MainActivity extends AppCompatActivity {
             String mimetype,
             String preferredFilename
     ) {
+        String lowerUrlPath = url != null ? url.toLowerCase(Locale.US).split("[?#]")[0] : "";
+        String lowerPref = preferredFilename != null ? preferredFilename.trim().toLowerCase(Locale.US) : "";
+        boolean isApkDownload = lowerUrlPath.endsWith(".apk")
+                || lowerPref.endsWith(".apk")
+                || "application/vnd.android.package-archive".equalsIgnoreCase(mimetype);
+        if (isApkDownload) {
+            if (isTrustedAppUrl(lastMainFrameUrl) && isTrustedOfficialReleaseApkUrl(url)) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception ignored) {}
+            } else {
+                Toast.makeText(this, "APK downloads are disabled in app.", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         if (!PdfCacheManager.isAllowedDownloadSourceUrl(url)) {
             Toast.makeText(this, "Blocked untrusted download source", Toast.LENGTH_SHORT).show();
             return;
         }
-        String lowerUrlPath = url != null ? url.toLowerCase(Locale.US).split("[?#]")[0] : "";
-        String lowerPref = preferredFilename != null ? preferredFilename.trim().toLowerCase(Locale.US) : "";
-        if (lowerUrlPath.endsWith(".apk")
-                || lowerPref.endsWith(".apk")
-                || "application/vnd.android.package-archive".equalsIgnoreCase(mimetype)) {
-            Toast.makeText(this, "APK downloads are disabled in app.", Toast.LENGTH_SHORT).show();
-            return;
-        }
         if (!hasLegacyWritePermission()) {
-            pendingStorageAction = () -> downloadFile(url, userAgent, contentDisposition, mimetype, preferredFilename);
-            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            enqueueStoragePermissionAndRun(() -> downloadFile(url, userAgent, contentDisposition, mimetype, preferredFilename));
             return;
         }
         try {
             Uri downloadUri = Uri.parse(url);
             DownloadManager.Request request = new DownloadManager.Request(downloadUri);
 
-            String fileName = (preferredFilename != null && !preferredFilename.trim().isEmpty())
+            String explicitName = (preferredFilename != null && !preferredFilename.trim().isEmpty())
                     ? preferredFilename.trim()
                     : null;
-            if (fileName == null) {
+            if (explicitName == null) {
                 String paramFilename = downloadUri.getQueryParameter("filename");
                 if (paramFilename == null || paramFilename.trim().isEmpty()) {
                     paramFilename = downloadUri.getQueryParameter("title");
                 }
                 if (paramFilename != null && !paramFilename.trim().isEmpty()) {
-                    fileName = paramFilename.trim();
+                    explicitName = paramFilename.trim();
                 }
             }
 
+            // Stream Google Drive URLs directly via PdfCacheManager so virus-scan interstitials & real Content-Type resolve properly
+            if (pdfCacheManager != null && PdfCacheManager.extractGoogleDriveFileId(url) != null) {
+                final String driveDisplayTarget = explicitName != null
+                        ? PdfCacheManager.sanitizeDownloadFilename(explicitName, mimetype)
+                        : "NoteBase Document";
+                final String driveHintMime = (mimetype != null
+                        && !mimetype.trim().isEmpty()
+                        && !"application/octet-stream".equalsIgnoreCase(mimetype.trim())
+                        && !"text/html".equalsIgnoreCase(mimetype.trim()))
+                        ? mimetype.trim()
+                        : null;
+                Toast.makeText(this, "Downloading " + driveDisplayTarget + " to Downloads...", Toast.LENGTH_SHORT).show();
+                pdfCacheManager.downloadVerifiedDriveFileToDownloadsAsync(
+                        url,
+                        explicitName,
+                        driveHintMime,
+                        (success, savedName, err) -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            String label = (savedName != null && !savedName.isEmpty()) ? savedName : driveDisplayTarget;
+                            Toast.makeText(
+                                    MainActivity.this,
+                                    success ? ("Saved " + label + " to Downloads") : ("Download failed for " + label),
+                                    Toast.LENGTH_LONG
+                            ).show();
+                        }
+                );
+                return;
+            }
+
+            String fileName = explicitName;
             String mime = resolveDownloadMimeType(fileName != null ? fileName : url, mimetype);
             if (fileName == null || fileName.isEmpty()) {
                 fileName = URLUtil.guessFileName(url, contentDisposition, mime);
@@ -1052,27 +1212,6 @@ public class MainActivity extends AppCompatActivity {
                     : mime;
             fileName = PdfCacheManager.sanitizeDownloadFilename(fileName, originalMime);
             String finalMime = resolveDownloadMimeType(fileName, originalMime);
-
-            // Stream Google Drive URLs directly via PdfCacheManager so large-file virus-scan HTML forms resolve properly
-            if (pdfCacheManager != null && PdfCacheManager.extractGoogleDriveFileId(url) != null) {
-                final String displayTarget = fileName;
-                Toast.makeText(this, "Downloading " + displayTarget + " to Downloads...", Toast.LENGTH_SHORT).show();
-                pdfCacheManager.downloadVerifiedDriveFileToDownloadsAsync(
-                        url,
-                        displayTarget,
-                        finalMime,
-                        (success, savedName, err) -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            String label = (savedName != null && !savedName.isEmpty()) ? savedName : displayTarget;
-                            Toast.makeText(
-                                    MainActivity.this,
-                                    success ? ("Saved " + label + " to Downloads") : ("Download failed for " + label),
-                                    Toast.LENGTH_LONG
-                            ).show();
-                        }
-                );
-                return;
-            }
 
             request.setMimeType(finalMime);
             if (userAgent != null && !userAgent.isEmpty()) {
@@ -1097,7 +1236,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        applyLightSystemBars();
+        if (customView != null) {
+            setFullscreenSystemBars(true);
+        } else {
+            applyLightSystemBars();
+        }
         if (contentContainer != null) {
             ViewCompat.requestApplyInsets(contentContainer);
         }
@@ -1105,12 +1248,17 @@ public class MainActivity extends AppCompatActivity {
             webView.onResume();
             updateWebViewCacheMode(isDeviceOnline());
         }
+        registerLiveNetworkMonitor();
     }
 
     @Override
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        applyLightSystemBars();
+        if (customView != null) {
+            setFullscreenSystemBars(true);
+        } else {
+            applyLightSystemBars();
+        }
         if (contentContainer != null) {
             ViewCompat.requestApplyInsets(contentContainer);
         }
@@ -1118,6 +1266,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        unregisterLiveNetworkMonitor();
         if (webView != null) {
             webView.onPause();
         }
@@ -1140,12 +1289,7 @@ public class MainActivity extends AppCompatActivity {
             splashOverlay.removeCallbacks(splashTimeoutRunnable);
             splashOverlay.animate().cancel();
         }
-        if (connectivityManager != null && networkCallback != null && networkCallbackRegistered) {
-            try {
-                connectivityManager.unregisterNetworkCallback(networkCallback);
-            } catch (Exception ignored) {}
-            networkCallbackRegistered = false;
-        }
+        unregisterLiveNetworkMonitor();
         if (nativePdfViewerView != null) {
             nativePdfViewerView.destroy();
         }
@@ -1200,6 +1344,19 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void openNativePdf(
+                String docId,
+                String pdfUrl,
+                float leftRatio,
+                float topRatio,
+                float widthRatio,
+                float heightRatio
+        ) {
+            if (!isBridgeOriginTrusted()) return;
+            openNativePdfInternal(docId, pdfUrl, leftRatio, topRatio, widthRatio, heightRatio);
+        }
+
+        @JavascriptInterface
+        public void openNativePdf(
                 String tokenArg,
                 String docId,
                 String pdfUrl,
@@ -1208,7 +1365,18 @@ public class MainActivity extends AppCompatActivity {
                 float widthRatio,
                 float heightRatio
         ) {
-            if (!bridgeSecret.equals(tokenArg)) return;
+            if (!isValidBridgeRequest(tokenArg)) return;
+            openNativePdfInternal(docId, pdfUrl, leftRatio, topRatio, widthRatio, heightRatio);
+        }
+
+        private void openNativePdfInternal(
+                String docId,
+                String pdfUrl,
+                float leftRatio,
+                float topRatio,
+                float widthRatio,
+                float heightRatio
+        ) {
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || webView == null || !isTrustedAppUrl(webView.getUrl())
                         || pdfCacheManager == null || nativePdfViewerView == null) {
@@ -1254,7 +1422,9 @@ public class MainActivity extends AppCompatActivity {
                             @Override
                             public void onOpenFailed(String reason) {
                                 if (token != pdfSessionToken) return;
-                                pdfCacheManager.removePdf(docId);
+                                if (pdfCacheManager != null) {
+                                    runIoSafe(() -> pdfCacheManager.removePdf(docId));
+                                }
                                 pdfNativeContainer.setVisibility(View.GONE);
                                 if (webView != null) {
                                     webView.evaluateJavascript(
@@ -1284,8 +1454,18 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void updatePdfBounds(float leftRatio, float topRatio, float widthRatio, float heightRatio) {
+            if (!isBridgeOriginTrusted()) return;
+            updatePdfBoundsInternal(leftRatio, topRatio, widthRatio, heightRatio);
+        }
+
+        @JavascriptInterface
         public void updatePdfBounds(String tokenArg, float leftRatio, float topRatio, float widthRatio, float heightRatio) {
-            if (!bridgeSecret.equals(tokenArg)) return;
+            if (!isValidBridgeRequest(tokenArg)) return;
+            updatePdfBoundsInternal(leftRatio, topRatio, widthRatio, heightRatio);
+        }
+
+        private void updatePdfBoundsInternal(float leftRatio, float topRatio, float widthRatio, float heightRatio) {
             runOnUiThread(() -> {
                 if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
                 applyPdfOverlayBounds(leftRatio, topRatio, widthRatio, heightRatio);
@@ -1293,8 +1473,18 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void closeNativePdf() {
+            if (!isBridgeOriginTrusted()) return;
+            closeNativePdfInternal();
+        }
+
+        @JavascriptInterface
         public void closeNativePdf(String tokenArg) {
-            if (!bridgeSecret.equals(tokenArg)) return;
+            if (!isValidBridgeRequest(tokenArg)) return;
+            closeNativePdfInternal();
+        }
+
+        private void closeNativePdfInternal() {
             runOnUiThread(() -> {
                 if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
                 pdfSessionToken++;
@@ -1308,8 +1498,20 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public boolean isPdfCachedOnDisk(String docId) {
+            return isBridgeOriginTrusted() && pdfCacheManager != null && pdfCacheManager.isCached(docId);
+        }
+
+        @JavascriptInterface
         public boolean isPdfCachedOnDisk(String tokenArg, String docId) {
             return isValidBridgeRequest(tokenArg) && pdfCacheManager != null && pdfCacheManager.isCached(docId);
+        }
+
+        @JavascriptInterface
+        public String getCachedPdfMeta(String docId) {
+            return (isBridgeOriginTrusted() && pdfCacheManager != null)
+                    ? pdfCacheManager.getCachedPdfMetaJson(docId)
+                    : null;
         }
 
         @JavascriptInterface
@@ -1317,6 +1519,14 @@ public class MainActivity extends AppCompatActivity {
             return (isValidBridgeRequest(tokenArg) && pdfCacheManager != null)
                     ? pdfCacheManager.getCachedPdfMetaJson(docId)
                     : null;
+        }
+
+        @JavascriptInterface
+        public void removeCachedPdf(String docId) {
+            if (!isBridgeOriginTrusted()) return;
+            if (pdfCacheManager != null) {
+                runIoSafe(() -> pdfCacheManager.removePdf(docId));
+            }
         }
 
         @JavascriptInterface
@@ -1333,13 +1543,20 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void downloadPdf(String docId, String url, String filename) {
+            if (!isBridgeOriginTrusted()) return;
+            downloadPdfInternal(docId, url, filename);
+        }
+
+        @JavascriptInterface
         public void downloadPdf(String tokenArg, String docId, String url, String filename) {
             if (!isValidBridgeRequest(tokenArg)) return;
+            downloadPdfInternal(docId, url, filename);
+        }
+
+        private void downloadPdfInternal(String docId, String url, String filename) {
             if (!hasLegacyWritePermission()) {
-                runOnUiThread(() -> {
-                    pendingStorageAction = () -> downloadPdf(tokenArg, docId, url, filename);
-                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-                });
+                runOnUiThread(() -> enqueueStoragePermissionAndRun(() -> downloadPdfInternal(docId, url, filename)));
                 return;
             }
             runIoSafe(() -> {
@@ -1362,17 +1579,27 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public boolean saveBase64ToDownloads(String base64Data, String filename, String mimeType) {
+            if (!isBridgeOriginTrusted()) return false;
+            return saveBase64ToDownloadsInternal(base64Data, filename, mimeType);
+        }
+
+        @JavascriptInterface
         public boolean saveBase64ToDownloads(String tokenArg, String base64Data, String filename, String mimeType) {
-            if (!isValidBridgeRequest(tokenArg) || pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) {
+            if (!isValidBridgeRequest(tokenArg)) return false;
+            return saveBase64ToDownloadsInternal(base64Data, filename, mimeType);
+        }
+
+        private boolean saveBase64ToDownloadsInternal(String base64Data, String filename, String mimeType) {
+            if (pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) {
                 return false;
             }
             if (base64Data.length() > 35 * 1024 * 1024) return false;
             if ("application/vnd.android.package-archive".equalsIgnoreCase(mimeType)) return false;
             if (!hasLegacyWritePermission()) {
-                runOnUiThread(() -> {
-                    pendingStorageAction = () -> saveBase64ToDownloads(tokenArg, base64Data, filename, mimeType);
-                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-                });
+                runOnUiThread(() -> enqueueStoragePermissionAndRun(
+                        () -> saveBase64ToDownloadsInternal(base64Data, filename, mimeType)
+                ));
                 return false;
             }
             final String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
@@ -1393,8 +1620,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
-        public void openYouTubeVideo(String tokenArg, String url) {
-            if (!bridgeSecret.equals(tokenArg)) return;
+        public void openYouTubeVideo(String url) {
+            if (!isBridgeOriginTrusted()) return;
             runOnUiThread(() -> {
                 if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
                 launchYouTubeApp(url);
@@ -1402,20 +1629,45 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void openYouTubeVideo(String tokenArg, String url) {
+            if (!isValidBridgeRequest(tokenArg)) return;
+            runOnUiThread(() -> {
+                if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
+                launchYouTubeApp(url);
+            });
+        }
+
+        @JavascriptInterface
+        public void fetchDirectDriveBase64(String requestId, String rawUrl) {
+            if (!isBridgeOriginTrusted()) return;
+            fetchDirectDriveBase64Internal(requestId, rawUrl);
+        }
+
+        @JavascriptInterface
         public void fetchDirectDriveBase64(String tokenArg, String requestId, String rawUrl) {
-            if (!isValidBridgeRequest(tokenArg) || pdfCacheManager == null || requestId == null || rawUrl == null) return;
+            if (!isValidBridgeRequest(tokenArg)) return;
+            fetchDirectDriveBase64Internal(requestId, rawUrl);
+        }
+
+        private void fetchDirectDriveBase64Internal(String requestId, String rawUrl) {
+            if (pdfCacheManager == null || requestId == null || rawUrl == null) return;
             pdfCacheManager.fetchDirectAssetAsync(rawUrl, 10 * 1024 * 1024, new PdfCacheManager.DirectAssetCallback() {
                 @Override
                 public void onSuccess(byte[] data, String contentType) {
                     if (isFinishing() || isDestroyed() || webView == null) return;
-                    String encoded = Base64.encodeToString(data, Base64.NO_WRAP);
-                    webView.evaluateJavascript(
-                            "if (window.onDirectDriveFileReady) { window.onDirectDriveFileReady("
-                                    + JSONObject.quote(requestId) + ", "
-                                    + JSONObject.quote(encoded) + ", "
-                                    + JSONObject.quote(contentType) + "); }",
-                            null
-                    );
+                    // Encode large Base64 payloads off UI thread to prevent ~40 MB UI heap spikes
+                    runIoSafe(() -> {
+                        final String jsPayload =
+                                "if (window.onDirectDriveFileReady) { window.onDirectDriveFileReady("
+                                        + JSONObject.quote(requestId) + ", "
+                                        + JSONObject.quote(Base64.encodeToString(data, Base64.NO_WRAP)) + ", "
+                                        + JSONObject.quote(contentType) + "); }";
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed() && webView != null) {
+                                webView.evaluateJavascript(jsPayload, null);
+                            }
+                        });
+                    });
                 }
 
                 @Override

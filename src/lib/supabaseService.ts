@@ -1,5 +1,6 @@
 import { fetchAllRowsPaginated, getSupabaseClient, getSupabaseCredentials, isSupabaseConfigured } from './supabase';
 import { NoteDocument, SubjectMeta, YearOption, BranchOption, SemesterOption } from '../types';
+import { getBranchFilterAliases } from './coordinatorService';
 
 function getClientApiHeaders(includeJson = false): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -60,7 +61,8 @@ async function fetchFromDedicatedTable(
       query = query.eq('year', year);
     }
     if (branch && branch !== 'All') {
-      query = query.eq('branch', branch);
+      const branchAliases = getBranchFilterAliases(branch);
+      query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
     }
     if (semester && semester !== 'All') {
       query = query.eq('semester', semester);
@@ -333,15 +335,17 @@ export async function fetchSubjectsFromSupabase(
 
     const client = getSupabaseClient();
     if (!client) return null;
-    const { data, error } = await fetchAllRowsPaginated(() =>
-      client
+    const branchAliases = getBranchFilterAliases(branch);
+    const { data, error } = await fetchAllRowsPaginated(() => {
+      let query = client
         .from('subjects')
         .select('*')
-        .eq('year', year)
-        .eq('branch', branch)
+        .eq('year', year);
+      query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
+      return query
         .eq('semester', semester)
-        .order('created_at', { ascending: true })
-    );
+        .order('created_at', { ascending: true });
+    });
     if (error) return null;
     return ((data || []) as any[]).map((row) => ({
       title: row.title,
@@ -510,10 +514,13 @@ export async function fetchLecturesFromSupabase(
 
     const client = getSupabaseClient();
     if (!client) return null;
+    const branchAliases = branch && branch !== 'All' ? getBranchFilterAliases(branch) : [];
     const { data, error } = await fetchAllRowsPaginated(() => {
       let query = client.from('lectures').select('*');
       if (year && year !== 'All') query = query.eq('year', year);
-      if (branch && branch !== 'All') query = query.eq('branch', branch);
+      if (branch && branch !== 'All') {
+        query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
+      }
       if (semester && semester !== 'All') query = query.eq('semester', semester);
       if (subject && subject !== 'All') query = query.eq('subject', subject);
       return query.order('date', { ascending: false });
@@ -658,12 +665,12 @@ export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Pro
   if (!client) return false;
 
   try {
-    const rawPass = (coord.password || '').trim();
-    const { hashPassword } = await import('./serverAuth');
+    const rawPass = typeof coord.password === 'string' && coord.password.trim() ? coord.password : '';
+    const { hashPasswordAsync } = await import('./serverAuth');
     const hashedPassword = rawPass
       ? rawPass.startsWith('$scrypt$') || rawPass.startsWith('scrypt$')
         ? rawPass
-        : hashPassword(rawPass)
+        : await hashPasswordAsync(rawPass)
       : '';
     const { error } = await client.from('coordinators').upsert({
       id: coord.id,
@@ -720,7 +727,7 @@ export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Pro
       updateData.session_expires_at = null;
     }
     if (coord.password && coord.password.trim()) {
-      const cleanPass = coord.password.trim();
+      const cleanPass = coord.password;
       const { hashPasswordAsync } = await import('./serverAuth');
       updateData.password =
         cleanPass.startsWith('$scrypt$') || cleanPass.startsWith('scrypt$')

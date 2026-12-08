@@ -84,6 +84,7 @@ import {
 import {
   isSupabaseConfigured
 } from '../../lib/supabase';
+import { copyToClipboard } from '../../lib/clipboard';
 import { getStoredCoordinators, saveStoredCoordinators, isBranchMatch } from '../../lib/coordinatorService';
 import {
   isGoogleDriveConfigured,
@@ -1022,18 +1023,18 @@ export default function AdminPage() {
     error?: string;
   } | null>(null);
 
-  // Close Admin Profile menu on outside click (matching coordinator page logic)
+  // Close Admin Profile menu on outside click/tap
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
+    function handleClickOutside(event: Event) {
       if (profileMenuRef.current && !profileMenuRef.current.contains(event.target as Node)) {
         setShowProfileMenu(false);
       }
     }
     if (showProfileMenu) {
-      document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('pointerdown', handleClickOutside);
     }
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handleClickOutside);
     };
   }, [showProfileMenu]);
 
@@ -1238,12 +1239,19 @@ export default function AdminPage() {
     });
   };
 
+  const copyWithToast = async (text: string, successMessage: string, toastType: 'success' | 'info' = 'success') => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      showToast(successMessage, toastType);
+    } else {
+      showToast('Clipboard copy is unsupported in this browser context.', 'error');
+    }
+    return ok;
+  };
+
   const handleCopyMultiDriveSql = () => {
     const sql = `alter table public.admin_credentials add column if not exists active_drive_id text;\nalter table public.admin_credentials add column if not exists gdrive_drives jsonb default '[]'::jsonb;`;
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(sql);
-      showToast('📋 Multi-Drive SQL copied to clipboard!', 'success');
-    }
+    void copyWithToast(sql, '📋 Multi-Drive SQL copied to clipboard!', 'success');
   };
 
   // Test Supabase Connection & Table Availability (via Server Env Variables)
@@ -1358,10 +1366,7 @@ export default function AdminPage() {
   // Copy SQL to create coordinators table
   const handleCopyCoordinatorsSql = () => {
     const sql = `-- Run this in Supabase Dashboard -> SQL Editor -> New Query -> Run\ncreate table if not exists public.coordinators (\n  id text primary key,\n  name text not null,\n  branch text not null,\n  year text not null,\n  password text not null default '',\n  initials text default '',\n  status text not null default 'Active',\n  active_session_id text,\n  session_expires_at timestamp with time zone,\n  created_at timestamp with time zone default timezone('utc'::text, now()) not null\n);\n\nalter table public.coordinators add column if not exists password text not null default '';\nalter table public.coordinators add column if not exists initials text default '';\nalter table public.coordinators add column if not exists status text not null default 'Active';\nalter table public.coordinators add column if not exists active_session_id text;\nalter table public.coordinators add column if not exists session_expires_at timestamp with time zone;\n\ncreate index if not exists idx_coordinators_lookup on public.coordinators(year, branch);\n\nalter table public.coordinators enable row level security;\n\ndrop policy if exists "Allow all for coordinators" on public.coordinators;\ndrop policy if exists "Deny anon for coordinators" on public.coordinators;\ncreate policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);`;
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(sql);
-      showToast('📋 SQL for "coordinators" table copied to clipboard!', 'success');
-    }
+    void copyWithToast(sql, '📋 SQL for "coordinators" table copied to clipboard!', 'success');
   };
 
   // Test Google Drive Upload (Active Drive or a specific selected Drive slot)
@@ -1416,10 +1421,14 @@ export default function AdminPage() {
 
   // Copy Google Apps Script code to clipboard
   const handleCopyScriptCode = () => {
-    navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_TEMPLATE);
-    setCopiedScript(true);
-    showToast('Google Apps Script code copied to clipboard!', 'success');
-    setTimeout(() => setCopiedScript(false), 3000);
+    void copyWithToast(GOOGLE_APPS_SCRIPT_TEMPLATE, 'Google Apps Script code copied to clipboard!', 'success').then(
+      (ok) => {
+        if (ok) {
+          setCopiedScript(true);
+          setTimeout(() => setCopiedScript(false), 3000);
+        }
+      }
+    );
   };
 
   // 1. Available branches dynamically computed based on selected Year (7 approved branches)
@@ -2456,7 +2465,16 @@ export default function AdminPage() {
         openedCount += 1;
       }
     });
-    showToast(`Opened ${openedCount} selected file(s).`, openedCount > 0 ? 'success' : 'error');
+    if (openedCount === 0) {
+      showToast('Download popup was blocked by your browser. Please allow popups or download individually.', 'error');
+    } else if (openedCount < downloadable.length) {
+      showToast(
+        `Opened ${openedCount} of ${downloadable.length} file(s); your browser blocked extra popups.`,
+        'info'
+      );
+    } else {
+      showToast(`Opened ${openedCount} selected file(s).`, 'success');
+    }
   };
 
   const handleBulkDelete = () => {
@@ -2881,6 +2899,7 @@ export default function AdminPage() {
     };
 
     const handlePopState = () => {
+      hasPushedAdminOverlayRef.current = false;
       setShowProfileMenu(false);
       setIsMobileSidebarOpen(false);
       setPreviewMaterial(null);
@@ -2908,6 +2927,31 @@ export default function AdminPage() {
     showProfileMenu,
     isMobileSidebarOpen,
   ]);
+
+  const hasPushedAdminOverlayRef = useRef(false);
+  const anyAdminOverlayOpen = Boolean(
+    previewMaterial ||
+      deleteConfirm ||
+      isChangePasswordOpen ||
+      isAddCoordOpen ||
+      isAddDriveModalOpen ||
+      editingAdminSubject ||
+      editingMaterial ||
+      isMobileSidebarOpen
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (anyAdminOverlayOpen && !hasPushedAdminOverlayRef.current) {
+      window.history.pushState({ modal: 'admin-overlay' }, '');
+      hasPushedAdminOverlayRef.current = true;
+    } else if (!anyAdminOverlayOpen && hasPushedAdminOverlayRef.current) {
+      hasPushedAdminOverlayRef.current = false;
+      if (window.history.state?.modal === 'admin-overlay') {
+        window.history.back();
+      }
+    }
+  }, [anyAdminOverlayOpen]);
 
   if (!authChecked) {
     return (
@@ -3124,7 +3168,7 @@ export default function AdminPage() {
     <div className="h-[100dvh] max-h-[100dvh] w-full bg-[#f8fafc] text-slate-800 flex flex-col md:flex-row antialiased selection:bg-purple-100 overflow-hidden">
       
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
-      <div className="md:hidden bg-white border-b border-slate-100 px-4 py-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
+      <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <Link href="/" className="flex items-center space-x-2.5">
           <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
           <span className="text-lg font-black text-[#111827] tracking-tight">
@@ -3157,7 +3201,7 @@ export default function AdminPage() {
       {/* -------------------------------------------------------------------
           LEFT SIDEBAR (Collapsible Drawer on Mobile, Static Sidebar on Desktop)
          ------------------------------------------------------------------- */}
-      <aside className={`fixed inset-y-0 left-0 z-50 w-72 md:w-64 md:static bg-white border-r border-slate-100/90 flex flex-col justify-between shrink-0 p-5 md:py-6 md:px-5 space-y-6 shadow-xl md:shadow-none overflow-y-auto transition-transform duration-200 ease-out ${
+      <aside className={`fixed inset-y-0 left-0 z-50 w-72 md:w-64 md:static bg-white border-r border-slate-100/90 flex flex-col justify-between shrink-0 pt-[max(env(safe-area-inset-top),1.25rem)] pb-[max(env(safe-area-inset-bottom),1.25rem)] px-5 md:py-6 md:px-5 space-y-6 shadow-xl md:shadow-none overflow-y-auto transition-transform duration-200 ease-out ${
         isMobileSidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
       }`}>
         
@@ -3498,7 +3542,7 @@ export default function AdminPage() {
       {/* -------------------------------------------------------------------
           MAIN DASHBOARD BODY
          ------------------------------------------------------------------- */}
-      <main ref={adminMainRef} className="flex-1 p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto w-full overflow-y-auto">
+      <main ref={adminMainRef} className="flex-1 p-4 pb-[max(env(safe-area-inset-bottom),1.5rem)] sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto w-full overflow-y-auto">
         
         {/* Top Header Bar */}
         <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -3879,8 +3923,7 @@ export default function AdminPage() {
                     type="button"
                     onClick={() => {
                       const sql = `alter table public.admin_credentials add column if not exists material_counts jsonb;`;
-                      navigator.clipboard?.writeText(sql);
-                      showToast('📋 Counter Column SQL copied! Run it in Supabase SQL Editor.', 'success');
+                      void copyWithToast(sql, '📋 Counter Column SQL copied! Run it in Supabase SQL Editor.', 'success');
                     }}
                     className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 cursor-pointer"
                   >
@@ -6292,8 +6335,7 @@ create policy "Deny anon for coordinator_issues" on public.coordinator_issues fo
               if (target) handleDeleteSingleIssue(target);
             }}
             onCopySql={(sql) => {
-              navigator.clipboard?.writeText(sql);
-              showToast('Issues table SQL copied to clipboard!');
+              void copyWithToast(sql, 'Issues table SQL copied to clipboard!', 'success');
             }}
           />
         )}
@@ -6358,8 +6400,7 @@ create policy "Deny anon for student_issues" on public.student_issues for all to
               if (target) handleDeleteSingleStudentIssue(target);
             }}
             onCopySql={(sql) => {
-              navigator.clipboard?.writeText(sql);
-              showToast('Student issues table SQL copied to clipboard!');
+              void copyWithToast(sql, 'Student issues table SQL copied to clipboard!', 'success');
             }}
           />
         )}
@@ -6463,8 +6504,7 @@ create policy "Deny anon for coordinator_login_logs" on public.coordinator_login
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard?.writeText(LOGS_SQL);
-                        showToast('Login logs table SQL copied to clipboard!');
+                        void copyWithToast(LOGS_SQL, 'Login logs table SQL copied to clipboard!', 'success');
                       }}
                       className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
                     >
@@ -6599,8 +6639,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   <button
                     type="button"
                     onClick={() => {
-                      navigator.clipboard?.writeText(TALK_MESSAGES_SQL);
-                      showToast('📋 Talking Coordinator table SQL copied to clipboard!', 'success');
+                      void copyWithToast(TALK_MESSAGES_SQL, '📋 Talking Coordinator table SQL copied to clipboard!', 'success');
                     }}
                     className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
                   >
@@ -7493,8 +7532,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           MODAL: ADD NEW GOOGLE DRIVE (UNLIMITED EXPANSION WHEN STORAGE FULL)
          ================================================================= */}
       {isAddDriveModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-100 space-y-5 animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] px-4 bg-slate-900/50 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-150">
+          <div className="my-auto bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-100 space-y-5 animate-in zoom-in-95 duration-150 max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center space-x-3">
                 <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
@@ -7581,8 +7620,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard?.writeText(item.key);
-                          showToast(`Copied ${item.key}`, 'info');
+                          void copyWithToast(item.key, `Copied ${item.key}`, 'info');
                         }}
                         className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-bold text-[11px] shrink-0 cursor-pointer flex items-center space-x-1"
                       >
@@ -7686,8 +7724,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           MODAL: DELETE CONFIRMATION POPUP
          ================================================================= */}
       {deleteConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 space-y-4 animate-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 flex items-center justify-center pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] px-4 bg-slate-900/50 backdrop-blur-sm overflow-y-auto animate-in fade-in duration-150">
+          <div className="my-auto bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90dvh] overflow-y-auto animate-in zoom-in-95 duration-150">
             <div className="flex items-center space-x-3">
               <div className="w-11 h-11 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -7739,9 +7777,9 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           FLOATING TOAST
          ================================================================= */}
       {toast && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center space-x-2 px-4 py-3 rounded-2xl bg-slate-900 text-white text-xs font-bold shadow-xl border border-slate-800 animate-in slide-in-from-bottom-2 fade-in duration-200">
+        <div className="fixed bottom-[max(env(safe-area-inset-bottom),1.25rem)] left-4 right-4 sm:left-auto sm:right-6 sm:max-w-md z-[60] flex items-center space-x-2 px-4 py-3 rounded-2xl bg-slate-900 text-white text-xs font-bold shadow-xl border border-slate-800 animate-in slide-in-from-bottom-2 fade-in duration-200">
           <span
-            className={`w-2 h-2 rounded-full animate-pulse ${
+            className={`w-2 h-2 rounded-full animate-pulse shrink-0 ${
               toast.type === 'error'
                 ? 'bg-red-400'
                 : toast.type === 'info'
@@ -7749,7 +7787,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                 : 'bg-emerald-400'
             }`}
           />
-          <span>{toast.message}</span>
+          <span className="min-w-0 break-words">{toast.message}</span>
         </div>
       )}
 

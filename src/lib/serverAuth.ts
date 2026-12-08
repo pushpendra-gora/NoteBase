@@ -77,7 +77,16 @@ export function getClientIp(req: NextRequest): string {
   }
   const realIp = sanitizeIpCandidate(req.headers.get('x-real-ip'));
   if (realIp) return realIp;
-  return 'unknown';
+
+  // Derive a per-client fingerprint when upstream proxy IP headers are absent
+  // so distinct clients cannot share a single global 'unknown' lockout bucket.
+  const fpSource = [
+    req.headers.get('user-agent') || '',
+    req.headers.get('accept-language') || '',
+    req.headers.get('sec-ch-ua') || '',
+  ].join('|');
+  const fpHash = crypto.createHash('sha256').update(fpSource).digest('hex').slice(0, 12);
+  return `local-${fpHash}`;
 }
 
 export const LOGIN_MAX_FAILED_ATTEMPTS = 3;
@@ -276,9 +285,34 @@ export async function resetPersistentRateLimit(
   }
 }
 
+export async function isSingleUseTokenConsumedPersistent(
+  client: SupabaseClient | null,
+  jti: string
+): Promise<boolean> {
+  if (!jti) return true;
+  if (isSessionTokenRevoked(jti)) return true;
+  if (!client) return false;
+
+  try {
+    const { data, error } = await client
+      .from('auth_rate_limits')
+      .select('key')
+      .eq('key', `upload_jti:${jti}`)
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      // Fail closed if persistence verification errors out
+      return true;
+    }
+    return Boolean(data);
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Atomically marks a single-use uploadInitToken JTI as consumed across serverless instances.
- * Returns true if first use (allowed), false if already consumed (replay).
+ * Returns true if first use (allowed), false if already consumed (replay) or DB persistence fails.
  */
 export async function consumeSingleUseTokenPersistent(
   client: SupabaseClient | null,
@@ -307,19 +341,12 @@ export async function consumeSingleUseTokenPersistent(
       updated_at: new Date().toISOString(),
     });
     if (error) {
-      if (error.code === '23505' || (error.message || '').toLowerCase().includes('duplicate')) {
-        revokeSessionToken(jti, expEpochSec);
-        return false;
-      }
-      // Fall back to in-memory check if table unavailable
-      revokeSessionToken(jti, expEpochSec);
-      return true;
+      return false;
     }
     revokeSessionToken(jti, expEpochSec);
     return true;
   } catch {
-    revokeSessionToken(jti, expEpochSec);
-    return true;
+    return false;
   }
 }
 
@@ -333,7 +360,7 @@ export function isSafeCredentialInput(value: unknown, maxLen = 128): value is st
 export function isStrongPassword(value: unknown, minLen = 8, maxLen = 128): value is string {
   if (typeof value !== 'string') return false;
   if (value.includes('\0')) return false;
-  return value.length >= minLen && value.length <= maxLen;
+  return value.trim().length >= minLen && value.length <= maxLen;
 }
 
 export function timingSafeEqualString(a: string, b: string): boolean {

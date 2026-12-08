@@ -23,11 +23,14 @@ html, body {
   overscroll-behavior-x: none;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+}
+
+button, [role="button"], nav {
   -webkit-touch-callout: none;
   user-select: none;
 }
 
-input, textarea {
+input, textarea, pre, code, [data-selectable="true"] {
   user-select: text;
 }
 

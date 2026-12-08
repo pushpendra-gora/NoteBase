@@ -52,6 +52,7 @@ export function formatReleaseDate(isoDate?: string | null): string {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
+    timeZone: 'UTC',
   }).format(parsed);
 }
 
@@ -161,21 +162,24 @@ export async function getLatestApkRelease(): Promise<GitHubReleaseApkInfo> {
       if (studentAsset && safeStudentUrl) {
         const rawTag = (release.tag_name || release.name || localVersions.studentVersion).trim();
         const normalizedVersion = rawTag.startsWith('v') || rawTag.startsWith('V') ? rawTag : `v${rawTag}`;
-        const rawDate = release.published_at || studentAsset.updated_at || release.created_at || localStudentStat.mtimeIso;
+        const rawDate = release.published_at || studentAsset.updated_at || release.created_at || FALLBACK_RELEASE_DATE_ISO;
         const safeCoordUrl = isSafeGitHubDownloadUrl(coordAsset?.browser_download_url);
+        const fallbackCoordUrl = `https://github.com/${encodeURIComponent(GITHUB_OWNER)}/${encodeURIComponent(GITHUB_REPO)}/raw/main/NoteBase-Coordinator.apk`;
 
         return {
           appName: 'NoteBase',
           tagline: 'Handwritten Notes, PYQs & Lectures — Fast & Offline Ready',
           version: normalizedVersion,
           releaseDate: formatReleaseDate(rawDate),
-          fileSize: formatBytesCompact(studentAsset.size ?? localStudentStat.sizeBytes),
+          fileSize: formatBytesCompact(studentAsset.size ?? localStudentStat.sizeBytes ?? FALLBACK_STUDENT_SIZE_BYTES),
           downloadUrl: safeStudentUrl,
           assetName: studentAsset.name || 'NoteBase-Student.apk',
           sourceLabel: 'Official GitHub Release',
-          coordinatorDownloadUrl: safeCoordUrl || undefined,
-          coordinatorFileSize: safeCoordUrl ? formatBytesCompact(coordAsset?.size ?? localCoordStat.sizeBytes) : undefined,
-          coordinatorVersion: normalizedVersion,
+          coordinatorDownloadUrl: safeCoordUrl || fallbackCoordUrl,
+          coordinatorFileSize: safeCoordUrl
+            ? formatBytesCompact(coordAsset?.size ?? localCoordStat.sizeBytes ?? FALLBACK_COORDINATOR_SIZE_BYTES)
+            : formatBytesCompact(localCoordStat.sizeBytes ?? FALLBACK_COORDINATOR_SIZE_BYTES),
+          coordinatorVersion: safeCoordUrl ? localVersions.coordinatorVersion || normalizedVersion : localVersions.coordinatorVersion,
         };
       }
     }
@@ -187,7 +191,7 @@ export async function getLatestApkRelease(): Promise<GitHubReleaseApkInfo> {
     appName: 'NoteBase',
     tagline: 'Handwritten Notes, PYQs & Lectures — Fast & Offline Ready',
     version: localVersions.studentVersion,
-    releaseDate: formatReleaseDate(localStudentStat.mtimeIso || FALLBACK_RELEASE_DATE_ISO),
+    releaseDate: formatReleaseDate(FALLBACK_RELEASE_DATE_ISO),
     fileSize: formatBytesCompact(localStudentStat.sizeBytes ?? FALLBACK_STUDENT_SIZE_BYTES),
     downloadUrl: `https://github.com/${encodeURIComponent(GITHUB_OWNER)}/${encodeURIComponent(GITHUB_REPO)}/raw/main/NoteBase-Student.apk`,
     assetName: 'NoteBase-Student.apk',

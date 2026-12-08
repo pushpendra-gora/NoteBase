@@ -50,11 +50,32 @@ async function upgradeAdminPasswordHash(
 }
 
 async function getAdminRowFromDb(
-  client: NonNullable<ReturnType<typeof getSupabaseClient>>
-): Promise<{ id: string; password: string } | null> {
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  targetAdminId?: string
+): Promise<{ row: { id: string; password: string } | null; tableHasAnyRow: boolean }> {
+  if (targetAdminId) {
+    const { data: exactRow, error: exactErr } = await client
+      .from('admin_credentials')
+      .select('id, password')
+      .eq('id', targetAdminId)
+      .limit(1)
+      .maybeSingle();
+
+    if (exactErr) {
+      throw new Error('Database error reading admin credentials.');
+    }
+    if (exactRow?.id && exactRow?.password) {
+      return {
+        row: { id: String(exactRow.id).trim(), password: String(exactRow.password) },
+        tableHasAnyRow: true,
+      };
+    }
+  }
+
   const { data, error } = await client
     .from('admin_credentials')
     .select('id, password')
+    .order('id', { ascending: true })
     .limit(1);
 
   if (error) {
@@ -62,14 +83,17 @@ async function getAdminRowFromDb(
   }
 
   if (Array.isArray(data) && data.length > 0 && data[0]?.id && data[0]?.password) {
-    return { id: String(data[0].id).trim(), password: String(data[0].password) };
+    return {
+      row: targetAdminId ? null : { id: String(data[0].id).trim(), password: String(data[0].password) },
+      tableHasAnyRow: true,
+    };
   }
 
   // First-time bootstrap strictly when table is genuinely empty AND ADMIN_DEFAULT_PASSWORD (>= 8 chars) is explicitly set
   const defaultId = (process.env.ADMIN_DEFAULT_ID || 'admin').trim() || 'admin';
   const bootstrapPass = (process.env.ADMIN_DEFAULT_PASSWORD || '').trim();
   if (!isStrongPassword(bootstrapPass, 8)) {
-    return null;
+    return { row: null, tableHasAnyRow: false };
   }
 
   const hashedDefault = await hashPasswordAsync(bootstrapPass);
@@ -79,15 +103,19 @@ async function getAdminRowFromDb(
     updated_at: new Date().toISOString(),
   });
   if (seedErr) {
-    return null;
+    return { row: null, tableHasAnyRow: false };
   }
-  return { id: defaultId, password: hashedDefault };
+  const bootstrapped = { id: defaultId, password: hashedDefault };
+  return {
+    row: !targetAdminId || bootstrapped.id === targetAdminId ? bootstrapped : null,
+    tableHasAnyRow: true,
+  };
 }
 
-function setAdminSessionCookie(response: NextResponse, id: string, jti: string) {
+function setAdminSessionCookie(response: NextResponse, signedToken: string) {
   response.cookies.set({
     name: ADMIN_COOKIE_NAME,
-    value: createSignedSessionToken('admin', { id, jti }, ADMIN_SESSION_TTL_SECONDS),
+    value: signedToken,
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'lax',
@@ -143,20 +171,21 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const creds = await getAdminRowFromDb(client);
-      if (!creds) {
+      const { row: creds, tableHasAnyRow } = await getAdminRowFromDb(client, cleanId);
+      if (!tableHasAnyRow) {
         return NextResponse.json(
           { success: false, error: 'Admin account is not initialized in database.' },
           { status: 503 }
         );
       }
 
-      const isIdMatch = timingSafeEqualString(cleanId, creds.id);
-      const isPassMatch = isIdMatch
-        ? await verifyPasswordAsync(password, creds.password)
-        : (await verifyDummyPasswordAsync(), false);
+      const isIdMatch = Boolean(creds && timingSafeEqualString(cleanId, creds.id));
+      const isPassMatch =
+        isIdMatch && creds
+          ? await verifyPasswordAsync(password, creds.password)
+          : (await verifyDummyPasswordAsync(), false);
 
-      if (!isIdMatch || !isPassMatch) {
+      if (!isIdMatch || !isPassMatch || !creds) {
         const [ipAttempt, acctAttempt] = await Promise.all([
           recordPersistentFailedAttempt(client, ipKey),
           recordPersistentFailedAttempt(client, acctKey, 5),
@@ -188,6 +217,12 @@ export async function POST(req: NextRequest) {
       ]);
 
       const newSessionJti = crypto.randomBytes(16).toString('hex');
+      const signedAdminToken = createSignedSessionToken(
+        'admin',
+        { id: creds.id, jti: newSessionJti },
+        ADMIN_SESSION_TTL_SECONDS
+      );
+
       const { error: sessErr } = await client
         .from('admin_credentials')
         .update({ active_session_id: newSessionJti })
@@ -201,7 +236,7 @@ export async function POST(req: NextRequest) {
         success: true,
         adminId: creds.id,
       });
-      setAdminSessionCookie(response, creds.id, newSessionJti);
+      setAdminSessionCookie(response, signedAdminToken);
       return response;
     }
 
@@ -259,7 +294,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const creds = await getAdminRowFromDb(client);
+      const { row: creds } = await getAdminRowFromDb(client, session.id);
       if (!creds || creds.id !== session.id) {
         return NextResponse.json({ success: false, error: 'Admin account not found.' }, { status: 404 });
       }
@@ -308,6 +343,11 @@ export async function POST(req: NextRequest) {
       const hashedNewPassword = isPassChanging ? await hashPasswordAsync(rawNewPassword) : null;
       const nowIso = new Date().toISOString();
       const rotatedJti = crypto.randomBytes(16).toString('hex');
+      const signedRotatedToken = createSignedSessionToken(
+        'admin',
+        { id: targetId, jti: rotatedJti },
+        ADMIN_SESSION_TTL_SECONDS
+      );
 
       const updatePayload: Record<string, any> = {
         updated_at: nowIso,
@@ -353,7 +393,7 @@ export async function POST(req: NextRequest) {
         adminId: targetId,
         message: successMessage,
       });
-      setAdminSessionCookie(response, targetId, rotatedJti);
+      setAdminSessionCookie(response, signedRotatedToken);
       return response;
     }
 

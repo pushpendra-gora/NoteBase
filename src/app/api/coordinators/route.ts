@@ -11,6 +11,8 @@ import { isBranchMatch } from '@/lib/coordinatorService';
 
 export const dynamic = 'force-dynamic';
 
+const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
+
 /**
  * GET /api/coordinators
  * Fetches all coordinators directly from Supabase (Admin only, never exposes passwords)
@@ -108,6 +110,12 @@ export async function POST(req: NextRequest) {
 
     const cleanName = name.trim();
     const cleanYear = year.trim();
+    if (!ALLOWED_YEARS.has(cleanYear)) {
+      return NextResponse.json(
+        { success: false, error: 'Please select a valid academic year (1st Year - 4th Year).' },
+        { status: 400 }
+      );
+    }
     const cleanBranch = branch.trim();
     const cleanInitials =
       (typeof initials === 'string' && initials.trim()) ||
@@ -273,7 +281,16 @@ export async function PUT(req: NextRequest) {
     const updatePayload: any = {};
     if (typeof name === 'string' && name.trim()) updatePayload.name = name.trim();
     if (typeof branch === 'string' && branch.trim()) updatePayload.branch = branch.trim();
-    if (typeof year === 'string' && year.trim()) updatePayload.year = year.trim();
+    if (typeof year === 'string' && year.trim()) {
+      const cleanYear = year.trim();
+      if (!ALLOWED_YEARS.has(cleanYear)) {
+        return NextResponse.json(
+          { success: false, error: 'Please select a valid academic year (1st Year - 4th Year).' },
+          { status: 400 }
+        );
+      }
+      updatePayload.year = cleanYear;
+    }
     if (typeof password === 'string' && password.length > 0) {
       if (!isStrongPassword(password, 8)) {
         return NextResponse.json(
@@ -285,6 +302,13 @@ export async function PUT(req: NextRequest) {
     }
     if (typeof initials === 'string' && initials.trim()) updatePayload.initials = initials.trim();
     if (status === 'Active' || status === 'Inactive') updatePayload.status = status;
+
+    if (Object.keys(updatePayload).length === 0) {
+      return NextResponse.json(
+        { success: false, error: 'No valid coordinator fields provided to update.' },
+        { status: 400 }
+      );
+    }
 
     const shouldRevokeSession = Boolean(
       updatePayload.password ||

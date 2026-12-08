@@ -297,10 +297,19 @@ export async function POST(req: NextRequest) {
         : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     // Check BOTH tables for ID collision and Coordinator Drive ID cross-tenant reuse
-    const [{ data: existingDoc }, { data: otherTableCollision }] = await Promise.all([
+    const [existingRes, otherRes] = await Promise.all([
       client.from(targetTable).select('id, year, branch, created_at').eq('id', targetId).limit(1).maybeSingle(),
       client.from(otherTable).select('id').eq('id', targetId).limit(1).maybeSingle(),
     ]);
+    if (existingRes.error || otherRes.error) {
+      console.error('Documents POST lookup error:', existingRes.error || otherRes.error);
+      return NextResponse.json(
+        { success: false, error: 'Failed to verify existing document state.' },
+        { status: 500 }
+      );
+    }
+    const existingDoc = existingRes.data;
+    const otherTableCollision = otherRes.data;
 
     if (otherTableCollision) {
       return NextResponse.json(
@@ -726,7 +735,7 @@ export async function DELETE(req: NextRequest) {
     if (canTrashDriveFile && !adminSession && coordSession && fileRefToDelete) {
       const targetDriveId = extractGoogleDriveFileId(fileRefToDelete);
       if (targetDriveId) {
-        const [remNotes, remPyqs] = await Promise.all([
+        const [remNotes, remPyqs, remLectures] = await Promise.all([
           client
             .from('notes')
             .select('id, file_url, file_path')
@@ -735,14 +744,30 @@ export async function DELETE(req: NextRequest) {
             .from('pyqs')
             .select('id, file_url, file_path')
             .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
+          client
+            .from('lectures')
+            .select('id, link')
+            .ilike('link', `%${targetDriveId}%`),
         ]);
-        const stillReferencedElsewhere = [...(remNotes.data || []), ...(remPyqs.data || [])].some(
-          (r: any) =>
-            extractGoogleDriveFileId(r.file_url) === targetDriveId ||
-            extractGoogleDriveFileId(r.file_path) === targetDriveId
-        );
-        if (stillReferencedElsewhere) {
+        if (remNotes.error || remPyqs.error || remLectures.error) {
+          console.error(
+            'Documents DELETE reference lookup error:',
+            remNotes.error || remPyqs.error || remLectures.error
+          );
           canTrashDriveFile = false;
+        } else {
+          const stillReferencedElsewhere =
+            [...(remNotes.data || []), ...(remPyqs.data || [])].some(
+              (r: any) =>
+                extractGoogleDriveFileId(r.file_url) === targetDriveId ||
+                extractGoogleDriveFileId(r.file_path) === targetDriveId
+            ) ||
+            (remLectures.data || []).some(
+              (r: any) => extractGoogleDriveFileId(r.link) === targetDriveId
+            );
+          if (stillReferencedElsewhere) {
+            canTrashDriveFile = false;
+          }
         }
       }
     }
