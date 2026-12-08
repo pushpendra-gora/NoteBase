@@ -578,10 +578,22 @@ function ResultsContent() {
     return <LayoutGrid className={cls} />;
   };
 
-  // Selected subject filter: defaults to the 1st subject, with localStorage persistence across back navigation
+  // Selected subject filter: defaults to None (''), loading materials lazily only when student picks a subject
   const [selectedSubject, setSelectedSubject] = useState<string>('');
 
   const handleSelectSubject = (subjTitle: string) => {
+    if (!subjTitle) {
+      setSelectedSubject('');
+      setIsLoadingLectures(false);
+      setIsLoadingSubjectDocs(false);
+      if (year && branch && semester) {
+        try {
+          localStorage.removeItem(`notebase_active_subj_${year}_${branch}_${semester}`);
+        } catch {}
+      }
+      return;
+    }
+
     setSelectedSubject(subjTitle);
     if (year && branch && semester && type) {
       if (type === 'Lectures') {
@@ -606,37 +618,13 @@ function ResultsContent() {
     }
   };
 
-  // Active selected subject (defaults to 1st subject, or 1st subject with cached files when offline in app)
+  // Active selected subject: '' means None (default after every filter search until student picks a subject)
   const activeSubject = useMemo(() => {
     if (selectedSubject && subjectsList.some((s) => s.title === selectedSubject)) {
       return selectedSubject;
     }
-    if (isOffline && isAndroidApp && type !== 'Lectures') {
-      const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
-      const firstOfflineSubj = subjectsList.find((s) =>
-        allSavedOfflineDocs.some(
-          (d) =>
-            d.year === year &&
-            d.branch === branch &&
-            d.semester === semester &&
-            d.type === targetType &&
-            d.subject === s.title
-        )
-      );
-      if (firstOfflineSubj) return firstOfflineSubj.title;
-    }
-    return subjectsList[0]?.title || '';
-  }, [
-    selectedSubject,
-    subjectsList,
-    isOffline,
-    isAndroidApp,
-    type,
-    allSavedOfflineDocs,
-    year,
-    branch,
-    semester,
-  ]);
+    return '';
+  }, [selectedSubject, subjectsList]);
 
   const activeSubjectRef = useRef<string>(activeSubject);
   activeSubjectRef.current = activeSubject;
@@ -1289,6 +1277,19 @@ function ResultsContent() {
                 style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
                 className="-mx-3.5 px-3.5 sm:mx-0 sm:px-0.5 flex flex-nowrap items-center gap-2 sm:gap-2.5 overflow-x-auto py-1 scroll-smooth [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
               >
+                <button
+                  type="button"
+                  onClick={() => handleSelectSubject('')}
+                  className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-full text-xs sm:text-[13px] font-semibold transition-all border inline-flex items-center space-x-2 cursor-pointer active:scale-[0.98] ${
+                    !activeSubject
+                      ? 'bg-[#0B0D12] text-white border-[#0B0D12] shadow-[0_6px_16px_rgba(11,13,18,0.22)]'
+                      : 'bg-white/95 hover:bg-white text-slate-800 border-white hover:border-slate-200 shadow-[0_2px_10px_rgba(15,23,42,0.05)]'
+                  }`}
+                >
+                  <LayoutGrid className={`w-3.5 h-3.5 shrink-0 ${!activeSubject ? 'text-white' : 'text-slate-700'}`} />
+                  <span>None</span>
+                </button>
+
                 {subjectsList.map((subj) => {
                   const isSelected = activeSubject === subj.title;
 
@@ -1358,6 +1359,19 @@ function ResultsContent() {
             </h4>
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
               Materials will appear here as soon as the coordinator adds subjects and uploads verified lecture notes, PYQs, or videos.
+            </p>
+          </div>
+        ) : !activeSubject ? (
+          <div className="bg-white rounded-3xl border border-slate-100 p-10 sm:p-14 text-center shadow-sm space-y-3">
+            <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-900 flex items-center justify-center mx-auto">
+              <BookOpen className="w-6 h-6 stroke-[2]" />
+            </div>
+            <h4 className="text-base sm:text-lg font-extrabold text-slate-900">
+              Select a subject above
+            </h4>
+            <p className="text-xs sm:text-sm text-slate-500 max-w-sm mx-auto">
+              Tap any subject above to load its{' '}
+              {type === 'Lectures' ? 'video lectures' : type === 'PYQ' ? 'PYQ papers' : 'study notes & PDFs'}.
             </p>
           </div>
         ) : isLectures ? (
