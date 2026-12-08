@@ -732,11 +732,12 @@ public class PdfCacheManager {
 
         try {
             downloadExecutor.execute(() -> {
-                File tempDl = new File(cacheDir, "dl_" + System.currentTimeMillis() + ".tmp");
+                File tempDl = null;
                 HttpURLConnection conn = null;
                 boolean ok = false;
                 String savedName = sanitizeDownloadFilename(desiredFileName, mimeType);
                 try {
+                    tempDl = File.createTempFile("dl_", ".tmp", cacheDir);
                     String currentUrl = resolvedUrl;
                     for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
                         if (!isAllowedDownloadSourceUrl(currentUrl)) break;
@@ -832,17 +833,29 @@ public class PdfCacheManager {
                                         || lowerHtml.contains("file you have requested does not exist")
                                         || lowerHtml.contains("google drive - ")
                                         || lowerHtml.contains("drive.usercontent.google.com/download");
+                                String headerLower = headerFileName != null ? headerFileName.toLowerCase(Locale.US) : "";
                                 String desiredLower = effectiveDesiredName != null ? effectiveDesiredName.toLowerCase(Locale.US) : "";
                                 String origMimeLower = mimeType != null ? mimeType.toLowerCase(Locale.US) : "";
-                                boolean hasExplicitNonHtmlExt = !isPlaceholderDesiredName
-                                        && (desiredLower.endsWith(".pdf")
-                                        || desiredLower.endsWith(".png")
-                                        || desiredLower.endsWith(".jpg")
-                                        || desiredLower.endsWith(".jpeg")
-                                        || desiredLower.endsWith(".webp")
-                                        || desiredLower.endsWith(".gif"));
-                                boolean expectsNonHtml = (!origMimeLower.isEmpty() && !origMimeLower.contains("html") && !origMimeLower.equals("application/octet-stream"))
-                                        || hasExplicitNonHtmlExt;
+                                boolean headerExplicitHtml = headerLower.endsWith(".html") || headerLower.endsWith(".htm");
+                                boolean headerExplicitNonHtml = !headerExplicitHtml && (
+                                        headerLower.endsWith(".pdf")
+                                                || headerLower.endsWith(".png")
+                                                || headerLower.endsWith(".jpg")
+                                                || headerLower.endsWith(".jpeg")
+                                                || headerLower.endsWith(".webp")
+                                                || headerLower.endsWith(".gif")
+                                );
+                                boolean expectsImage = origMimeLower.startsWith("image/")
+                                        || (!isPlaceholderDesiredName && (
+                                                desiredLower.endsWith(".png")
+                                                || desiredLower.endsWith(".jpg")
+                                                || desiredLower.endsWith(".jpeg")
+                                                || desiredLower.endsWith(".webp")
+                                                || desiredLower.endsWith(".gif")
+                                        ));
+                                // Web callers default extensionless titles to .pdf / application/pdf when Drive serves HTML notes;
+                                // abort only if it's a Drive error/interstitial OR Drive's own Content-Disposition / image expectation contradicts HTML.
+                                boolean expectsNonHtml = headerExplicitNonHtml || expectsImage;
                                 if (isDriveInterstitial || expectsNonHtml) {
                                     break;
                                 }
@@ -908,7 +921,7 @@ public class PdfCacheManager {
                 } catch (Exception ignored) {
                 } finally {
                     if (conn != null) conn.disconnect();
-                    if (tempDl.exists()) {
+                    if (tempDl != null && tempDl.exists()) {
                         //noinspection ResultOfMethodCallIgnored
                         tempDl.delete();
                     }
@@ -1065,12 +1078,12 @@ public class PdfCacheManager {
     }
 
     public static String sanitizeDownloadFilename(String rawName, String mimeType) {
-        String name = (rawName == null || rawName.trim().isEmpty()) ? "NoteBase_Document.pdf" : rawName.trim();
+        String name = (rawName == null || rawName.trim().isEmpty()) ? "NoteBase_Document" : rawName.trim();
         name = name.replaceAll("[\\x00-\\x1F\\x7F]", "");
         name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
         name = name.replaceFirst("^\\.+", "");
         if (name.trim().isEmpty()) {
-            name = "NoteBase_Document.pdf";
+            name = "NoteBase_Document";
         }
         if (name.length() > 120) {
             int dot = name.lastIndexOf('.');

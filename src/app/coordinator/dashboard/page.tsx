@@ -90,6 +90,7 @@ import {
   getFileExtension,
   isPdfFile,
   resolveDocumentFilename,
+  validateFileMetadataOnly,
   validateUploadFileClient,
 } from '../../../lib/fileValidation';
 import { extractPdfPageCount, formatFileSize } from '../../../lib/pdfMetadata';
@@ -135,8 +136,19 @@ function DashboardContent() {
 
   const performCoordinatorLogout = useCallback(
     async (timedOut = false) => {
+      skipNextCoordHistoryBackRef.current = true;
+      setIsMobileSidebarOpen(false);
+      setShowUserMenu(false);
+      setShowStorageModal(false);
+      setShowChangePasswordModal(false);
+      setEditingSubject(null);
+      setEditingLecture(null);
+      setPreviewFile(null);
+      setEditingFile(null);
+      setDeleteConfirm(null);
       setVerifiedSession(null);
       setAuthChecked(false);
+      await popCoordOverlayBeforeLeave();
       try {
         await fetch('/api/coordinator/auth', { method: 'DELETE', cache: 'no-store' });
       } catch {}
@@ -654,6 +666,8 @@ function DashboardContent() {
 
   // Handle mobile native back button / gestures to close open modals & drawer smoothly
   const hasPushedCoordOverlayRef = useRef(false);
+  const skipNextCoordHistoryBackRef = useRef(false);
+  const ignoreNextCoordPopCountRef = useRef(0);
   const anyCoordOverlayOpen = Boolean(
     previewFile ||
       deleteConfirm ||
@@ -662,17 +676,66 @@ function DashboardContent() {
       editingLecture ||
       editingFile ||
       showStorageModal ||
+      showUserMenu ||
       isMobileSidebarOpen
   );
+  const anyCoordOverlayOpenRef = useRef(anyCoordOverlayOpen);
+  anyCoordOverlayOpenRef.current = anyCoordOverlayOpen;
+
+  const popCoordOverlayBeforeLeave = (): Promise<void> => {
+    if (
+      typeof window === 'undefined' ||
+      !hasPushedCoordOverlayRef.current ||
+      window.history.state?.modal !== 'coord-overlay'
+    ) {
+      hasPushedCoordOverlayRef.current = false;
+      return Promise.resolve();
+    }
+    hasPushedCoordOverlayRef.current = false;
+    ignoreNextCoordPopCountRef.current += 1;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('popstate', onPop);
+        resolve();
+      };
+      const onPop = () => done();
+      window.addEventListener('popstate', onPop, { once: true });
+      setTimeout(done, 150);
+      window.history.back();
+    });
+  };
+
+  const handleCoordHomeLinkClick = (e: React.MouseEvent) => {
+    skipNextCoordHistoryBackRef.current = true;
+    setIsMobileSidebarOpen(false);
+    setShowUserMenu(false);
+    if (
+      typeof window !== 'undefined' &&
+      hasPushedCoordOverlayRef.current &&
+      window.history.state?.modal === 'coord-overlay'
+    ) {
+      e.preventDefault();
+      popCoordOverlayBeforeLeave().then(() => router.push('/'));
+    }
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (anyCoordOverlayOpen && !hasPushedCoordOverlayRef.current) {
-      window.history.pushState({ modal: 'coord-overlay' }, '');
+      skipNextCoordHistoryBackRef.current = false;
+      if (window.history.state?.modal !== 'coord-overlay') {
+        window.history.pushState({ modal: 'coord-overlay' }, '');
+      }
       hasPushedCoordOverlayRef.current = true;
     } else if (!anyCoordOverlayOpen && hasPushedCoordOverlayRef.current) {
       hasPushedCoordOverlayRef.current = false;
-      if (window.history.state?.modal === 'coord-overlay') {
+      const shouldSkipBack = skipNextCoordHistoryBackRef.current;
+      skipNextCoordHistoryBackRef.current = false;
+      if (!shouldSkipBack && window.history.state?.modal === 'coord-overlay') {
+        ignoreNextCoordPopCountRef.current += 1;
         window.history.back();
       }
     }
@@ -680,6 +743,14 @@ function DashboardContent() {
 
   useEffect(() => {
     const handlePopState = () => {
+      if (ignoreNextCoordPopCountRef.current > 0) {
+        ignoreNextCoordPopCountRef.current -= 1;
+        if (anyCoordOverlayOpenRef.current && window.history.state?.modal !== 'coord-overlay') {
+          window.history.pushState({ modal: 'coord-overlay' }, '');
+          hasPushedCoordOverlayRef.current = true;
+        }
+        return;
+      }
       hasPushedCoordOverlayRef.current = false;
       setIsMobileSidebarOpen(false);
       setShowUserMenu(false);
@@ -1200,11 +1271,19 @@ function DashboardContent() {
 
     // REGULAR CASE: NOTES OR PYQS
     const finalType: 'Notes' | 'PYQ' = uploadType === 'PYQ' ? 'PYQ' : 'Notes';
-    const selectedExt = selectedFileObj ? getFileExtension(selectedFileObj.name) : '';
-    const isNonPdfUpload = Boolean(selectedExt && selectedExt !== 'pdf');
+    const fileMeta = selectedFileObj
+      ? validateFileMetadataOnly(selectedFileObj.name, selectedFileObj.type, selectedFileObj.size)
+      : null;
+    const rawExt = selectedFileObj ? getFileExtension(selectedFileObj.name) : '';
+    const resolvedExt = (fileMeta?.extension || rawExt || '').toLowerCase();
+    const isNonPdfUpload = Boolean(resolvedExt && resolvedExt !== 'pdf');
+    const sourceHintName =
+      selectedFileObj && resolvedExt && (!rawExt || rawExt !== resolvedExt)
+        ? `${selectedFileObj.name}.${resolvedExt}`
+        : selectedFileObj?.name;
     const finalDisplayName =
-      isNonPdfUpload && selectedFileObj
-        ? resolveDocumentFilename(cleanTitle, selectedFileObj.name)
+      isNonPdfUpload && sourceHintName
+        ? resolveDocumentFilename(cleanTitle, sourceHintName)
         : cleanTitle;
     const finalOwner = uploadOwner.trim() || 'Department Faculty';
 
@@ -1833,7 +1912,11 @@ function DashboardContent() {
 
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
-        <Link href="/" className="flex items-center space-x-2.5">
+        <Link
+          href="/"
+          onClick={handleCoordHomeLinkClick}
+          className="flex items-center space-x-2.5"
+        >
           <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
           <span className="text-lg font-extrabold tracking-tight text-[#111827]">
             Note<span className="text-[#111827]">Base</span>
@@ -1870,7 +1953,11 @@ function DashboardContent() {
         <div className="space-y-8">
           {/* Top Logo + Mobile Close Button */}
           <div className="flex items-center justify-between">
-            <Link href="/" className="flex items-center space-x-3 group">
+            <Link
+              href="/"
+              onClick={handleCoordHomeLinkClick}
+              className="flex items-center space-x-3 group"
+            >
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
                   src="/logo.png?v=4" 

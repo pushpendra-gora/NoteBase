@@ -3,8 +3,8 @@ import { getSupabaseClient } from '@/lib/supabase';
 import {
   consumeSingleUseTokenPersistent,
   createSignedSessionToken,
-  isSingleUseTokenConsumedPersistent,
   isValidGoogleScriptUrl,
+  releaseSingleUseTokenPersistent,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -87,9 +87,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const targetScriptUrl = selectedDrive?.webhookUrl || (adminSession ? scriptUrl : undefined);
-    const targetFolderId =
-      (adminSession && folderId ? String(folderId).trim() : undefined) || selectedDrive?.folderId;
+    const customScriptUrl = typeof scriptUrl === 'string' ? scriptUrl.trim() : '';
+    const targetScriptUrl = selectedDrive?.webhookUrl || (adminSession ? customScriptUrl : undefined);
+    const customFolderId = typeof folderId === 'string' ? folderId.trim() : '';
+    const targetFolderId = (adminSession && customFolderId ? customFolderId : undefined) || selectedDrive?.folderId;
 
     if (!targetScriptUrl) {
       return NextResponse.json(
@@ -383,15 +384,18 @@ export async function POST(req: NextRequest) {
             { status: 403 }
           );
         }
-        if (initPayload.jti) {
-          const alreadyUsed = await isSingleUseTokenConsumedPersistent(client, initPayload.jti);
-          if (alreadyUsed) {
-            return NextResponse.json(
-              { success: false, error: 'Upload session token has already been used.' },
-              { status: 403 }
-            );
-          }
+      }
+
+      let acquiredInitJti = false;
+      if (!adminSession && coordSession && initPayload?.jti) {
+        const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
+        if (!jtiFresh) {
+          return NextResponse.json(
+            { success: false, error: 'Upload session token has already been used.' },
+            { status: 403 }
+          );
         }
+        acquiredInitJti = true;
       }
 
       // Server-side magic byte & content inspection (up to 5 MB full scan for HTML files, 4 KB header check for PDF/Images)
@@ -415,17 +419,28 @@ export async function POST(req: NextRequest) {
       }
 
       const inspectMaxEnd = isHtmlUpload ? 5 * 1024 * 1024 - 1 : 4095;
-      const driveHeadRes = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
-        {
-          headers: {
-            Authorization: `Bearer ${metaTokenJson.accessToken}`,
-            Range: `bytes=0-${inspectMaxEnd}`,
-          },
-          signal: AbortSignal.timeout(15_000),
+      let driveHeadRes: Response;
+      try {
+        driveHeadRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
+          {
+            headers: {
+              Authorization: `Bearer ${metaTokenJson.accessToken}`,
+              Range: `bytes=0-${inspectMaxEnd}`,
+            },
+            signal: AbortSignal.timeout(15_000),
+          }
+        );
+      } catch (headErr) {
+        if (acquiredInitJti && initPayload?.jti) {
+          await releaseSingleUseTokenPersistent(client, initPayload.jti);
         }
-      );
+        throw headErr;
+      }
       if (!driveHeadRes.ok) {
+        if (acquiredInitJti && initPayload?.jti) {
+          await releaseSingleUseTokenPersistent(client, initPayload.jti);
+        }
         return NextResponse.json(
           { success: false, error: 'Unable to inspect uploaded file content on Google Drive.' },
           { status: 502 }
@@ -457,18 +472,37 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const finRes = await fetch(targetScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'finalizeFile',
-          fileId: cleanFileId,
-        }),
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12_000),
-      });
-      const finText = await finRes.text();
+      const deleteOrphanDriveFile = async () => {
+        await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${metaTokenJson.accessToken}` },
+            signal: AbortSignal.timeout(8_000),
+          }
+        ).catch(() => null);
+      };
+
+      let finRes: Response;
+      let finText = '';
+      try {
+        finRes = await fetch(targetScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'finalizeFile',
+            fileId: cleanFileId,
+          }),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(12_000),
+        });
+        finText = await finRes.text();
+      } catch (finErr) {
+        await deleteOrphanDriveFile();
+        throw finErr;
+      }
       if (isGoogleLoginHtml(finText)) {
+        await deleteOrphanDriveFile();
         return NextResponse.json(
           {
             success: false,
@@ -485,6 +519,7 @@ export async function POST(req: NextRequest) {
       } catch {}
 
       if (!finRes.ok || !finJson || finJson.success !== true) {
+        await deleteOrphanDriveFile();
         return NextResponse.json(
           {
             success: false,
@@ -492,16 +527,6 @@ export async function POST(req: NextRequest) {
           },
           { status: 502 }
         );
-      }
-
-      if (!adminSession && coordSession && initPayload?.jti) {
-        const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
-        if (!jtiFresh) {
-          return NextResponse.json(
-            { success: false, error: 'Upload session token has already been used.' },
-            { status: 403 }
-          );
-        }
       }
 
       const rollbackToken =
@@ -585,7 +610,14 @@ export async function DELETE(req: NextRequest) {
       );
     }
     const { fileUrl, filePath, fileId, scriptUrl, rollbackToken } = parsed.body;
-    const candidate = fileUrl || filePath || (fileId ? `gdrive://${fileId}` : '');
+    const candidate =
+      typeof fileUrl === 'string' && fileUrl.trim()
+        ? fileUrl
+        : typeof filePath === 'string' && filePath.trim()
+          ? filePath
+          : typeof fileId === 'string' && fileId.trim()
+            ? `gdrive://${fileId.trim()}`
+            : '';
     const client = getSupabaseClient();
 
     if (!adminSession && coordSession) {

@@ -350,6 +350,24 @@ export async function consumeSingleUseTokenPersistent(
   }
 }
 
+/**
+ * Releases a previously reserved single-use token JTI when a transient error occurs
+ * before any irreversible finalize side effect takes place.
+ */
+export async function releaseSingleUseTokenPersistent(
+  client: SupabaseClient | null,
+  jti: string
+): Promise<void> {
+  if (!jti) return;
+  revokedSessionTokens.delete(jti);
+  if (!client) return;
+  try {
+    await client.from('auth_rate_limits').delete().eq('key', `upload_jti:${jti}`);
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
 export function isSafeCredentialInput(value: unknown, maxLen = 128): value is string {
   if (typeof value !== 'string') return false;
   if (value.includes('\0')) return false;

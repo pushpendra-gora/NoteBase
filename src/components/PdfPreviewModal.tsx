@@ -12,10 +12,12 @@ import {
 import { detectPreviewFileCategory } from '../lib/fileValidation';
 import {
   getOfflineFileBlob,
+  isAndroidBridgeReady,
   isAndroidStudentApp,
   isDeviceOffline,
   markDocAsCachedOffline,
   saveOfflineFileBlob,
+  waitForAndroidBridgeReady,
 } from '../lib/offlineCache';
 
 export interface PdfPreviewDoc {
@@ -310,14 +312,16 @@ export default function PdfPreviewModal({
       }
     };
 
-    const fetchViaAndroidDirectDrive = (
+    const fetchViaAndroidDirectDrive = async (
       targetUrl: string
     ): Promise<{ blob: Blob; mimeType: string } | null> => {
+      const readyBridge = isAndroidBridgeReady()
+        ? bridge
+        : await waitForAndroidBridgeReady(1800);
+      if (cancelled || !readyBridge?.fetchDirectDriveBase64 || !targetUrl) {
+        return null;
+      }
       return new Promise((resolve) => {
-        if (!bridge?.fetchDirectDriveBase64 || !targetUrl) {
-          resolve(null);
-          return;
-        }
         const requestId = `drv_${doc.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const readyMap = ((window as any).__directDriveReady ||= {});
         const errMap = ((window as any).__directDriveError ||= {});
@@ -372,7 +376,7 @@ export default function PdfPreviewModal({
         }
 
         try {
-          bridge.fetchDirectDriveBase64(requestId, targetUrl);
+          (getAndroidBridge() || bridge)?.fetchDirectDriveBase64?.(requestId, targetUrl);
         } catch {
           teardown(null);
         }
@@ -491,36 +495,51 @@ export default function PdfPreviewModal({
       return cleanupEffect;
     }
 
-    const isLectureVideo =
-      doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawUrl));
+    let cleanupNativeListeners: (() => void) | null = null;
+    const initPdfEffect = async () => {
+      const activeBridge = isApp && !isAndroidBridgeReady()
+        ? await waitForAndroidBridgeReady(1800)
+        : bridge;
+      if (cancelled) return;
 
-    if (isLectureVideo || !bridge || !bridge.openNativePdf || !rawUrl) {
-      setUseWebPdfFallback(true);
-      const allowedHosts = isLectureVideo ? TRUSTED_LECTURE_EMBED_HOSTS : TRUSTED_DOCUMENT_EMBED_HOSTS;
-      const candidateEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path);
-      const trustedEmbedUrl = normalizeTrustedEmbedUrl(candidateEmbedUrl, allowedHosts);
-      setIsIframeLoading(Boolean(trustedEmbedUrl));
+      const isLectureVideo =
+        doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawUrl));
 
-      if (isLectureVideo || !isApp) {
-        if (offlineNow && rawUrl) {
-          setIsIframeLoading(false);
-          setPreviewError('You are currently offline. Please reconnect to view this material.');
-        } else if (rawUrl && !trustedEmbedUrl) {
-          setIsIframeLoading(false);
-          setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+      if (isLectureVideo || !activeBridge || !activeBridge.openNativePdf || !rawUrl) {
+        setUseWebPdfFallback(true);
+        const allowedHosts = isLectureVideo ? TRUSTED_LECTURE_EMBED_HOSTS : TRUSTED_DOCUMENT_EMBED_HOSTS;
+        const candidateEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path);
+        const trustedEmbedUrl = normalizeTrustedEmbedUrl(candidateEmbedUrl, allowedHosts);
+        setIsIframeLoading(Boolean(trustedEmbedUrl));
+
+        if (isLectureVideo || !isApp) {
+          if (offlineNow && rawUrl) {
+            setIsIframeLoading(false);
+            setPreviewError('You are currently offline. Please reconnect to view this material.');
+          } else if (rawUrl && !trustedEmbedUrl) {
+            setIsIframeLoading(false);
+            setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+          }
+          return;
         }
-        return cleanupEffect;
-      }
 
-      (async () => {
         const cached = await getOfflineFileBlob(doc.id);
         if (cancelled) return;
         if (cached) {
-          activeObjectUrl = URL.createObjectURL(cached.blob);
-          setOfflineBlobUrl(activeObjectUrl);
-          setIsIframeLoading(false);
           markDocAsCachedOffline(doc.id);
-          onWebLoadedRef.current?.(doc.id, true);
+          // Android WebView cannot render blob: PDFs inline in <iframe>; only allow fallback embed when online
+          if (offlineNow) {
+            setIsIframeLoading(false);
+            setPreviewError(
+              'Offline PDF fallback requires an updated Student App native viewer. Please reconnect to open this file.'
+            );
+            return;
+          }
+          if (!trustedEmbedUrl) {
+            setIsIframeLoading(false);
+            setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+            return;
+          }
           return;
         }
         if (offlineNow) {
@@ -530,8 +549,12 @@ export default function PdfPreviewModal({
           );
           return;
         }
+        if (!trustedEmbedUrl && rawUrl) {
+          setIsIframeLoading(false);
+          setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+        }
         // Fallback offline PDF cache inside app via direct Google Drive download (zero Vercel traffic)
-        if (rawUrl && bridge?.fetchDirectDriveBase64) {
+        if (rawUrl && activeBridge?.fetchDirectDriveBase64) {
           const direct = await fetchViaAndroidDirectDrive(rawUrl);
           if (direct && !cancelled && direct.blob.size > 0) {
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
@@ -541,104 +564,114 @@ export default function PdfPreviewModal({
             }
           }
         }
-      })();
+        return;
+      }
 
-      return cleanupEffect;
-    }
+      setUseWebPdfFallback(false);
+      let alreadyOnDisk = false;
+      try {
+        alreadyOnDisk = activeBridge.isPdfCachedOnDisk ? Boolean(activeBridge.isPdfCachedOnDisk(doc.id)) : false;
+      } catch {}
+      setIsIframeLoading(!alreadyOnDisk);
 
-    setUseWebPdfFallback(false);
-    const alreadyOnDisk = bridge.isPdfCachedOnDisk ? bridge.isPdfCachedOnDisk(doc.id) : false;
-    setIsIframeLoading(!alreadyOnDisk);
+      const computeRatios = () => {
+        const el = pdfContainerRef.current;
+        const vw = window.innerWidth || 1;
+        const vh = window.innerHeight || 1;
+        if (!el) return { left: 0.03, top: 0.14, width: 0.94, height: 0.8 };
+        const r = el.getBoundingClientRect();
+        return {
+          left: Math.max(0, r.left / vw),
+          top: Math.max(0, r.top / vh),
+          width: Math.max(0.05, r.width / vw),
+          height: Math.max(0.05, r.height / vh),
+        };
+      };
 
-    const computeRatios = () => {
-      const el = pdfContainerRef.current;
-      const vw = window.innerWidth || 1;
-      const vh = window.innerHeight || 1;
-      if (!el) return { left: 0.03, top: 0.14, width: 0.94, height: 0.8 };
-      const r = el.getBoundingClientRect();
-      return {
-        left: Math.max(0, r.left / vw),
-        top: Math.max(0, r.top / vh),
-        width: Math.max(0.05, r.width / vw),
-        height: Math.max(0.05, r.height / vh),
+      (window as any).onNativePdfProgress = (docId: string, pct: number) => {
+        if (docId === doc.id) {
+          setNativePdfProgress(Math.max(0, Math.min(100, pct)));
+        }
+      };
+
+      (window as any).onNativePdfReady = (
+        docId: string,
+        fromCache?: boolean,
+        pageCount?: number,
+        fileSizeBytes?: number
+      ) => {
+        if (docId !== doc.id) return;
+        setIsIframeLoading(false);
+        setUseWebPdfFallback(false);
+        onNativeReadyRef.current?.(docId, fromCache, pageCount, fileSizeBytes);
+      };
+
+      (window as any).onNativePdfFallback = (docId: string) => {
+        if (docId !== doc.id) return;
+        setUseWebPdfFallback(true);
+        if (isDeviceOffline()) {
+          setIsIframeLoading(false);
+          setPreviewError(
+            'This PDF is not saved in your offline app cache yet. Please connect to the internet once to open and store it offline.'
+          );
+          return;
+        }
+        const allowedHosts =
+          doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawUrl))
+            ? TRUSTED_LECTURE_EMBED_HOSTS
+            : TRUSTED_DOCUMENT_EMBED_HOSTS;
+        const fallbackTrusted = normalizeTrustedEmbedUrl(getPdfEmbedUrl(doc.file_url || doc.file_path), allowedHosts);
+        if (!fallbackTrusted) {
+          setIsIframeLoading(false);
+          setPreviewError('Inline preview is restricted for this external URL. Use Download or Open externally.');
+          return;
+        }
+        setIsIframeLoading(true);
+      };
+
+      const rafId = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        const ratios = computeRatios();
+        try {
+          activeBridge.openNativePdf(doc.id, rawUrl, ratios.left, ratios.top, ratios.width, ratios.height);
+        } catch {
+          (window as any).onNativePdfFallback?.(doc.id);
+        }
+      });
+
+      const syncBounds = () => {
+        if (!pdfContainerRef.current || !activeBridge.updatePdfBounds) return;
+        const ratios = computeRatios();
+        try {
+          activeBridge.updatePdfBounds(ratios.left, ratios.top, ratios.width, ratios.height);
+        } catch {}
+      };
+
+      let ro: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== 'undefined' && pdfContainerRef.current) {
+        ro = new ResizeObserver(syncBounds);
+        ro.observe(pdfContainerRef.current);
+      }
+      window.addEventListener('resize', syncBounds);
+
+      cleanupNativeListeners = () => {
+        window.cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', syncBounds);
+        if (ro) ro.disconnect();
+        delete (window as any).onNativePdfProgress;
+        delete (window as any).onNativePdfReady;
+        delete (window as any).onNativePdfFallback;
+        try {
+          activeBridge.closeNativePdf?.();
+        } catch {}
       };
     };
 
-    (window as any).onNativePdfProgress = (docId: string, pct: number) => {
-      if (docId === doc.id) {
-        setNativePdfProgress(Math.max(0, Math.min(100, pct)));
-      }
-    };
-
-    (window as any).onNativePdfReady = (
-      docId: string,
-      fromCache?: boolean,
-      pageCount?: number,
-      fileSizeBytes?: number
-    ) => {
-      if (docId !== doc.id) return;
-      setIsIframeLoading(false);
-      setUseWebPdfFallback(false);
-      onNativeReadyRef.current?.(docId, fromCache, pageCount, fileSizeBytes);
-    };
-
-    (window as any).onNativePdfFallback = (docId: string) => {
-      if (docId !== doc.id) return;
-      setUseWebPdfFallback(true);
-      if (isDeviceOffline()) {
-        setIsIframeLoading(false);
-        setPreviewError(
-          'This PDF is not saved in your offline app cache yet. Please connect to the internet once to open and store it offline.'
-        );
-        return;
-      }
-      const allowedHosts =
-        doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawUrl))
-          ? TRUSTED_LECTURE_EMBED_HOSTS
-          : TRUSTED_DOCUMENT_EMBED_HOSTS;
-      const fallbackTrusted = normalizeTrustedEmbedUrl(getPdfEmbedUrl(doc.file_url || doc.file_path), allowedHosts);
-      if (!fallbackTrusted) {
-        setIsIframeLoading(false);
-        setPreviewError('Inline preview is restricted for this external URL. Use Download or Open externally.');
-        return;
-      }
-      setIsIframeLoading(true);
-    };
-
-    const rafId = window.requestAnimationFrame(() => {
-      const ratios = computeRatios();
-      try {
-        bridge.openNativePdf(doc.id, rawUrl, ratios.left, ratios.top, ratios.width, ratios.height);
-      } catch {
-        (window as any).onNativePdfFallback?.(doc.id);
-      }
-    });
-
-    const syncBounds = () => {
-      if (!pdfContainerRef.current || !bridge.updatePdfBounds) return;
-      const ratios = computeRatios();
-      try {
-        bridge.updatePdfBounds(ratios.left, ratios.top, ratios.width, ratios.height);
-      } catch {}
-    };
-
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && pdfContainerRef.current) {
-      ro = new ResizeObserver(syncBounds);
-      ro.observe(pdfContainerRef.current);
-    }
-    window.addEventListener('resize', syncBounds);
+    initPdfEffect();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', syncBounds);
-      if (ro) ro.disconnect();
-      delete (window as any).onNativePdfProgress;
-      delete (window as any).onNativePdfReady;
-      delete (window as any).onNativePdfFallback;
-      try {
-        bridge.closeNativePdf?.();
-      } catch {}
+      cleanupEffect();
+      cleanupNativeListeners?.();
     };
   }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId]);
 

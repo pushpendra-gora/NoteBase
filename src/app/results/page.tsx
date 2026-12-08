@@ -43,9 +43,11 @@ import {
   getAllOfflineBlobIds,
   getOfflineFileBlob,
   getSavedOfflineDocsMap,
+  isAndroidBridgeReady,
   isAndroidStudentApp,
   isDeviceOffline,
   removeOfflineFileBlob,
+  waitForAndroidBridgeReady,
 } from '../../lib/offlineCache';
 import { formatFileSize } from '../../lib/pdfMetadata';
 import {
@@ -70,10 +72,51 @@ function ResultsContent() {
   // Active document modal state (Only loaded on-demand when student clicks a PDF)
   const [activeDoc, setActiveDoc] = useState<NoteDocument | null>(null);
   const [activeLecture, setActiveLecture] = useState<LectureItem | null>(null);
+  const activeDocRef = useRef<NoteDocument | null>(null);
+  const activeLectureRef = useRef<LectureItem | null>(null);
+  const isPseudoFullscreenRef = useRef(false);
+  const ignoreNextPopStateRef = useRef(0);
+  const downloadSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const triggerDownloadSuccessToast = () => {
+    setDownloadSuccess(true);
+    if (downloadSuccessTimerRef.current) {
+      clearTimeout(downloadSuccessTimerRef.current);
+    }
+    downloadSuccessTimerRef.current = setTimeout(() => {
+      downloadSuccessTimerRef.current = null;
+      setDownloadSuccess(false);
+    }, 2500);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (downloadSuccessTimerRef.current) {
+        clearTimeout(downloadSuccessTimerRef.current);
+      }
+    };
+  }, []);
 
   // Sync mobile native back button / gestures with modals (closes modals on back)
   useEffect(() => {
     const handlePopState = () => {
+      if (ignoreNextPopStateRef.current > 0) {
+        ignoreNextPopStateRef.current -= 1;
+        return;
+      }
+      try {
+        const docFs = document as any;
+        if (document.fullscreenElement && document.exitFullscreen) {
+          document.exitFullscreen().catch(() => {});
+        } else if (docFs.webkitFullscreenElement && docFs.webkitExitFullscreen) {
+          docFs.webkitExitFullscreen();
+        }
+      } catch {}
+      isPseudoFullscreenRef.current = false;
+      setIsPseudoFullscreen(false);
+      setIsVideoFullscreen(false);
+      activeDocRef.current = null;
+      activeLectureRef.current = null;
       setActiveDoc(null);
       setActiveLecture(null);
     };
@@ -93,7 +136,11 @@ function ResultsContent() {
 
   const openDocModal = (doc: NoteDocument) => {
     if (typeof window !== 'undefined') {
-      window.history.pushState({ modal: 'pdf' }, '');
+      if (!window.history.state?.modal) {
+        window.history.pushState({ modal: 'pdf' }, '');
+      } else {
+        window.history.replaceState({ modal: 'pdf' }, '');
+      }
 
       // Save previously opened file metadata strictly inside the Android Student App (never in normal browsers)
       if (isAndroidStudentApp() && (doc.file_url || doc.file_path)) {
@@ -105,20 +152,23 @@ function ResultsContent() {
         } catch {}
       }
     }
+    activeDocRef.current = doc;
     setActiveDoc(doc);
   };
 
   const closeDocModal = () => {
+    if (!activeDocRef.current) return;
+    activeDocRef.current = null;
     const bridge = getAndroidBridge();
-    if (bridge?.closeNativePdf) {
+    if (bridge?.closeNativePdf && isAndroidBridgeReady()) {
       try {
         bridge.closeNativePdf();
       } catch {}
     }
+    setActiveDoc(null);
     if (typeof window !== 'undefined' && window.history.state?.modal) {
+      ignoreNextPopStateRef.current += 1;
       window.history.back();
-    } else {
-      setActiveDoc(null);
     }
   };
 
@@ -126,18 +176,23 @@ function ResultsContent() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     (window as any).__closeNoteBaseModalIfOpen = () => {
-      if (activeDoc) {
+      if (activeDocRef.current) {
         closeDocModal();
         return true;
       }
-      if (activeLecture) {
+      if (activeLectureRef.current) {
+        const docFs = document as any;
+        if (isPseudoFullscreenRef.current || document.fullscreenElement || docFs.webkitFullscreenElement) {
+          toggleVideoFullscreen();
+          return true;
+        }
         closeLectureModal();
         return true;
       }
       return false;
     };
     (window as any).__closeNoteBasePdfIfOpen = () => {
-      if (activeDoc) {
+      if (activeDocRef.current) {
         closeDocModal();
         return true;
       }
@@ -151,21 +206,39 @@ function ResultsContent() {
 
   const openLectureModal = (lec: LectureItem) => {
     if (typeof window !== 'undefined') {
-      window.history.pushState({ modal: 'video' }, '');
+      if (!window.history.state?.modal) {
+        window.history.pushState({ modal: 'video' }, '');
+      } else {
+        window.history.replaceState({ modal: 'video' }, '');
+      }
     }
+    activeLectureRef.current = lec;
     setActiveLecture(lec);
   };
 
   const closeLectureModal = () => {
+    if (!activeLectureRef.current) return;
+    activeLectureRef.current = null;
+    try {
+      const docFs = document as any;
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      } else if (docFs.webkitFullscreenElement && docFs.webkitExitFullscreen) {
+        docFs.webkitExitFullscreen();
+      }
+    } catch {}
+    isPseudoFullscreenRef.current = false;
+    setIsPseudoFullscreen(false);
+    setIsVideoFullscreen(false);
     try {
       if (screen.orientation && 'unlock' in screen.orientation) {
         (screen.orientation as any).unlock();
       }
     } catch {}
+    setActiveLecture(null);
     if (typeof window !== 'undefined' && window.history.state?.modal) {
+      ignoreNextPopStateRef.current += 1;
       window.history.back();
-    } else {
-      setActiveLecture(null);
     }
   };
 
@@ -229,24 +302,37 @@ function ResultsContent() {
 
   useEffect(() => {
     if (!activeLecture) {
+      isPseudoFullscreenRef.current = false;
       setIsPseudoFullscreen(false);
+      setIsVideoFullscreen(false);
     }
   }, [activeLecture]);
+
+  useEffect(() => {
+    isPseudoFullscreenRef.current = isPseudoFullscreen;
+  }, [isPseudoFullscreen]);
 
   const toggleVideoFullscreen = () => {
     const el = videoPlayerContainerRef.current as any;
     const doc = document as any;
     const hasNativeFs = Boolean(el && (el.requestFullscreen || el.webkitRequestFullscreen));
 
-    if (!document.fullscreenElement && !doc.webkitFullscreenElement && !isPseudoFullscreen) {
+    if (!document.fullscreenElement && !doc.webkitFullscreenElement && !isPseudoFullscreenRef.current) {
       if (hasNativeFs) {
         if (el.requestFullscreen) {
-          el.requestFullscreen().catch(() => setIsPseudoFullscreen(true));
+          el.requestFullscreen()
+            .then(() => setIsVideoFullscreen(true))
+            .catch(() => {
+              setIsPseudoFullscreen(true);
+              setIsVideoFullscreen(true);
+            });
         } else if (el.webkitRequestFullscreen) {
           try {
             el.webkitRequestFullscreen();
+            setIsVideoFullscreen(true);
           } catch {
             setIsPseudoFullscreen(true);
+            setIsVideoFullscreen(true);
           }
         }
       } else {
@@ -279,9 +365,28 @@ function ResultsContent() {
 
   const [hasMounted, setHasMounted] = useState(false);
   const [isAndroidApp, setIsAndroidApp] = useState(false);
+  const [bridgeReadyTick, setBridgeReadyTick] = useState(0);
 
   // Local device storage cache for already-opened files (ONLY inside Android Student App)
   const [cachedPdfIds, setCachedPdfIds] = useState<Set<string>>(() => new Set<string>());
+
+  useEffect(() => {
+    if (!isAndroidApp || isAndroidBridgeReady()) return;
+    let active = true;
+    waitForAndroidBridgeReady(2000).then((ready) => {
+      if (active && ready) {
+        setBridgeReadyTick((v) => v + 1);
+      }
+    });
+    const onReady = () => {
+      if (active) setBridgeReadyTick((v) => v + 1);
+    };
+    window.addEventListener('notebase-bridge-ready', onReady);
+    return () => {
+      active = false;
+      window.removeEventListener('notebase-bridge-ready', onReady);
+    };
+  }, [isAndroidApp]);
 
   useEffect(() => {
     setHasMounted(true);
@@ -330,7 +435,7 @@ function ResultsContent() {
   const allSavedOfflineDocs = useMemo<NoteDocument[]>(() => {
     if (!isAndroidApp) return [];
     const map = getSavedOfflineDocsMap();
-    const bridge = getAndroidBridge();
+    const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
     return Object.values(map).filter((doc) => {
       if (!doc || !doc.id) return false;
       const hasFile = Boolean(doc.file_url || doc.file_path);
@@ -342,7 +447,7 @@ function ResultsContent() {
       } catch {}
       return inCachedSet || onAndroidDisk;
     });
-  }, [isAndroidApp, cachedPdfIds, activeDoc]);
+  }, [isAndroidApp, cachedPdfIds, activeDoc, bridgeReadyTick]);
 
   // Real PDF metadata (exact page count & size measured from actual PDF files)
   const [realPdfMeta, setRealPdfMeta] = useState<Record<string, { pages: number; size: string }>>({});
@@ -548,7 +653,20 @@ function ResultsContent() {
   useEffect(() => {
     updateSubjectScrollBar();
     window.addEventListener('resize', updateSubjectScrollBar);
-    return () => window.removeEventListener('resize', updateSubjectScrollBar);
+    const el = subjectStripRef.current;
+    const ro = typeof ResizeObserver !== 'undefined' && el ? new ResizeObserver(updateSubjectScrollBar) : null;
+    if (el && ro) {
+      ro.observe(el);
+    }
+    let cancelled = false;
+    (document as any).fonts?.ready?.then(() => {
+      if (!cancelled) updateSubjectScrollBar();
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      window.removeEventListener('resize', updateSubjectScrollBar);
+      ro?.disconnect();
+    };
   }, [subjectsList]);
 
   const renderSubjectIcon = (title: string, isSelected: boolean) => {
@@ -598,19 +716,18 @@ function ResultsContent() {
     if (year && branch && semester && type) {
       if (type === 'Lectures') {
         const lecKey = `${year}___${branch}___${semester}___Lectures___${subjTitle}`;
-        if (fetchedLecturesRef.current.has(lecKey)) {
-          setIsLoadingLectures(false);
-        } else if (!(subjTitle in subjectLecturesCacheRef.current)) {
-          setIsLoadingLectures(true);
-        }
+        const hasCachedLectures =
+          fetchedLecturesRef.current.has(lecKey) || subjTitle in subjectLecturesCacheRef.current;
+        setIsLoadingLectures(!hasCachedLectures);
       } else {
         const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
         const docKey = `${year}___${branch}___${semester}___${targetType}___${subjTitle}`;
-        if (fetchedSubjectsRef.current.has(docKey)) {
-          setIsLoadingSubjectDocs(false);
-        } else if (!(subjTitle in subjectDocsCacheRef.current)) {
-          setIsLoadingSubjectDocs(true);
-        }
+        const hasLocalDocs = getDocumentsFor(year, branch, semester).some(
+          (d) => d.type === targetType && d.subject === subjTitle
+        );
+        const hasCachedDocs =
+          fetchedSubjectsRef.current.has(docKey) || subjTitle in subjectDocsCacheRef.current || hasLocalDocs;
+        setIsLoadingSubjectDocs(!hasCachedDocs);
       }
       try {
         localStorage.setItem(`notebase_active_subj_${year}_${branch}_${semester}`, subjTitle);
@@ -707,7 +824,9 @@ function ResultsContent() {
         const cachedDocsMap: Record<string, NoteDocument> = JSON.parse(cachedDocsRaw);
         let mapChanged = false;
         for (const [id, doc] of Object.entries(cachedDocsMap)) {
-          const matchesScope = scopedSubject ? doc.subject === scopedSubject : true;
+          const matchesScope = scopedSubject
+            ? doc.subject?.toLowerCase() === scopedSubject.toLowerCase()
+            : true;
           if (
             matchesScope &&
             doc.year === year &&
@@ -727,13 +846,18 @@ function ResultsContent() {
       }
 
       if (deletedIds.size > 0) {
+        const activeBridge = isAndroidStudentApp()
+          ? isAndroidBridgeReady()
+            ? bridge
+            : await waitForAndroidBridgeReady(1500)
+          : bridge;
         for (const deletedId of Array.from(deletedIds)) {
           deleteCustomUploadedDocument(deletedId);
           removeOfflineFileBlob(deletedId).catch(() => {});
           idbBlobSet.delete(deletedId);
-          if (bridge?.removeCachedPdf) {
+          if (activeBridge?.removeCachedPdf) {
             try {
-              bridge.removeCachedPdf(deletedId);
+              activeBridge.removeCachedPdf(deletedId);
             } catch {}
           }
         }
@@ -743,15 +867,21 @@ function ResultsContent() {
       const detectedDiskOrIdbIds = new Set<string>();
       const absentDiskOrIdbIds = new Set<string>();
 
-      if (bridge?.isPdfCachedOnDisk || isAndroidStudentApp()) {
+      const diskBridge = isAndroidStudentApp()
+        ? isAndroidBridgeReady()
+          ? bridge
+          : await waitForAndroidBridgeReady(1500)
+        : bridge;
+
+      if (diskBridge?.isPdfCachedOnDisk || isAndroidStudentApp()) {
         for (const doc of fetchedDocs) {
           try {
-            const onDisk = Boolean(bridge?.isPdfCachedOnDisk?.(doc.id));
+            const onDisk = Boolean(diskBridge?.isPdfCachedOnDisk?.(doc.id));
             const inIdb = idbBlobSet.has(doc.id);
             if (onDisk || inIdb) {
               detectedDiskOrIdbIds.add(doc.id);
-              if (onDisk && bridge?.getCachedPdfMeta) {
-                const rawMeta = bridge.getCachedPdfMeta(doc.id);
+              if (onDisk && diskBridge?.getCachedPdfMeta) {
+                const rawMeta = diskBridge.getCachedPdfMeta(doc.id);
                 if (rawMeta) {
                   const parsed = JSON.parse(rawMeta);
                   pendingMetaUpdates.push({
@@ -823,6 +953,7 @@ function ResultsContent() {
     }
 
     if (inFlightLecturesRef.current.has(fetchKey)) {
+      setIsLoadingLectures(!(subjToFetch in subjectLecturesCacheRef.current));
       return;
     }
 
@@ -906,6 +1037,10 @@ function ResultsContent() {
     }
 
     if (inFlightSubjectsRef.current.has(fetchKey)) {
+      const hasLocalDocs = getDocumentsFor(year, branch, semester).some(
+        (d) => d.type === targetType && d.subject === subjToFetch
+      );
+      setIsLoadingSubjectDocs(!(subjToFetch in subjectDocsCacheRef.current) && !hasLocalDocs);
       return;
     }
 
@@ -1006,11 +1141,11 @@ function ResultsContent() {
         d.branch === branch &&
         d.semester === semester &&
         d.type === targetType &&
-        d.subject === activeSubject
+        d.subject?.toLowerCase() === activeSubject.toLowerCase()
     );
 
     const byId = new Map<string, NoteDocument>();
-    const bridge = getAndroidBridge();
+    const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
     for (const d of [...matchingSaved, ...subjectDocs]) {
       if (!d || !d.id) continue;
       let onAndroidDisk = false;
@@ -1033,6 +1168,7 @@ function ResultsContent() {
     semester,
     type,
     cachedPdfIds,
+    bridgeReadyTick,
   ]);
 
   // Check if documents for active subject are loading - never blocks if files are already showing or already fetched!
@@ -1089,9 +1225,11 @@ function ResultsContent() {
     if (!safe) return;
 
     const bridge = getAndroidBridge();
-    if (bridge?.openYouTubeVideo) {
-      bridge.openYouTubeVideo(safe);
-      return;
+    if (bridge?.openYouTubeVideo && isAndroidBridgeReady()) {
+      try {
+        bridge.openYouTubeVideo(safe);
+        return;
+      } catch {}
     }
 
     const videoId = extractYouTubeVideoId(safe);
@@ -1108,10 +1246,14 @@ function ResultsContent() {
     const safeTitle = (doc.title || 'document').replace(/[/\\?%*:|"<>]/g, '_');
     const filename = resolveDocumentFilename(safeTitle, doc.file_url || doc.file_path);
 
+    if (isAndroidStudentApp() && !isAndroidBridgeReady()) {
+      await waitForAndroidBridgeReady(1200);
+    }
+
     if (isDeviceOffline() && isAndroidStudentApp()) {
       const localCached = await getOfflineFileBlob(doc.id);
       if (localCached) {
-        const bridge = getAndroidBridge();
+        const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
         if (bridge?.saveBase64ToDownloads) {
           try {
             const buf = await localCached.blob.arrayBuffer();
@@ -1128,8 +1270,7 @@ function ResultsContent() {
               localCached.mimeType || 'application/octet-stream'
             );
             if (saved) {
-              setDownloadSuccess(true);
-              setTimeout(() => setDownloadSuccess(false), 2500);
+              triggerDownloadSuccessToast();
               return;
             }
             if ((bridge as any).needsStoragePermission?.()) {
@@ -1147,8 +1288,15 @@ function ResultsContent() {
       targetUrl = normalizeSafeExternalUrl(doc.file_path);
     }
 
+    let cachedOnAndroidDisk = false;
+    try {
+      if (isAndroidBridgeReady()) {
+        cachedOnAndroidDisk = Boolean(getAndroidBridge()?.isPdfCachedOnDisk?.(doc.id));
+      }
+    } catch {}
+
     // If real file URL exists or document is cached locally on Android, initiate direct download
-    if (targetUrl || getAndroidBridge()?.isPdfCachedOnDisk?.(doc.id)) {
+    if (targetUrl || cachedOnAndroidDisk) {
 
       let downloadUrl = targetUrl || '';
       const fileIdMatch =
@@ -1159,12 +1307,13 @@ function ResultsContent() {
       }
       const safeDownloadUrl = normalizeSafeExternalUrl(downloadUrl) || '';
 
-      setDownloadSuccess(true);
-      const bridge = getAndroidBridge();
+      const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
       if (bridge?.downloadPdf && safeDownloadUrl) {
-        bridge.downloadPdf(doc.id, safeDownloadUrl, filename);
-        setTimeout(() => setDownloadSuccess(false), 2500);
-        return;
+        try {
+          bridge.downloadPdf(doc.id, safeDownloadUrl, filename);
+          triggerDownloadSuccessToast();
+          return;
+        } catch {}
       }
 
       if (!safeDownloadUrl) {
@@ -1192,7 +1341,7 @@ function ResultsContent() {
         } catch {}
       }, 300);
 
-      setTimeout(() => setDownloadSuccess(false), 2500);
+      triggerDownloadSuccessToast();
       return;
     }
 
@@ -1391,7 +1540,7 @@ function ResultsContent() {
 
             {/* Video Lectures Cards List */}
             <div className="space-y-3">
-              {isLoadingLectures ? (
+              {isLoadingLectures && displayedLectures.length === 0 && !(activeSubject in subjectLecturesCache) ? (
                 <div className="bg-white rounded-3xl border border-slate-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
                   <div className="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center mx-auto">
                     <Loader2 className="w-6 h-6 animate-spin text-purple-600" />
@@ -1742,7 +1891,8 @@ function ResultsContent() {
               <button
                 type="button"
                 onClick={() => {
-                  if (isPseudoFullscreen) {
+                  const docFs = document as any;
+                  if (document.fullscreenElement || docFs.webkitFullscreenElement || isPseudoFullscreen) {
                     toggleVideoFullscreen();
                   } else {
                     closeLectureModal();

@@ -23,6 +23,54 @@ export function isAndroidStudentApp(): boolean {
   return typeof window !== 'undefined' && Boolean((window as any).NoteBaseAndroid);
 }
 
+/**
+ * Returns true when `window.NoteBaseAndroid` is safe to invoke with standard arity.
+ * Older APKs without `requiresBridgeTokenWrapper` are immediately ready; newer APKs
+ * wait briefly until `installBridgeWrapper` sets `__nbWrapped = true`.
+ */
+export function isAndroidBridgeReady(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as any).NoteBaseAndroid;
+  if (!bridge) return false;
+  if (typeof bridge.requiresBridgeTokenWrapper === 'function') {
+    try {
+      if (bridge.requiresBridgeTokenWrapper()) {
+        return Boolean(bridge.__nbWrapped);
+      }
+    } catch {}
+  }
+  return true;
+}
+
+export function waitForAndroidBridgeReady(timeoutMs = 1500): Promise<any> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  const current = (window as any).NoteBaseAndroid;
+  if (!current) return Promise.resolve(null);
+  if (isAndroidBridgeReady()) return Promise.resolve(current);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let pollId: ReturnType<typeof setInterval> | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('notebase-bridge-ready', onReady);
+      if (pollId) clearInterval(pollId);
+      if (timeoutId) clearTimeout(timeoutId);
+      resolve(isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null);
+    };
+
+    const onReady = () => finish();
+    window.addEventListener('notebase-bridge-ready', onReady);
+    pollId = setInterval(() => {
+      if (isAndroidBridgeReady()) finish();
+    }, 30);
+    timeoutId = setTimeout(finish, timeoutMs);
+  });
+}
+
 function openOfflineDb(): Promise<IDBDatabase | null> {
   if (!isAndroidStudentApp() || typeof indexedDB === 'undefined') {
     return Promise.resolve(null);

@@ -2,6 +2,7 @@
 
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { 
   BookOpen, 
   Home, 
@@ -101,6 +102,7 @@ import {
   getFileExtension,
   isPdfFile,
   resolveDocumentFilename,
+  validateFileMetadataOnly,
   validateUploadFileClient,
 } from '../../lib/fileValidation';
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
@@ -127,6 +129,7 @@ interface AdminMaterial {
 type CoordinatorItem = CoordinatorRecord;
 
 export default function AdminPage() {
+  const router = useRouter();
   // Authentication State
   const [authChecked, setAuthChecked] = useState(false);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -2170,12 +2173,20 @@ export default function AdminPage() {
     }
 
     const finalOwner = uploadOwnerName.trim() || 'Department Faculty';
-    const selectedExt = selectedUploadFile ? getFileExtension(selectedUploadFile.name) : '';
-    const isNonPdfUpload = Boolean(selectedExt && selectedExt !== 'pdf');
-    const resolvedDocTitle = isNonPdfUpload && selectedUploadFile
-      ? resolveDocumentFilename(cleanTitle, selectedUploadFile.name)
+    const fileMeta = selectedUploadFile
+      ? validateFileMetadataOnly(selectedUploadFile.name, selectedUploadFile.type, selectedUploadFile.size)
+      : null;
+    const rawExt = selectedUploadFile ? getFileExtension(selectedUploadFile.name) : '';
+    const resolvedExt = (fileMeta?.extension || rawExt || '').toLowerCase();
+    const isNonPdfUpload = Boolean(resolvedExt && resolvedExt !== 'pdf');
+    const sourceHintName =
+      selectedUploadFile && resolvedExt && (!rawExt || rawExt !== resolvedExt)
+        ? `${selectedUploadFile.name}.${resolvedExt}`
+        : selectedUploadFile?.name;
+    const resolvedDocTitle = isNonPdfUpload && sourceHintName
+      ? resolveDocumentFilename(cleanTitle, sourceHintName)
       : cleanTitle;
-    const finalFileName = resolveDocumentFilename(cleanTitle, selectedUploadFile?.name);
+    const finalFileName = resolveDocumentFilename(cleanTitle, sourceHintName);
     const finalType: 'Notes' | 'PYQ' = uploadType === 'PYQ' ? 'PYQ' : 'Notes';
     const calculatedSize = selectedUploadFile ? formatFileSize(selectedUploadFile.size) : '';
     const uploadStartedAt = Date.now();
@@ -2801,6 +2812,18 @@ export default function AdminPage() {
 
   // Handle Admin Logout (Clears secure server session cookie and resets in-memory admin data)
   const handleAdminLogout = async () => {
+    skipNextOverlayHistoryBackRef.current = true;
+    setIsMobileSidebarOpen(false);
+    setShowProfileMenu(false);
+    setPreviewMaterial(null);
+    setDeleteConfirm(null);
+    setIsDeletingConfirm(false);
+    setIsChangePasswordOpen(false);
+    setIsAddCoordOpen(false);
+    setIsAddDriveModalOpen(false);
+    setEditingAdminSubject(null);
+    setEditingMaterial(null);
+    await popAdminOverlayBeforeLeave();
     try {
       await fetch('/api/admin/auth', {
         method: 'POST',
@@ -2899,6 +2922,14 @@ export default function AdminPage() {
     };
 
     const handlePopState = () => {
+      if (ignoreNextAdminPopCountRef.current > 0) {
+        ignoreNextAdminPopCountRef.current -= 1;
+        if (anyAdminOverlayOpenRef.current && window.history.state?.modal !== 'admin-overlay') {
+          window.history.pushState({ modal: 'admin-overlay' }, '');
+          hasPushedAdminOverlayRef.current = true;
+        }
+        return;
+      }
       hasPushedAdminOverlayRef.current = false;
       setShowProfileMenu(false);
       setIsMobileSidebarOpen(false);
@@ -2929,6 +2960,8 @@ export default function AdminPage() {
   ]);
 
   const hasPushedAdminOverlayRef = useRef(false);
+  const skipNextOverlayHistoryBackRef = useRef(false);
+  const ignoreNextAdminPopCountRef = useRef(0);
   const anyAdminOverlayOpen = Boolean(
     previewMaterial ||
       deleteConfirm ||
@@ -2937,17 +2970,66 @@ export default function AdminPage() {
       isAddDriveModalOpen ||
       editingAdminSubject ||
       editingMaterial ||
+      showProfileMenu ||
       isMobileSidebarOpen
   );
+  const anyAdminOverlayOpenRef = useRef(anyAdminOverlayOpen);
+  anyAdminOverlayOpenRef.current = anyAdminOverlayOpen;
+
+  const popAdminOverlayBeforeLeave = (): Promise<void> => {
+    if (
+      typeof window === 'undefined' ||
+      !hasPushedAdminOverlayRef.current ||
+      window.history.state?.modal !== 'admin-overlay'
+    ) {
+      hasPushedAdminOverlayRef.current = false;
+      return Promise.resolve();
+    }
+    hasPushedAdminOverlayRef.current = false;
+    ignoreNextAdminPopCountRef.current += 1;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('popstate', onPop);
+        resolve();
+      };
+      const onPop = () => done();
+      window.addEventListener('popstate', onPop, { once: true });
+      setTimeout(done, 150);
+      window.history.back();
+    });
+  };
+
+  const handleAdminHomeLinkClick = (e: React.MouseEvent) => {
+    skipNextOverlayHistoryBackRef.current = true;
+    setIsMobileSidebarOpen(false);
+    setShowProfileMenu(false);
+    if (
+      typeof window !== 'undefined' &&
+      hasPushedAdminOverlayRef.current &&
+      window.history.state?.modal === 'admin-overlay'
+    ) {
+      e.preventDefault();
+      popAdminOverlayBeforeLeave().then(() => router.push('/'));
+    }
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (anyAdminOverlayOpen && !hasPushedAdminOverlayRef.current) {
-      window.history.pushState({ modal: 'admin-overlay' }, '');
+      skipNextOverlayHistoryBackRef.current = false;
+      if (window.history.state?.modal !== 'admin-overlay') {
+        window.history.pushState({ modal: 'admin-overlay' }, '');
+      }
       hasPushedAdminOverlayRef.current = true;
     } else if (!anyAdminOverlayOpen && hasPushedAdminOverlayRef.current) {
       hasPushedAdminOverlayRef.current = false;
-      if (window.history.state?.modal === 'admin-overlay') {
+      const shouldSkipBack = skipNextOverlayHistoryBackRef.current;
+      skipNextOverlayHistoryBackRef.current = false;
+      if (!shouldSkipBack && window.history.state?.modal === 'admin-overlay') {
+        ignoreNextAdminPopCountRef.current += 1;
         window.history.back();
       }
     }
@@ -3169,7 +3251,11 @@ export default function AdminPage() {
       
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
-        <Link href="/" className="flex items-center space-x-2.5">
+        <Link
+          href="/"
+          onClick={handleAdminHomeLinkClick}
+          className="flex items-center space-x-2.5"
+        >
           <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
           <span className="text-lg font-black text-[#111827] tracking-tight">
             Note<span className="text-[#111827]">Base</span>
@@ -3208,7 +3294,11 @@ export default function AdminPage() {
         {/* Top: Brand Logo + Mobile Minimize Button */}
         <div className="space-y-6">
           <div className="flex items-center justify-between px-2">
-            <Link href="/" className="flex items-center space-x-3 group">
+            <Link
+              href="/"
+              onClick={handleAdminHomeLinkClick}
+              className="flex items-center space-x-3 group"
+            >
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
                   src="/logo.png?v=4" 

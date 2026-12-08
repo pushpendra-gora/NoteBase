@@ -68,6 +68,8 @@ public class NoteBaseHelpersTest {
         assertFalse(PdfCacheManager.sanitizeDownloadFilename("NoteBase-Student.apk").toLowerCase().endsWith(".apk"));
         assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("..."));
         assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("   "));
+        assertEquals("NoteBase_Document.png", PdfCacheManager.sanitizeDownloadFilename(null, "image/png"));
+        assertEquals("NoteBase_Document.html", PdfCacheManager.sanitizeDownloadFilename("   ", "text/html; charset=utf-8"));
         String longDottedTitle = "Unit 1.2 - " + "A".repeat(140);
         String sanitizedLong = PdfCacheManager.sanitizeDownloadFilename(longDottedTitle);
         assertTrue(sanitizedLong.length() <= 125);
@@ -143,5 +145,26 @@ public class NoteBaseHelpersTest {
         assertEquals("image/png", result[1]);
         assertEquals("image/jpeg", result[2]);
         assertEquals("text/html", result[3]);
+    }
+
+    @Test
+    public void isTrustedOfficialReleaseApkUrl_andDownloadPageUrl_enforceScope() {
+        assertTrue(MainActivity.isDownloadPageUrl("https://notebase-sigma.vercel.app/download"));
+        assertTrue(MainActivity.isDownloadPageUrl("https://notebase-sigma.vercel.app/download?ref=app"));
+        assertFalse(MainActivity.isDownloadPageUrl("https://notebase-sigma.vercel.app/results"));
+        assertFalse(MainActivity.isDownloadPageUrl("https://evil.com/download"));
+
+        assertTrue(MainActivity.isTrustedOfficialReleaseApkUrl(
+                "https://github.com/pushpendra-gora/NoteBase/releases/download/v1.1.0/NoteBase-Student.apk"
+        ));
+        assertTrue(MainActivity.isTrustedOfficialReleaseApkUrl(
+                "https://github.com/pushpendra-gora/NoteBase/raw/main/NoteBase-Student.apk"
+        ));
+        assertFalse(MainActivity.isTrustedOfficialReleaseApkUrl(
+                "https://github.com/pushpendra-gora/NoteBase/releases/download/../../other/evil.apk"
+        ));
+        assertFalse(MainActivity.isTrustedOfficialReleaseApkUrl(
+                "https://github.com/pushpendra-gora/NoteBase/archive/refs/heads/main.zip"
+        ));
     }
 }

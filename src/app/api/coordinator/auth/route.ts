@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
-import { isBranchMatch } from '@/lib/coordinatorService';
+import { isBranchMatch, normalizeBranch } from '@/lib/coordinatorService';
 import {
   COORDINATOR_COOKIE_NAME,
   COORDINATOR_IDLE_TIMEOUT_SECONDS,
@@ -177,8 +177,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Scope rate limiting strictly to (IP + Year + Branch) so locking one combination never blocks others
-    const rateKey = `coord-login:${getClientIp(req)}:${cleanYear.toLowerCase()}::${cleanBranch.toLowerCase()}`;
+    // Scope rate limiting strictly to canonical (IP + Year + Branch) so aliases cannot bypass lockouts
+    const rateKey = `coord-login:${getClientIp(req)}:${cleanYear.toLowerCase()}::${normalizeBranch(cleanBranch)}`;
     const limit = await checkPersistentRateLimit(client, rateKey);
     if (!limit.allowed) {
       return NextResponse.json(

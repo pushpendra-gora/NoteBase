@@ -133,8 +133,15 @@ export function validateFileMetadataOnly(
     return { valid: false, error: 'File name is missing.' };
   }
 
-  const normalizedMime = (mimeType || '').trim().toLowerCase().split(';')[0];
+  const normalizedMime = (mimeType || '').toLowerCase().split(';')[0].trim();
   let ext = getFileExtension(cleanName);
+
+  // Treat non-extension dot fragments (e.g. "Ch.1 Notes" or "v1.0") as extensionless when a valid MIME is provided
+  const isNonExtensionToken =
+    Boolean(ext) && (!/^[a-z0-9]{1,8}$/.test(ext) || /^\d+$/.test(ext) || ext.length > 6);
+  if (isNonExtensionToken && normalizedMime) {
+    ext = '';
+  }
 
   // Android content providers sometimes supply extensionless display names paired with a valid MIME type
   if (!ext && normalizedMime) {

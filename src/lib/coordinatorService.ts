@@ -43,35 +43,38 @@ export function saveStoredCoordinators(list: CoordinatorRecord[]) {
  * Checks if coordinator branch matches the user selected branch.
  * Normalizes approved NoteBase branches without false cross-matching between distinct specializations (e.g. CSE vs CSE(AI&ML)).
  */
+/**
+ * Normalize branch names to canonical tokens for matching and rate-limit keying.
+ */
+export function normalizeBranch(str: string): string {
+  const raw = str.toLowerCase().replace(/[\s\-_()&]/g, '');
+  if (
+    raw.includes('aiml') ||
+    raw.includes('aiandml') ||
+    raw.includes('artificialintelligencemachinelearning') ||
+    (raw.includes('ai') && raw.includes('ml'))
+  ) {
+    return 'cse_aiml';
+  }
+  if (raw.includes('ds') || raw.includes('datascience')) return 'cse_ds';
+  if (raw === 'it' || raw.includes('informationtechnology')) return 'it';
+  if (raw.includes('petroleum')) return 'petroleum';
+  if (raw.includes('chemical')) return 'chemical';
+  if (raw.includes('civil')) return 'civil';
+  if (raw.includes('mechanical')) return 'mechanical';
+  if (raw.includes('electrical')) return 'electrical';
+  if (raw.includes('electronics') || raw.includes('ece') || raw.includes('communication')) return 'ece';
+  if (raw.includes('abcd')) return 'group_abcd';
+  if (raw.includes('efgh')) return 'group_efgh';
+  if (raw === 'cse' || raw.includes('computerscience')) return 'cse_core';
+  return raw;
+}
+
 export function isBranchMatch(coordBranch: string, selectedBranch: string): boolean {
   if (!coordBranch || !selectedBranch) return false;
   const c = coordBranch.trim().toLowerCase().replace(/\s+/g, '');
   const s = selectedBranch.trim().toLowerCase().replace(/\s+/g, '');
   if (c === s) return true;
-
-  const normalizeBranch = (str: string): string => {
-    const raw = str.toLowerCase().replace(/[\s\-_()&]/g, '');
-    if (
-      raw.includes('aiml') ||
-      raw.includes('aiandml') ||
-      raw.includes('artificialintelligencemachinelearning') ||
-      (raw.includes('ai') && raw.includes('ml'))
-    ) {
-      return 'cse_aiml';
-    }
-    if (raw.includes('ds') || raw.includes('datascience')) return 'cse_ds';
-    if (raw === 'it' || raw.includes('informationtechnology')) return 'it';
-    if (raw.includes('petroleum')) return 'petroleum';
-    if (raw.includes('chemical')) return 'chemical';
-    if (raw.includes('civil')) return 'civil';
-    if (raw.includes('mechanical')) return 'mechanical';
-    if (raw.includes('electrical')) return 'electrical';
-    if (raw.includes('electronics') || raw.includes('ece') || raw.includes('communication')) return 'ece';
-    if (raw.includes('abcd')) return 'group_abcd';
-    if (raw.includes('efgh')) return 'group_efgh';
-    if (raw === 'cse' || raw.includes('computerscience')) return 'cse_core';
-    return raw;
-  };
 
   return normalizeBranch(coordBranch) === normalizeBranch(selectedBranch);
 }

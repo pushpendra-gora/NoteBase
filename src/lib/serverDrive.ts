@@ -27,7 +27,7 @@ export interface MultiDriveState {
 }
 
 export function extractGoogleDriveFileId(rawUrl?: string | null): string | null {
-  if (!rawUrl || !rawUrl.trim()) return null;
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
   const trimmed = rawUrl.trim();
 
   const gdriveMatch = trimmed.match(/^gdrive:\/\/([a-zA-Z0-9_-]+)/);
