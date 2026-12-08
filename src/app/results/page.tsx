@@ -1243,11 +1243,10 @@ function ResultsContent() {
       <div className="absolute bottom-[-100px] right-[-100px] w-[450px] h-[450px] bg-[#dfd4f6]/50 rounded-full blur-3xl pointer-events-none" />
 
       {/* Main Container */}
-      <div className="w-full max-w-4xl mx-auto space-y-4 sm:space-y-6 relative z-10 pt-[max(env(safe-area-inset-top),1.25rem)] pb-[max(env(safe-area-inset-bottom),2rem)] px-3.5 sm:px-8">
+      <div className="w-full max-w-4xl mx-auto space-y-3.5 sm:space-y-5 relative z-10 pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),2rem)] px-3.5 sm:px-8">
         
-        {/* Top NoteBase Branding & Filter Badges Bar */}
-        <div className="space-y-3 py-1 sm:py-2 px-1">
-          {/* NoteBase Brand at Top */}
+        {/* Top NoteBase Branding */}
+        <div className="space-y-2.5 pt-1 px-0.5">
           <div className="flex items-center justify-between">
             <Link
               href="/"
@@ -1258,28 +1257,6 @@ function ResultsContent() {
                 Note<span className="text-[#111827]">Base</span>
               </span>
             </Link>
-          </div>
-
-          {/* Active Filter Badges: In 1 Single Line (Strictly in one row, no wrapping into 2nd line) */}
-          <div className="flex items-center gap-1.5 sm:gap-2 text-[10.5px] sm:text-xs flex-nowrap overflow-x-auto no-scrollbar py-0.5 w-full">
-            <span className="bg-white border border-slate-200/90 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-slate-700 font-semibold shadow-xs shrink-0 whitespace-nowrap">
-              📅 {year}
-            </span>
-            <span className="bg-white border border-slate-200/90 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-slate-700 font-semibold shadow-xs shrink-0 whitespace-nowrap">
-              📚 {branch}
-            </span>
-            <span className="bg-white border border-slate-200/90 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-slate-700 font-semibold shadow-xs shrink-0 whitespace-nowrap">
-              🎓 {semester}
-            </span>
-            <span className={`px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full font-bold shadow-xs shrink-0 whitespace-nowrap ${
-              type === 'Notes' 
-                ? 'bg-blue-600 text-white' 
-                : type === 'PYQ'
-                ? 'bg-amber-600 text-white'
-                : 'bg-purple-600 text-white'
-            }`}>
-              {type === 'Notes' ? '📄 Notes' : type === 'PYQ' ? '❓ PYQs' : '🎬 Lectures'}
-            </span>
           </div>
 
           {/* Offline Mode Indicator Banner (Android App shows saved count; browser shows simple notice) */}
@@ -1297,27 +1274,8 @@ function ResultsContent() {
           )}
         </div>
 
-        {/* 1. SUBJECTS SECTION (Borderless App-Style Full-Width Pill Strip) */}
-        <div className="space-y-3 py-0.5">
-          <div className="flex items-center justify-between gap-3 px-0.5">
-            <div className="flex items-center space-x-3 min-w-0">
-              <div className="w-10 h-10 rounded-2xl bg-white/95 border border-white shadow-[0_2px_10px_rgba(15,23,42,0.04)] text-slate-900 flex items-center justify-center shrink-0">
-                <BookOpen className="w-5 h-5 stroke-[2.1]" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-950 leading-tight">
-                  Select Subject
-                </h2>
-                <p className="text-xs sm:text-sm text-slate-500 font-medium truncate mt-0.5">
-                  {isLoadingSubjects
-                    ? 'Checking curriculum subjects...'
-                    : `${subjectsList.length} subjects found for ${semester} (${branch})`}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {/* Subject Horizontal Scroll Strip + Sleek Indicator */}
+        {/* 1. SUBJECTS PILL STRIP (Clean Full-Width App-Style Selector) */}
+        <div className="py-0.5">
           {isLoadingSubjects && subjectsList.length === 0 ? (
             <div className="py-6 px-4 text-center rounded-2xl bg-white/70 border border-white flex flex-col items-center justify-center space-y-2 shadow-xs">
               <Loader2 className="w-5 h-5 text-slate-800 animate-spin" />
