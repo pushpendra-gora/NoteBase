@@ -7,6 +7,7 @@ import {
   Home, 
   UploadCloud, 
   FileText, 
+  FlaskConical,
   HelpCircle, 
   User, 
   Key,
@@ -71,6 +72,7 @@ import {
   updateSubjectInSupabase,
   deleteSubjectFromSupabase,
   fetchSubjectsFromSupabase,
+  lastSubjectServiceError,
   insertLectureToSupabase,
   updateLectureInSupabase,
   deleteLectureFromSupabase,
@@ -104,7 +106,7 @@ interface CoordinatorFile {
   subject: string;
   semester: string;
   size: string;
-  type: 'Notes' | 'PYQ';
+  type: 'Notes' | 'PYQ' | 'Lab Manual';
   date: string;
   owner?: string;
   file_url?: string;
@@ -300,7 +302,9 @@ function DashboardContent() {
   const coordinatorDisplayName = verifiedSession?.name || 'Coordinator';
 
   // Left sidebar active navigation tab & mobile drawer state
-  const [activeNav, setActiveNav] = useState<'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues' | 'Talking Admin'>('Dashboard');
+  const [activeNav, setActiveNav] = useState<
+    'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lab Manual' | 'Lectures' | 'Add Subject' | 'Issues' | 'Talking Admin'
+  >('Dashboard');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
   // Admin <-> Coordinator Direct Messages State (Stored in Supabase; only Admin can permanently delete)
@@ -327,6 +331,7 @@ function DashboardContent() {
     counts: false,
     notes: false,
     pyqs: false,
+    labManuals: false,
     lectures: false,
     subjects: false,
     issues: false,
@@ -334,14 +339,16 @@ function DashboardContent() {
     status: false,
   });
   const inFlightSectionsRef = useRef<Set<string>>(new Set());
-  const [loadedFlags, setLoadedFlags] = useState({ notes: false, pyqs: false });
-  const [dashboardCounts, setDashboardCounts] = useState<{ notes: number; pyqs: number }>({
+  const [loadedFlags, setLoadedFlags] = useState({ notes: false, pyqs: false, labManuals: false });
+  const [dashboardCounts, setDashboardCounts] = useState<{ notes: number; pyqs: number; labManuals: number }>({
     notes: 0,
     pyqs: 0,
+    labManuals: 0,
   });
   const [isLoadingCounts, setIsLoadingCounts] = useState(false);
   const [isLoadingNotes, setIsLoadingNotes] = useState(false);
   const [isLoadingPyqs, setIsLoadingPyqs] = useState(false);
+  const [isLoadingLabManuals, setIsLoadingLabManuals] = useState(false);
   const [isLoadingLectures, setIsLoadingLectures] = useState(false);
 
   const fetchMyIssues = useCallback(async (force = false) => {
@@ -543,15 +550,17 @@ function DashboardContent() {
   const [newLectureEditLink, setNewLectureEditLink] = useState('');
   const [lectureSearchQuery, setLectureSearchQuery] = useState('');
 
-  // Add / Manage Subject State
+  // Add / Manage Subject & Lab State
   const [subjectSemester, setSubjectSemester] = useState<string>('');
   const [newSubjectTitle, setNewSubjectTitle] = useState('');
   const [newSubjectCode, setNewSubjectCode] = useState('');
+  const [newSubjectCategory, setNewSubjectCategory] = useState<'Subject' | 'Lab'>('Subject');
   const [isAddingSubject, setIsAddingSubject] = useState(false);
   const mainContentRef = useRef<HTMLElement>(null);
   const [editingSubject, setEditingSubject] = useState<SubjectMeta | null>(null);
   const [editSubjectTitle, setEditSubjectTitle] = useState('');
   const [editSubjectCode, setEditSubjectCode] = useState('');
+  const [editSubjectCategory, setEditSubjectCategory] = useState<'Subject' | 'Lab'>('Subject');
   const [subjectsVersion, setSubjectsVersion] = useState(0);
 
   // Sync dynamic subject updates
@@ -606,7 +615,7 @@ function DashboardContent() {
 
   // Upload Form State
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [uploadType, setUploadType] = useState<'Notes' | 'PYQ' | 'Lectures'>('Notes');
+  const [uploadType, setUploadType] = useState<'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures'>('Notes');
   const [uploadSemester, setUploadSemester] = useState<string>('');
   const [uploadSubject, setUploadSubject] = useState<string>('');
   const [uploadFileName, setUploadFileName] = useState('');
@@ -654,12 +663,21 @@ function DashboardContent() {
     return getSubjectsFor(yearParam, branchParam, activeSubjectSemester);
   }, [yearParam, branchParam, activeSubjectSemester, subjectsVersion]);
 
-  // Dynamic available subjects for the selected semester
+  // Dynamic available subjects (or Labs for Lab Manual uploads) for the selected semester
   const availableSubjects = useMemo(() => {
     if (!uploadSemester) return [];
     const subjs = getSubjectsFor(yearParam, branchParam, uploadSemester as SemesterOption);
-    return subjs.map((s) => s.title);
-  }, [yearParam, branchParam, uploadSemester, subjectsVersion]);
+    return subjs
+      .filter((s) => (uploadType === 'Lab Manual' ? s.category === 'Lab' : s.category !== 'Lab'))
+      .map((s) => s.title);
+  }, [yearParam, branchParam, uploadSemester, uploadType, subjectsVersion]);
+
+  const handleUploadTypeSelect = (nextType: 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures') => {
+    if ((nextType === 'Lab Manual') !== (uploadType === 'Lab Manual')) {
+      setUploadSubject('');
+    }
+    setUploadType(nextType);
+  };
 
   // Supabase Cloud State
   const [supabaseConnected, setSupabaseConnected] = useState(false);
@@ -838,6 +856,7 @@ function DashboardContent() {
         setDashboardCounts({
           notes: Number(data.notesCount) || 0,
           pyqs: Number(data.pyqsCount) || 0,
+          labManuals: Number(data.labManualsCount) || 0,
         });
       }
     } catch {
@@ -873,15 +892,17 @@ function DashboardContent() {
     }
   }, [authChecked, verifiedSession, yearParam, branchParam, coordinatorSemesters]);
 
-  // 3. Sync ONLY Notes OR ONLY PYQs when Coordinator taps Notes or PYQs tab
-  const syncDocumentsByType = useCallback(async (docType: 'Notes' | 'PYQ', force = false) => {
+  // 3. Sync ONLY Notes, PYQs, OR Lab Manual when Coordinator taps the corresponding tab
+  const syncDocumentsByType = useCallback(async (docType: 'Notes' | 'PYQ' | 'Lab Manual', force = false) => {
     if (!authChecked || !verifiedSession) return;
-    const sectionKey = docType === 'PYQ' ? 'pyqs' : 'notes';
+    const sectionKey =
+      docType === 'PYQ' ? 'pyqs' : docType === 'Lab Manual' ? 'labManuals' : 'notes';
     if (!force && loadedSectionsRef.current[sectionKey]) return;
     if (inFlightSectionsRef.current.has(sectionKey)) return;
     inFlightSectionsRef.current.add(sectionKey);
 
     if (docType === 'PYQ') setIsLoadingPyqs(true);
+    else if (docType === 'Lab Manual') setIsLoadingLabManuals(true);
     else setIsLoadingNotes(true);
 
     const sem1 = coordinatorSemesters[0] || 'Semester 1';
@@ -938,14 +959,16 @@ function DashboardContent() {
                   d.year === yearParam &&
                   d.branch === branchParam &&
                   (d.semester === sem1 || d.semester === sem2) &&
-                  (d.type === 'PYQ' ? 'PYQ' : 'Notes') === docType
+                  (d.type === 'PYQ' ? 'PYQ' : d.type === 'Lab Manual' ? 'Lab Manual' : 'Notes') === docType
                 )
             );
             const normalizedSupa: NoteDocument[] = supaDocs.map((d: any) => ({
               id: d.id,
               title: d.title,
               subject: d.subject,
-              code: d.code || (docType === 'PYQ' ? 'PYQ101' : 'DOC101'),
+              code:
+                d.code ||
+                (docType === 'PYQ' ? 'PYQ101' : docType === 'Lab Manual' ? 'LAB101' : 'DOC101'),
               year: d.year,
               branch: d.branch,
               semester: d.semester,
@@ -984,7 +1007,7 @@ function DashboardContent() {
         }));
       } else {
         const localScoped = [...getDocumentsFor(yearParam, branchParam, sem1), ...getDocumentsFor(yearParam, branchParam, sem2)]
-          .filter((d) => (d.type === 'PYQ' ? 'PYQ' : 'Notes') === docType)
+          .filter((d) => (d.type === 'PYQ' ? 'PYQ' : d.type === 'Lab Manual' ? 'Lab Manual' : 'Notes') === docType)
           .map((d, i) => ({
             id: d.id || `coord-${i + 1}`,
             name: d.title,
@@ -1002,6 +1025,7 @@ function DashboardContent() {
     } finally {
       inFlightSectionsRef.current.delete(sectionKey);
       if (docType === 'PYQ') setIsLoadingPyqs(false);
+      else if (docType === 'Lab Manual') setIsLoadingLabManuals(false);
       else setIsLoadingNotes(false);
     }
   }, [authChecked, verifiedSession, yearParam, branchParam, coordinatorSemesters]);
@@ -1077,6 +1101,8 @@ function DashboardContent() {
       syncDocumentsByType('Notes');
     } else if (activeNav === 'PYQs') {
       syncDocumentsByType('PYQ');
+    } else if (activeNav === 'Lab Manual') {
+      syncDocumentsByType('Lab Manual');
     } else if (activeNav === 'Lectures') {
       syncCoordinatorLectures();
       syncCoordinatorSubjects();
@@ -1152,12 +1178,16 @@ function DashboardContent() {
   const pyqsCount = loadedFlags.pyqs
     ? files.filter((f) => f.type === 'PYQ').length
     : dashboardCounts.pyqs;
-  const totalFilesCount = notesCount + pyqsCount;
+  const labManualsCount = loadedFlags.labManuals
+    ? files.filter((f) => f.type === 'Lab Manual').length
+    : dashboardCounts.labManuals;
+  const totalFilesCount = notesCount + pyqsCount + labManualsCount;
   const storageUsedMB = (totalFilesCount * 6.8).toFixed(0);
 
   // Filtered files in Manage Material card
   const filteredFiles = useMemo(() => {
-    const targetType = activeNav === 'PYQs' ? 'PYQ' : 'Notes';
+    const targetType =
+      activeNav === 'PYQs' ? 'PYQ' : activeNav === 'Lab Manual' ? 'Lab Manual' : 'Notes';
     return files.filter((f) => {
       if (f.type !== targetType) return false;
       if (searchQuery.trim() !== '') {
@@ -1207,8 +1237,8 @@ function DashboardContent() {
       showToast('⚠️ Please select Semester.');
       return;
     }
-    if (!uploadSubject) {
-      showToast('⚠️ Please select Subject.');
+    if (!uploadSubject || !availableSubjects.includes(uploadSubject)) {
+      showToast(uploadType === 'Lab Manual' ? '⚠️ Please select Lab.' : '⚠️ Please select Subject.');
       return;
     }
     const cleanTitle = uploadFileName.trim();
@@ -1257,6 +1287,7 @@ function DashboardContent() {
         });
 
         setUploadFileName('');
+        setUploadSubject('');
         setLectureLink('');
         showToast(`🎬 Lecture "${cleanTitle}" published successfully!`);
         setActiveNav('Lectures');
@@ -1269,8 +1300,9 @@ function DashboardContent() {
       return;
     }
 
-    // REGULAR CASE: NOTES OR PYQS
-    const finalType: 'Notes' | 'PYQ' = uploadType === 'PYQ' ? 'PYQ' : 'Notes';
+    // REGULAR CASE: NOTES, PYQS, OR LAB MANUAL
+    const finalType: 'Notes' | 'PYQ' | 'Lab Manual' =
+      uploadType === 'PYQ' ? 'PYQ' : uploadType === 'Lab Manual' ? 'Lab Manual' : 'Notes';
     const fileMeta = selectedFileObj
       ? validateFileMetadataOnly(selectedFileObj.name, selectedFileObj.type, selectedFileObj.size)
       : null;
@@ -1412,13 +1444,15 @@ function DashboardContent() {
 
       saveCustomUploadedDocument(noteDoc);
 
+      const countKey =
+        finalType === 'PYQ' ? 'pyqs' : finalType === 'Lab Manual' ? 'labManuals' : 'notes';
       setFiles((prev) => [newFile, ...prev]);
       setDashboardCounts((prev) => ({
         ...prev,
-        [finalType === 'PYQ' ? 'pyqs' : 'notes']:
-          prev[finalType === 'PYQ' ? 'pyqs' : 'notes'] + 1,
+        [countKey]: prev[countKey] + 1,
       }));
       setUploadFileName('');
+      setUploadSubject('');
       setUploadOwner('');
       setSelectedFileObj(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -1431,7 +1465,9 @@ function DashboardContent() {
         showToast(`✅ "${newFile.name}" by ${finalOwner} uploaded to ${finalSem}!`);
       }
       
-      setActiveNav(finalType === 'PYQ' ? 'PYQs' : 'Notes');
+      setActiveNav(
+        finalType === 'PYQ' ? 'PYQs' : finalType === 'Lab Manual' ? 'Lab Manual' : 'Notes'
+      );
     } catch (err: any) {
       console.error('Upload error:', err);
       setIsUploading(false);
@@ -1466,7 +1502,12 @@ function DashboardContent() {
 
         setFiles((prev) => prev.filter((f) => f.id !== id));
         if (fileToDelete) {
-          const countKey = fileToDelete.type === 'PYQ' ? 'pyqs' : 'notes';
+          const countKey =
+            fileToDelete.type === 'PYQ'
+              ? 'pyqs'
+              : fileToDelete.type === 'Lab Manual'
+              ? 'labManuals'
+              : 'notes';
           setDashboardCounts((prev) => ({
             ...prev,
             [countKey]: Math.max(0, prev[countKey] - 1),
@@ -1493,7 +1534,8 @@ function DashboardContent() {
     const formatted = newEditName.trim();
     const targetId = editingFile.id;
     const targetType = editingFile.type;
-    const finalEditedName = isPdfFile(editingFile.name)
+    const isOriginalPdf = isPdfFile(editingFile.file_url || editingFile.file_path || editingFile.name);
+    const finalEditedName = isOriginalPdf
       ? formatted
       : resolveDocumentFilename(formatted, editingFile.name);
 
@@ -1725,21 +1767,22 @@ function DashboardContent() {
     }
   };
 
-  // Handle Add Subject Submit
+  // Handle Add Subject / Lab Submit
   const handleAddSubjectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isAddingSubject) return;
     const cleanTitle = newSubjectTitle.trim();
     if (!cleanTitle) {
-      showToast('⚠️ Please enter subject title!');
+      showToast(`⚠️ Please enter ${newSubjectCategory === 'Lab' ? 'lab' : 'subject'} title!`);
       return;
     }
-    const alphaPrefix = cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || 'SUB';
+    const alphaPrefix = cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || (newSubjectCategory === 'Lab' ? 'LAB' : 'SUB');
     const cleanCode = newSubjectCode.trim() || `${alphaPrefix}101`;
 
     const newSubj: SubjectMeta = {
       title: cleanTitle,
       code: cleanCode,
+      category: newSubjectCategory,
       unitSnippets: [
         `${cleanTitle} Unit 1 fundamental concepts, definitions, and theory.`,
         `${cleanTitle} Unit 2 analytical models, problem solving, and derivations.`,
@@ -1754,7 +1797,7 @@ function DashboardContent() {
 
     const existingSubjs = getSubjectsFor(yearParam, branchParam, activeSubjectSemester);
     if (existingSubjs.some((s) => s.title.toLowerCase() === cleanTitle.toLowerCase())) {
-      showToast(`⚠️ Subject "${cleanTitle}" already exists in ${activeSubjectSemester}!`);
+      showToast(`⚠️ "${cleanTitle}" already exists in ${activeSubjectSemester}!`);
       return;
     }
 
@@ -1762,15 +1805,18 @@ function DashboardContent() {
     try {
       const ok = await insertSubjectToSupabase(yearParam, branchParam, activeSubjectSemester, newSubj);
       if (!ok) {
-        showToast(`⚠️ Could not add subject "${cleanTitle}" to server database.`);
+        showToast(`⚠️ ${lastSubjectServiceError || `Could not add "${cleanTitle}" to server database.`}`);
         return;
       }
 
       addSubjectFor(yearParam, branchParam, activeSubjectSemester, newSubj);
       setNewSubjectTitle('');
       setNewSubjectCode('');
+      setNewSubjectCategory('Subject');
       setSubjectsVersion((v) => v + 1);
-      showToast(`✅ Subject "${cleanTitle}" added to ${activeSubjectSemester}!`);
+      showToast(
+        `✅ ${newSubjectCategory === 'Lab' ? 'Lab' : 'Subject'} "${cleanTitle}" added to ${activeSubjectSemester}!`
+      );
     } finally {
       setIsAddingSubject(false);
     }
@@ -1784,10 +1830,13 @@ function DashboardContent() {
       onConfirm: async () => {
         const ok = await deleteSubjectFromSupabase(yearParam, branchParam, activeSubjectSemester, subjTitle);
         if (!ok) {
-          showToast(`⚠️ Could not delete subject "${subjTitle}" from server database.`);
+          showToast(`⚠️ ${lastSubjectServiceError || `Could not delete "${subjTitle}" from server database.`}`);
           return;
         }
         deleteSubjectFor(yearParam, branchParam, activeSubjectSemester, subjTitle);
+        if (uploadSemester === activeSubjectSemester && uploadSubject === subjTitle) {
+          setUploadSubject('');
+        }
         setSubjectsVersion((v) => v + 1);
         showToast(`🗑️ Subject "${subjTitle}" deleted from ${activeSubjectSemester}!`);
       }
@@ -1799,21 +1848,45 @@ function DashboardContent() {
     if (isSavingEdit || !editingSubject || !editSubjectTitle.trim()) return;
     const oldTitle = editingSubject.title;
     const cleanTitle = editSubjectTitle.trim();
-    const alphaPrefix = cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || 'SUB';
+    const existingSubjs = getSubjectsFor(yearParam, branchParam, activeSubjectSemester);
+    const duplicate = existingSubjs.find(
+      (s) => s.title !== oldTitle && s.title.toLowerCase() === cleanTitle.toLowerCase()
+    );
+    if (duplicate) {
+      showToast(`⚠️ "${duplicate.title}" already exists in ${activeSubjectSemester}!`);
+      return;
+    }
+
+    const alphaPrefix =
+      cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) ||
+      (editSubjectCategory === 'Lab' ? 'LAB' : 'SUB');
     const cleanCode = editSubjectCode.trim() || `${alphaPrefix}101`;
 
     setIsSavingEdit(true);
     try {
-      const ok = await updateSubjectInSupabase(yearParam, branchParam, activeSubjectSemester, oldTitle, cleanTitle, cleanCode);
+      const ok = await updateSubjectInSupabase(
+        yearParam,
+        branchParam,
+        activeSubjectSemester,
+        oldTitle,
+        cleanTitle,
+        cleanCode,
+        editSubjectCategory
+      );
       if (!ok) {
-        showToast('⚠️ Failed to update subject on server database.');
+        showToast(`⚠️ ${lastSubjectServiceError || 'Failed to update subject on server database.'}`);
         return;
       }
 
       updateSubjectFor(yearParam, branchParam, activeSubjectSemester, oldTitle, {
         title: cleanTitle,
-        code: cleanCode
+        code: cleanCode,
+        category: editSubjectCategory,
       });
+
+      if (uploadSemester === activeSubjectSemester && uploadSubject === oldTitle) {
+        setUploadSubject('');
+      }
 
       // Update files & lectures in memory if subject was renamed
       if (oldTitle !== cleanTitle) {
@@ -1822,17 +1895,29 @@ function DashboardContent() {
       }
 
       setSubjectsVersion((v) => v + 1);
-      showToast(`✏️ Subject updated to "${cleanTitle}" in database!`);
+      showToast(`✏️ ${editSubjectCategory === 'Lab' ? 'Lab' : 'Subject'} updated to "${cleanTitle}" in database!`);
       setEditingSubject(null);
       setEditSubjectTitle('');
       setEditSubjectCode('');
+      setEditSubjectCategory('Subject');
     } finally {
       setIsSavingEdit(false);
     }
   };
 
   // Navigation handlers
-  const navigateToSection = (section: 'Dashboard' | 'Upload' | 'Notes' | 'PYQs' | 'Lectures' | 'Add Subject' | 'Issues' | 'Talking Admin') => {
+  const navigateToSection = (
+    section:
+      | 'Dashboard'
+      | 'Upload'
+      | 'Notes'
+      | 'PYQs'
+      | 'Lab Manual'
+      | 'Lectures'
+      | 'Add Subject'
+      | 'Issues'
+      | 'Talking Admin'
+  ) => {
     setActiveNav(section);
     setIsMobileSidebarOpen(false);
     mainContentRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2033,6 +2118,19 @@ function DashboardContent() {
               <span>PYQs</span>
             </button>
 
+            {/* 6. Lab Manual */}
+            <button
+              onClick={() => navigateToSection('Lab Manual')}
+              className={`w-full flex items-center space-x-3.5 px-4 py-3 rounded-2xl text-sm font-semibold transition-all cursor-pointer ${
+                activeNav === 'Lab Manual'
+                  ? 'bg-[#3b49df] text-white shadow-md'
+                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+            >
+              <FlaskConical className="w-5 h-5" />
+              <span>Lab Manual</span>
+            </button>
+
             {/* 6. Lectures */}
             <button
               onClick={() => navigateToSection('Lectures')}
@@ -2161,7 +2259,7 @@ function DashboardContent() {
                 Branch Coordinator
               </h1>
               <p className="text-xs sm:text-sm text-slate-500">
-                Manage Notes & PYQs for your Branch
+                Manage Notes, PYQs, Lab Manuals &amp; Lectures for your Branch
               </p>
             </div>
           </div>
@@ -2210,6 +2308,17 @@ function DashboardContent() {
                       type="button"
                       onClick={() => {
                         setShowUserMenu(false);
+                        setShowStorageModal(true);
+                      }}
+                      className="w-full flex items-center space-x-2.5 px-3 py-2 rounded-xl text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer text-left"
+                    >
+                      <HardDrive className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Storage Breakdown</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowUserMenu(false);
                         performCoordinatorLogout(false);
                       }}
                       className="w-full flex items-center space-x-2.5 px-3 py-2 rounded-xl text-red-600 hover:bg-red-50 transition-colors cursor-pointer text-left"
@@ -2253,9 +2362,29 @@ function DashboardContent() {
            ========================================================================= */}
         {activeNav === 'Dashboard' && (
           <div className="space-y-6 animate-in fade-in duration-200">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Repository Overview
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  loadedSectionsRef.current.notes = false;
+                  loadedSectionsRef.current.pyqs = false;
+                  loadedSectionsRef.current.labManuals = false;
+                  setLoadedFlags({ notes: false, pyqs: false, labManuals: false });
+                  syncDashboardCounts(true);
+                }}
+                disabled={isLoadingCounts}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-200/80 hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingCounts ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
             
-            {/* 3 Stat KPI Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
+            {/* 4 Stat KPI Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
               
               {/* 1. Notes Stat -> Clickable: Navigates to Notes view */}
               <button
@@ -2289,7 +2418,23 @@ function DashboardContent() {
                 </div>
               </button>
 
-              {/* 3. Total Files Stat -> Clickable: Navigates to Notes view */}
+              {/* 3. Lab Manuals Stat -> Clickable: Navigates to Lab Manual view */}
+              <button
+                onClick={() => navigateToSection('Lab Manual')}
+                className="bg-white rounded-3xl border border-slate-100 p-5 sm:p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] hover:shadow-md hover:border-teal-200 transition-all text-left flex items-center space-x-4 cursor-pointer group"
+              >
+                <div className="w-12 h-12 rounded-2xl bg-teal-50/80 group-hover:bg-teal-600 group-hover:text-white text-teal-600 flex items-center justify-center shrink-0 transition-colors">
+                  <FlaskConical className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-xs text-slate-500 font-medium block group-hover:text-teal-600 transition-colors">Lab Manuals</span>
+                  <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
+                    {isLoadingCounts && !loadedFlags.labManuals ? '...' : labManualsCount}
+                  </span>
+                </div>
+              </button>
+
+              {/* 4. Total Files Stat -> Clickable: Navigates to Notes view */}
               <button
                 onClick={() => navigateToSection('Notes')}
                 className="bg-white rounded-3xl border border-slate-100 p-5 sm:p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] hover:shadow-md hover:border-emerald-200 transition-all text-left flex items-center space-x-4 cursor-pointer group"
@@ -2300,7 +2445,7 @@ function DashboardContent() {
                 <div>
                   <span className="text-xs text-slate-500 font-medium block group-hover:text-emerald-600 transition-colors">Total Files</span>
                   <span className="text-2xl sm:text-3xl font-extrabold text-slate-900">
-                    {isLoadingCounts && !loadedFlags.notes && !loadedFlags.pyqs ? '...' : totalFilesCount}
+                    {isLoadingCounts && !loadedFlags.notes && !loadedFlags.pyqs && !loadedFlags.labManuals ? '...' : totalFilesCount}
                   </span>
                 </div>
               </button>
@@ -2318,7 +2463,7 @@ function DashboardContent() {
                   </div>
                   <h3 className="text-lg font-bold text-slate-900">Upload New Material</h3>
                   <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
-                    Upload handwritten notes, lecture slides, and university PYQ papers for {branchParam} ({yearParam}).
+                    Upload handwritten notes, lab manuals, university PYQs, and video lectures for {branchParam} ({yearParam}).
                   </p>
                 </div>
                 <button
@@ -2336,25 +2481,32 @@ function DashboardContent() {
                   <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
                     <FileText className="w-6 h-6" />
                   </div>
-                  <h3 className="text-lg font-bold text-slate-900">Notes & PYQs Repository</h3>
+                  <h3 className="text-lg font-bold text-slate-900">Materials Repository</h3>
                   <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
                     Browse, search, preview, rename, and download your branch&apos;s {totalFilesCount} active documents.
                   </p>
                 </div>
-                <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
                   <button
                     onClick={() => navigateToSection('Notes')}
-                    className="py-3 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-1.5 transition-all shadow-sm cursor-pointer"
+                    className="py-3 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-2xl text-xs font-bold flex items-center justify-center space-x-1.5 transition-all shadow-sm cursor-pointer"
                   >
                     <FileText className="w-4 h-4" />
-                    <span>View Notes</span>
+                    <span>Notes</span>
                   </button>
                   <button
                     onClick={() => navigateToSection('PYQs')}
-                    className="py-3 px-3 bg-[#3b49df] hover:bg-[#323fc0] text-white rounded-2xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-1.5 transition-all shadow-sm cursor-pointer"
+                    className="py-3 px-3 bg-[#3b49df] hover:bg-[#323fc0] text-white rounded-2xl text-xs font-bold flex items-center justify-center space-x-1.5 transition-all shadow-sm cursor-pointer"
                   >
                     <HelpCircle className="w-4 h-4" />
-                    <span>View PYQs</span>
+                    <span>PYQs</span>
+                  </button>
+                  <button
+                    onClick={() => navigateToSection('Lab Manual')}
+                    className="py-3 px-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-2xl text-xs font-bold flex items-center justify-center space-x-1.5 transition-all shadow-sm cursor-pointer"
+                  >
+                    <FlaskConical className="w-4 h-4" />
+                    <span>Lab Manual</span>
                   </button>
                 </div>
               </div>
@@ -2411,9 +2563,11 @@ function DashboardContent() {
                   </div>
                 </div>
 
-                {/* 2. Subject Dropdown */}
+                {/* 2. Subject / Lab Dropdown */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700 block">Subject</label>
+                  <label className="text-xs font-semibold text-slate-700 block">
+                    {uploadType === 'Lab Manual' ? 'Lab' : 'Subject'}
+                  </label>
                   <div className="relative">
                     <select
                       disabled={!uploadSemester}
@@ -2425,26 +2579,44 @@ function DashboardContent() {
                           : 'bg-white border-slate-200/90 text-slate-800 cursor-pointer'
                       }`}
                     >
-                      <option value="">{uploadSemester ? 'Select Subject' : 'Select Semester First'}</option>
+                      <option value="">
+                        {!uploadSemester
+                          ? 'Select Semester First'
+                          : uploadType === 'Lab Manual'
+                          ? availableSubjects.length === 0
+                            ? 'No Labs added for this semester yet'
+                            : 'Select Lab'
+                          : availableSubjects.length === 0
+                          ? 'No Subjects added for this semester yet'
+                          : 'Select Subject'}
+                      </option>
                       {availableSubjects.map((subj) => (
                         <option key={subj} value={subj}>{subj}</option>
                       ))}
                     </select>
                     <ChevronDown className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
                   </div>
+                  {uploadType === 'Lab Manual' && uploadSemester && availableSubjects.length === 0 && (
+                    <p className="text-[11px] text-amber-600 font-medium">
+                      Tip: Add a Lab in &ldquo;Add Subject&rdquo; first by selecting Category = Lab.
+                    </p>
+                  )}
                 </div>
 
-                {/* 3. Material Type Dropdown (Notes, PYQ, or Lectures) */}
+                {/* 3. Material Type Dropdown (Notes, PYQ, Lab Manual, or Lectures) */}
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-slate-700 block">Type</label>
                   <div className="relative">
                     <select
                       value={uploadType}
-                      onChange={(e) => setUploadType(e.target.value as 'Notes' | 'PYQ' | 'Lectures')}
+                      onChange={(e) => {
+                        handleUploadTypeSelect(e.target.value as 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures');
+                      }}
                       className="w-full h-13 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent cursor-pointer pr-10 shadow-sm"
                     >
                       <option value="Notes">Notes</option>
                       <option value="PYQ">PYQ</option>
+                      <option value="Lab Manual">Lab Manual</option>
                       <option value="Lectures">Lectures</option>
                     </select>
                     <ChevronDown className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -2576,7 +2748,7 @@ function DashboardContent() {
                             : uploadProgress !== null
                             ? `Uploading (${uploadProgress.percent}%)...`
                             : 'Saving...')
-                        : (uploadType === 'Lectures' ? 'Publish Video Lecture' : uploadType === 'PYQ' ? 'Upload PYQ Paper' : 'Upload Notes')}
+                        : (uploadType === 'Lectures' ? 'Publish Video Lecture' : uploadType === 'PYQ' ? 'Upload PYQ Paper' : uploadType === 'Lab Manual' ? 'Upload Lab Manual' : 'Upload Notes')}
                     </span>
                   </button>
                 </div>
@@ -2588,25 +2760,35 @@ function DashboardContent() {
         )}
 
         {/* =========================================================================
-            VIEW 3: NOTES / PYQS REPOSITORY (Shows ONLY the Selected Repository Box)
+            VIEW 3: NOTES / PYQS / LAB MANUAL REPOSITORY
            ========================================================================= */}
-        {(activeNav === 'Notes' || activeNav === 'PYQs') && (
+        {(activeNav === 'Notes' || activeNav === 'PYQs' || activeNav === 'Lab Manual') && (
           <div className="w-full animate-in fade-in duration-200">
             <div id="manage-section" className="bg-white rounded-3xl border border-slate-100 p-6 sm:p-8 shadow-[0_2px_16px_rgba(0,0,0,0.03)] space-y-6">
               
               {/* Header */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
                 <div className="flex items-center space-x-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                  <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
+                    activeNav === 'Lab Manual'
+                      ? 'bg-emerald-50 text-emerald-600'
+                      : 'bg-indigo-50 text-indigo-600'
+                  }`}>
                     {activeNav === 'Notes' ? (
                       <FileText className="w-5 h-5" />
+                    ) : activeNav === 'Lab Manual' ? (
+                      <FlaskConical className="w-5 h-5" />
                     ) : (
                       <HelpCircle className="w-5 h-5" />
                     )}
                   </div>
                   <div>
                     <h3 className="text-lg font-bold text-slate-900">
-                      {activeNav === 'Notes' ? 'Manage Notes Repository' : 'Manage PYQs Repository'}
+                      {activeNav === 'Notes'
+                        ? 'Manage Notes Repository'
+                        : activeNav === 'Lab Manual'
+                        ? 'Manage Lab Manuals Repository'
+                        : 'Manage PYQs Repository'}
                     </h3>
                     <p className="text-xs text-slate-500">
                       {branchParam} • {yearParam}
@@ -2617,15 +2799,43 @@ function DashboardContent() {
                 <div className="flex items-center space-x-2 sm:space-x-3 flex-wrap">
                   <button
                     type="button"
-                    onClick={() => syncDocumentsByType(activeNav === 'PYQs' ? 'PYQ' : 'Notes', true)}
-                    disabled={activeNav === 'PYQs' ? isLoadingPyqs : isLoadingNotes}
+                    onClick={() =>
+                      syncDocumentsByType(
+                        activeNav === 'PYQs' ? 'PYQ' : activeNav === 'Lab Manual' ? 'Lab Manual' : 'Notes',
+                        true
+                      )
+                    }
+                    disabled={
+                      activeNav === 'PYQs'
+                        ? isLoadingPyqs
+                        : activeNav === 'Lab Manual'
+                        ? isLoadingLabManuals
+                        : isLoadingNotes
+                    }
                     className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${(activeNav === 'PYQs' ? isLoadingPyqs : isLoadingNotes) ? 'animate-spin' : ''}`} />
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${
+                        (
+                          activeNav === 'PYQs'
+                            ? isLoadingPyqs
+                            : activeNav === 'Lab Manual'
+                            ? isLoadingLabManuals
+                            : isLoadingNotes
+                        )
+                          ? 'animate-spin'
+                          : ''
+                      }`}
+                    />
                     <span>Refresh</span>
                   </button>
                   <button
-                    onClick={() => navigateToSection('Upload')}
+                    onClick={() => {
+                      if (activeNav === 'Lab Manual') handleUploadTypeSelect('Lab Manual');
+                      else if (activeNav === 'PYQs') handleUploadTypeSelect('PYQ');
+                      else handleUploadTypeSelect('Notes');
+                      navigateToSection('Upload');
+                    }}
                     className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -2660,10 +2870,18 @@ function DashboardContent() {
 
               {/* Files List */}
               <div className="space-y-3 max-h-[500px] overflow-y-auto pr-1 pb-32 sm:pb-10">
-                {(activeNav === 'PYQs' ? isLoadingPyqs : isLoadingNotes) && filteredFiles.length === 0 ? (
+                {(
+                  activeNav === 'PYQs'
+                    ? isLoadingPyqs
+                    : activeNav === 'Lab Manual'
+                    ? isLoadingLabManuals
+                    : isLoadingNotes
+                ) && filteredFiles.length === 0 ? (
                   <div className="p-10 text-center text-slate-500 text-xs bg-slate-50 rounded-2xl flex flex-col items-center justify-center space-y-2">
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
-                    <span>Loading {activeNav === 'PYQs' ? 'PYQs' : 'Notes'}...</span>
+                    <span>
+                      Loading {activeNav === 'PYQs' ? 'PYQs' : activeNav === 'Lab Manual' ? 'Lab Manuals' : 'Notes'}...
+                    </span>
                   </div>
                 ) : filteredFiles.length > 0 ? (
                   filteredFiles.map((file, idx) => {
@@ -2828,7 +3046,17 @@ function DashboardContent() {
                   })
                 ) : (
                   <div className="p-8 text-center text-slate-400 text-xs bg-slate-50 rounded-2xl space-y-2">
-                    <p>No {activeNav === 'Notes' ? 'Notes' : activeNav === 'PYQs' ? 'PYQ' : ''} files found matching your search.</p>
+                    <p>
+                      No{' '}
+                      {activeNav === 'Notes'
+                        ? 'Notes'
+                        : activeNav === 'PYQs'
+                        ? 'PYQ'
+                        : activeNav === 'Lab Manual'
+                        ? 'Lab Manual'
+                        : ''}{' '}
+                      files found matching your search.
+                    </p>
                     {searchQuery && (
                       <button
                         onClick={() => setSearchQuery('')}
@@ -2881,7 +3109,7 @@ function DashboardContent() {
                   </span>
                   <button
                     onClick={() => {
-                      setUploadType('Lectures');
+                      handleUploadTypeSelect('Lectures');
                       navigateToSection('Upload');
                     }}
                     className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs font-semibold transition-all cursor-pointer shadow-sm"
@@ -2924,7 +3152,7 @@ function DashboardContent() {
                     <p>No lectures found matching your search.</p>
                     <button
                       onClick={() => {
-                        setUploadType('Lectures');
+                        handleUploadTypeSelect('Lectures');
                         navigateToSection('Upload');
                       }}
                       className="text-indigo-600 font-semibold text-xs hover:underline cursor-pointer"
@@ -3080,9 +3308,9 @@ function DashboardContent() {
                     <BookOpen className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-lg font-bold text-slate-900">Manage Semester Subjects</h3>
+                    <h3 className="text-lg font-bold text-slate-900">Manage Semester Subjects &amp; Labs</h3>
                     <p className="text-xs text-slate-500">
-                      Add or delete subjects for {branchParam} ({yearParam}). Changes sync live across Student Search &amp; Upload forms.
+                      Add subjects or labs for {branchParam} ({yearParam}). Labs appear cleanly under Student Lab Manual search.
                     </p>
                   </div>
                 </div>
@@ -3117,36 +3345,68 @@ function DashboardContent() {
                 </div>
               </div>
 
-              {/* Step 2: Add New Subject Form */}
+              {/* Step 2: Add New Subject or Lab Form */}
               <form onSubmit={handleAddSubjectSubmit} className="pt-2 border-t border-slate-100 space-y-4">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                  Add New Subject to {activeSubjectSemester}
-                </h4>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Add New {newSubjectCategory} to {activeSubjectSemester}
+                  </h4>
+                  <div className="inline-flex rounded-xl bg-slate-100 p-1 self-start sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => setNewSubjectCategory('Subject')}
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center space-x-1.5 ${
+                        newSubjectCategory === 'Subject'
+                          ? 'bg-white text-indigo-700 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>Subject</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewSubjectCategory('Lab')}
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center space-x-1.5 ${
+                        newSubjectCategory === 'Lab'
+                          ? 'bg-white text-emerald-700 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      <span>Lab</span>
+                    </button>
+                  </div>
+                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="sm:col-span-2 space-y-1">
                     <label className="text-xs font-semibold text-slate-700 block">
-                      Subject Name <span className="text-red-500">*</span>
+                      {newSubjectCategory === 'Lab' ? 'Lab Name' : 'Subject Name'} <span className="text-red-500">*</span>
                     </label>
                     <input
                       type="text"
                       required
                       value={newSubjectTitle}
                       onChange={(e) => setNewSubjectTitle(e.target.value)}
-                      placeholder="e.g. Artificial Intelligence & Expert Systems"
+                      placeholder={
+                        newSubjectCategory === 'Lab'
+                          ? 'e.g. Data Structures & Algorithms Lab'
+                          : 'e.g. Artificial Intelligence & Expert Systems'
+                      }
                       className="w-full h-12 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent shadow-sm"
                     />
                   </div>
 
                   <div className="space-y-1">
                     <label className="text-xs font-semibold text-slate-700 block">
-                      Subject Code (Optional)
+                      {newSubjectCategory === 'Lab' ? 'Lab Code (Optional)' : 'Subject Code (Optional)'}
                     </label>
                     <input
                       type="text"
                       value={newSubjectCode}
                       onChange={(e) => setNewSubjectCode(e.target.value)}
-                      placeholder="e.g. CS501"
+                      placeholder={newSubjectCategory === 'Lab' ? 'e.g. CS351' : 'e.g. CS501'}
                       className="w-full h-12 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent shadow-sm"
                     />
                   </div>
@@ -3155,21 +3415,29 @@ function DashboardContent() {
                 <button
                   type="submit"
                   disabled={isAddingSubject}
-                  className="px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-md shadow-indigo-100 hover:shadow-lg transition-all inline-flex items-center space-x-2 cursor-pointer"
+                  className={`px-6 py-3 rounded-2xl disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-md hover:shadow-lg transition-all inline-flex items-center space-x-2 cursor-pointer ${
+                    newSubjectCategory === 'Lab'
+                      ? 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-100'
+                      : 'bg-[#3b49df] hover:bg-[#323fc0] shadow-indigo-100'
+                  }`}
                 >
                   <Plus className="w-4 h-4" />
-                  <span>{isAddingSubject ? 'Adding Subject...' : `Add Subject to ${activeSubjectSemester}`}</span>
+                  <span>
+                    {isAddingSubject
+                      ? `Adding ${newSubjectCategory}...`
+                      : `Add ${newSubjectCategory} to ${activeSubjectSemester}`}
+                  </span>
                 </button>
               </form>
             </div>
 
-            {/* List of Active Subjects for selected semester */}
+            {/* List of Active Subjects & Labs for selected semester */}
             <div className="bg-white rounded-3xl border border-slate-100 p-6 sm:p-8 shadow-[0_2px_16px_rgba(0,0,0,0.03)] space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <div className="flex items-center space-x-2">
                   <BookOpen className="w-5 h-5 text-indigo-600" />
                   <h4 className="text-base font-bold text-slate-900">
-                    Active Subjects in {activeSubjectSemester} ({currentSemesterSubjects.length})
+                    Active Subjects &amp; Labs in {activeSubjectSemester} ({currentSemesterSubjects.length})
                   </h4>
                 </div>
                 <span className="text-xs text-slate-500 font-medium">
@@ -3179,23 +3447,38 @@ function DashboardContent() {
 
               {currentSemesterSubjects.length === 0 ? (
                 <div className="text-center py-10 text-slate-400 text-sm">
-                  No subjects in this semester yet. Use the form above to add a subject!
+                  No subjects or labs in this semester yet. Use the form above to add one!
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                  {currentSemesterSubjects.map((subj) => (
+                  {currentSemesterSubjects.map((subj) => {
+                    const isLabItem = subj.category === 'Lab';
+                    return (
                     <div
                       key={subj.code + subj.title}
                       className="p-4 rounded-2xl bg-slate-50/70 hover:bg-white border border-slate-200/80 hover:border-indigo-300 transition-all shadow-sm flex items-center justify-between gap-3 group"
                     >
                       <div className="flex items-center space-x-3 overflow-hidden">
-                        <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0 border border-indigo-100">
-                          {subj.code.slice(0, 3)}
+                        <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-[10px] shrink-0 border ${
+                          isLabItem
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-indigo-50 text-indigo-700 border-indigo-100'
+                        }`}>
+                          {isLabItem ? <FlaskConical className="w-4 h-4" /> : subj.code.slice(0, 3)}
                         </div>
                         <div className="overflow-hidden">
-                          <h5 className="text-sm font-bold text-slate-800 truncate" title={subj.title}>
-                            {subj.title}
-                          </h5>
+                          <div className="flex items-center space-x-1.5">
+                            <h5 className="text-sm font-bold text-slate-800 truncate" title={subj.title}>
+                              {subj.title}
+                            </h5>
+                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                              isLabItem
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : 'bg-slate-200/70 text-slate-600'
+                            }`}>
+                              {isLabItem ? 'Lab' : 'Subject'}
+                            </span>
+                          </div>
                           <span className="text-xs text-slate-400 font-semibold">{subj.code}</span>
                         </div>
                       </div>
@@ -3208,6 +3491,7 @@ function DashboardContent() {
                             setEditingSubject(subj);
                             setEditSubjectTitle(subj.title);
                             setEditSubjectCode(subj.code);
+                            setEditSubjectCategory(subj.category === 'Lab' ? 'Lab' : 'Subject');
                           }}
                           title={`Edit ${subj.title}`}
                           className="w-8 h-8 rounded-xl hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
@@ -3226,7 +3510,8 @@ function DashboardContent() {
                         </button>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </div>
@@ -3578,6 +3863,10 @@ function DashboardContent() {
                 <span className="font-bold text-blue-600">{pyqsCount} files (~{(pyqsCount * 6.8).toFixed(1)} MB)</span>
               </div>
               <div className="flex justify-between items-center py-2 border-b border-slate-50">
+                <span className="text-slate-500">Lab Manuals Volume:</span>
+                <span className="font-bold text-emerald-600">{labManualsCount} files (~{(labManualsCount * 6.8).toFixed(1)} MB)</span>
+              </div>
+              <div className="flex justify-between items-center py-2 border-b border-slate-50">
                 <span className="text-slate-500">Current Total:</span>
                 <span className="font-extrabold text-slate-900">{storageUsedMB} MB of 10,000 MB (10 GB)</span>
               </div>
@@ -3713,8 +4002,14 @@ function DashboardContent() {
           <div className="my-auto bg-white rounded-3xl p-6 sm:p-7 max-w-md w-full shadow-2xl border border-slate-100 space-y-4 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center space-x-2">
-                <BookOpen className="w-4 h-4 text-indigo-600" />
-                <h4 className="text-base font-bold text-slate-900">Edit Subject</h4>
+                {editSubjectCategory === 'Lab' ? (
+                  <FlaskConical className="w-4 h-4 text-emerald-600" />
+                ) : (
+                  <BookOpen className="w-4 h-4 text-indigo-600" />
+                )}
+                <h4 className="text-base font-bold text-slate-900">
+                  Edit {editSubjectCategory}
+                </h4>
               </div>
               <button onClick={() => setEditingSubject(null)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-5 h-5" />
@@ -3722,23 +4017,57 @@ function DashboardContent() {
             </div>
             <div className="space-y-3">
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 block">Subject Name</label>
+                <label className="text-xs font-semibold text-slate-700 block">Category</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditSubjectCategory('Subject')}
+                    className={`h-10 rounded-xl border text-xs font-bold flex items-center justify-center space-x-1.5 cursor-pointer transition-all ${
+                      editSubjectCategory === 'Subject'
+                        ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>Subject</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditSubjectCategory('Lab')}
+                    className={`h-10 rounded-xl border text-xs font-bold flex items-center justify-center space-x-1.5 cursor-pointer transition-all ${
+                      editSubjectCategory === 'Lab'
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-700'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    <span>Lab</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-slate-700 block">
+                  {editSubjectCategory === 'Lab' ? 'Lab Name' : 'Subject Name'}
+                </label>
                 <input
                   type="text"
                   value={editSubjectTitle}
                   onChange={(e) => setEditSubjectTitle(e.target.value)}
-                  placeholder="Subject Name"
+                  placeholder={editSubjectCategory === 'Lab' ? 'Lab Name' : 'Subject Name'}
                   className="w-full h-12 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 block">Subject Code</label>
+                <label className="text-xs font-semibold text-slate-700 block">
+                  {editSubjectCategory === 'Lab' ? 'Lab Code' : 'Subject Code'}
+                </label>
                 <input
                   type="text"
                   value={editSubjectCode}
                   onChange={(e) => setEditSubjectCode(e.target.value)}
-                  placeholder="e.g. CS501"
+                  placeholder={editSubjectCategory === 'Lab' ? 'e.g. CS351' : 'e.g. CS501'}
                   className="w-full h-12 px-4 rounded-2xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-400"
                 />
               </div>

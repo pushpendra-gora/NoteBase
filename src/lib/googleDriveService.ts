@@ -495,7 +495,7 @@ export async function deletePdfFromGoogleDrive(_fileUrlOrPath?: string): Promise
 
 export async function deleteDocumentEverywhere(params: {
   id: string;
-  type?: 'Notes' | 'PYQ' | 'PYQs';
+  type?: 'Notes' | 'PYQ' | 'PYQs' | 'Lab Manual';
   fileUrl?: string;
   filePath?: string;
   skipCount?: boolean;

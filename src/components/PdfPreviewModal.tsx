@@ -155,7 +155,9 @@ export default function PdfPreviewModal({
 
     const closeThisPdf = () => {
       try {
-        getAndroidBridge()?.closeNativePdf?.();
+        if (isAndroidBridgeReady()) {
+          getAndroidBridge()?.closeNativePdf?.();
+        }
       } catch {}
       onCloseRef.current();
       return true;
@@ -185,14 +187,56 @@ export default function PdfPreviewModal({
     return Math.sqrt(dx * dx + dy * dy);
   };
 
+  const isMouseDraggingRef = useRef(false);
+  const lastMousePosRef = useRef({ x: 0, y: 0 });
+  const [isDraggingPan, setIsDraggingPan] = useState(false);
+
+  const clampPan = (x: number, y: number, zoom: number) => {
+    const cw = pdfContainerRef.current?.clientWidth || 360;
+    const ch = pdfContainerRef.current?.clientHeight || 560;
+    const maxPanX = Math.max(0, ((zoom - 100) / 100) * (cw * 0.5));
+    const maxPanY = Math.max(0, ((zoom - 100) / 100) * (ch * 0.5));
+    return {
+      x: Math.max(-maxPanX, Math.min(maxPanX, x)),
+      y: Math.max(-maxPanY, Math.min(maxPanY, y)),
+    };
+  };
+
+  const handleImageMouseDown = (e: React.MouseEvent) => {
+    if (zoomLevelFloatRef.current <= 100 || e.button !== 0) return;
+    e.preventDefault();
+    isMouseDraggingRef.current = true;
+    lastMousePosRef.current = { x: e.clientX, y: e.clientY };
+    setIsDraggingPan(true);
+  };
+
+  const handleImageMouseMove = (e: React.MouseEvent) => {
+    if (!isMouseDraggingRef.current || zoomLevelFloatRef.current <= 100) return;
+    const deltaX = e.clientX - lastMousePosRef.current.x;
+    const deltaY = e.clientY - lastMousePosRef.current.y;
+    lastMousePosRef.current = { x: e.clientX, y: e.clientY };
+    setPanPosition((prev) => clampPan(prev.x + deltaX, prev.y + deltaY, zoomLevelFloatRef.current));
+  };
+
+  const handleImageMouseUp = () => {
+    if (isMouseDraggingRef.current) {
+      isMouseDraggingRef.current = false;
+      setIsDraggingPan(false);
+    }
+  };
+
   const handlePdfTouchStart = (e: React.TouchEvent) => {
     if (e.touches.length === 2) {
       isPinchingRef.current = true;
+      setIsDraggingPan(true);
       initialTouchDistRef.current = getTouchesDistance(e);
       initialTouchZoomRef.current = zoomLevelFloatRef.current;
     } else if (e.touches.length === 1) {
       isPinchingRef.current = false;
       lastTouchPosRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      if (zoomLevelFloatRef.current > 100) {
+        setIsDraggingPan(true);
+      }
 
       const now = Date.now();
       if (now - lastTapTimeRef.current < 300) {
@@ -228,20 +272,16 @@ export default function PdfPreviewModal({
       const deltaY = e.touches[0].clientY - lastTouchPosRef.current.y;
       lastTouchPosRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
 
-      const cw = pdfContainerRef.current?.clientWidth || 360;
-      const ch = pdfContainerRef.current?.clientHeight || 560;
-      const maxPanX = Math.max(0, ((currentZoom - 100) / 100) * (cw * 0.45));
-      const maxPanY = Math.max(0, ((currentZoom - 100) / 100) * (ch * 0.45));
-      setPanPosition((prev) => ({
-        x: Math.max(-maxPanX, Math.min(maxPanX, prev.x + deltaX)),
-        y: Math.max(-maxPanY, Math.min(maxPanY, prev.y + deltaY)),
-      }));
+      setPanPosition((prev) => clampPan(prev.x + deltaX, prev.y + deltaY, currentZoom));
     }
   };
 
   const handlePdfTouchEnd = (e: React.TouchEvent) => {
     if (e.touches.length < 2) {
       isPinchingRef.current = false;
+    }
+    if (e.touches.length === 0) {
+      setIsDraggingPan(false);
     }
   };
 
@@ -424,6 +464,11 @@ export default function PdfPreviewModal({
             );
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
+              const objUrl = URL.createObjectURL(direct.blob);
+              activeObjectUrl = objUrl;
+              setOfflineBlobUrl(objUrl);
+              setPreviewError(null);
+              setIsIframeLoading(false);
               onWebLoadedRef.current?.(doc.id, true);
             }
           }
@@ -568,11 +613,7 @@ export default function PdfPreviewModal({
       }
 
       setUseWebPdfFallback(false);
-      let alreadyOnDisk = false;
-      try {
-        alreadyOnDisk = activeBridge.isPdfCachedOnDisk ? Boolean(activeBridge.isPdfCachedOnDisk(doc.id)) : false;
-      } catch {}
-      setIsIframeLoading(!alreadyOnDisk);
+      setIsIframeLoading(true);
 
       const computeRatios = () => {
         const el = pdfContainerRef.current;
@@ -685,6 +726,7 @@ export default function PdfPreviewModal({
   const trustedFallbackEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl, trustedIframeAllowlist);
   const hasPdfSource = Boolean(safeEmbedUrl || rawSourceUrl || offlineBlobUrl || htmlContent !== null);
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
+  const isLabManual = doc.type === 'Lab Manual';
   const currentImageSrc = offlineBlobUrl || imageCandidates[imageFallbackStep] || '';
   const usingDriveIframeFallbackForImage =
     !offlineBlobUrl && fileCategory === 'image' && imageFallbackStep >= imageCandidates.length && Boolean(driveFileId && trustedFallbackEmbedUrl);
@@ -712,7 +754,11 @@ export default function PdfPreviewModal({
             <div className="flex items-center space-x-1.5 min-w-0">
               <span
                 className={`text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded shrink-0 ${
-                  isPyq ? 'bg-amber-100 text-amber-800' : 'bg-blue-100 text-blue-800'
+                  isPyq
+                    ? 'bg-amber-100 text-amber-800'
+                    : isLabManual
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-blue-100 text-blue-800'
                 }`}
               >
                 {doc.type}
@@ -776,11 +822,11 @@ export default function PdfPreviewModal({
               <button
                 type="button"
                 onClick={onDownload}
-                className="inline-flex items-center space-x-1.5 px-3 sm:px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                className="inline-flex items-center space-x-1.5 px-2.5 sm:px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-all shadow-sm cursor-pointer"
                 title="Download File"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download</span>
+                <span className={fileCategory === 'image' ? 'hidden sm:inline' : ''}>Download</span>
               </button>
             )}
             <button
@@ -788,7 +834,9 @@ export default function PdfPreviewModal({
               onClick={() => {
                 const bridge = getAndroidBridge();
                 try {
-                  bridge?.closeNativePdf?.();
+                  if (isAndroidBridgeReady()) {
+                    bridge?.closeNativePdf?.();
+                  }
                 } catch {}
                 onClose();
               }}
@@ -874,15 +922,15 @@ export default function PdfPreviewModal({
                     style={{
                       width: '100%',
                       height: '100%',
-                      transform: `scale(${zoomLevel / 100}) translate(${panPosition.x}px, ${panPosition.y}px)`,
+                      transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel / 100})`,
                       transformOrigin: 'center center',
-                      transition: isPinchingRef.current ? 'none' : 'transform 0.08s ease-out',
+                      transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
                     }}
                     className="flex-1 w-full h-full flex items-center justify-center p-2 sm:p-6 bg-slate-900/95"
                   >
                     {usingDriveIframeFallbackForImage ? (
                       <iframe
-                        src={safeEmbedUrl}
+                        src={trustedFallbackEmbedUrl || undefined}
                         title={doc.title}
                         loading="eager"
                         onLoad={() => {
@@ -928,6 +976,10 @@ export default function PdfPreviewModal({
 
                   {!usingDriveIframeFallbackForImage && (
                     <div
+                      onMouseDown={handleImageMouseDown}
+                      onMouseMove={handleImageMouseMove}
+                      onMouseUp={handleImageMouseUp}
+                      onMouseLeave={handleImageMouseUp}
                       onTouchStart={(e) => {
                         e.stopPropagation();
                         handlePdfTouchStart(e);
@@ -984,9 +1036,9 @@ export default function PdfPreviewModal({
                     style={{
                       width: '100%',
                       height: '100%',
-                      transform: `scale(${zoomLevel / 100}) translate(${panPosition.x}px, ${panPosition.y}px)`,
+                      transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel / 100})`,
                       transformOrigin: 'center center',
-                      transition: isPinchingRef.current ? 'none' : 'transform 0.08s ease-out',
+                      transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
                     }}
                     className="flex-1 w-full h-full flex flex-col"
                   >

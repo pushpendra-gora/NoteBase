@@ -147,7 +147,7 @@ export function updateSubjectFor(
   });
   saveSubjectsFor(year, branch, semester, updated);
 
-  // Also update any custom documents referencing the old subject title
+  // Also update any custom documents & lectures referencing the old subject title
   if (typeof window !== 'undefined' && updatedSubj.title && updatedSubj.title !== oldTitle) {
     try {
       const raw = localStorage.getItem('notehub_custom_documents');
@@ -162,6 +162,22 @@ export function updateSubjectFor(
             : d
         );
         localStorage.setItem('notehub_custom_documents', JSON.stringify(docsUpdated));
+      }
+    } catch {}
+    try {
+      const rawLecs = localStorage.getItem('notehub_custom_lectures');
+      if (rawLecs) {
+        const customLecs: any[] = JSON.parse(rawLecs);
+        const lecsUpdated = customLecs.map((l) =>
+          l &&
+          l.year === year &&
+          l.branch === branch &&
+          l.semester === semester &&
+          l.subject === oldTitle
+            ? { ...l, subject: updatedSubj.title! }
+            : l
+        );
+        localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecsUpdated));
       }
     } catch {}
   }
@@ -204,7 +220,7 @@ export function saveCustomUploadedDocument(doc: NoteDocument) {
   try {
     const raw = localStorage.getItem('notehub_custom_documents');
     const existing: NoteDocument[] = raw ? JSON.parse(raw) : [];
-    const updated = [doc, ...existing];
+    const updated = [doc, ...existing.filter((d) => d.id !== doc.id)];
     localStorage.setItem('notehub_custom_documents', JSON.stringify(updated));
   } catch (err) {
     console.error('Failed to save custom document', err);

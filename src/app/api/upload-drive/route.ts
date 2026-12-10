@@ -302,7 +302,7 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        const [existingNotes, existingPyqs, existingLectures] = await Promise.all([
+        const [existingNotes, existingPyqs, existingLabManuals, existingLectures] = await Promise.all([
           client
             .from('notes')
             .select('id')
@@ -314,18 +314,31 @@ export async function POST(req: NextRequest) {
             .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
             .limit(1),
           client
+            .from('lab_manuals')
+            .select('id')
+            .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
+            .limit(1),
+          client
             .from('lectures')
             .select('id')
             .ilike('link', `%${cleanFileId}%`)
             .limit(1),
         ]);
 
+        const isMissingLabTable =
+          existingLabManuals.error &&
+          (String(existingLabManuals.error.code || '').toUpperCase() === '42P01' ||
+            String(existingLabManuals.error.code || '').toUpperCase() === 'PGRST205' ||
+            String(existingLabManuals.error.message || '').toLowerCase().includes('lab_manuals'));
+
         if (
           existingNotes.error ||
           existingPyqs.error ||
+          (existingLabManuals.error && !isMissingLabTable) ||
           existingLectures.error ||
           (existingNotes.data && existingNotes.data.length > 0) ||
           (existingPyqs.data && existingPyqs.data.length > 0) ||
+          (!existingLabManuals.error && existingLabManuals.data && existingLabManuals.data.length > 0) ||
           (existingLectures.data && existingLectures.data.length > 0)
         ) {
           return NextResponse.json(
@@ -651,7 +664,7 @@ export async function DELETE(req: NextRequest) {
           );
         }
 
-        const [notesAll, pyqsAll, lecturesAll] = await Promise.all([
+        const [notesAll, pyqsAll, labManualsAll, lecturesAll] = await Promise.all([
           client
             .from('notes')
             .select('year, branch, file_url, file_path')
@@ -661,15 +674,25 @@ export async function DELETE(req: NextRequest) {
             .select('year, branch, file_url, file_path')
             .or(`file_url.ilike.%${targetId}%,file_path.ilike.%${targetId}%`),
           client
+            .from('lab_manuals')
+            .select('year, branch, file_url, file_path')
+            .or(`file_url.ilike.%${targetId}%,file_path.ilike.%${targetId}%`),
+          client
             .from('lectures')
             .select('year, branch, link')
             .ilike('link', `%${targetId}%`),
         ]);
 
-        if (notesAll.error || pyqsAll.error || lecturesAll.error) {
+        const isMissingLabTable =
+          labManualsAll.error &&
+          (String(labManualsAll.error.code || '').toUpperCase() === '42P01' ||
+            String(labManualsAll.error.code || '').toUpperCase() === 'PGRST205' ||
+            String(labManualsAll.error.message || '').toLowerCase().includes('lab_manuals'));
+
+        if (notesAll.error || pyqsAll.error || (labManualsAll.error && !isMissingLabTable) || lecturesAll.error) {
           console.error(
             'Upload-drive DELETE reference lookup error:',
-            notesAll.error || pyqsAll.error || lecturesAll.error
+            notesAll.error || pyqsAll.error || labManualsAll.error || lecturesAll.error
           );
           return NextResponse.json(
             { success: false, error: 'Failed to verify document ownership for Drive deletion.' },
@@ -680,6 +703,7 @@ export async function DELETE(req: NextRequest) {
         const matchingRows = [
           ...(notesAll.data || []),
           ...(pyqsAll.data || []),
+          ...(labManualsAll.error ? [] : labManualsAll.data || []),
           ...(lecturesAll.data || []).map((l: any) => ({
             year: l.year,
             branch: l.branch,

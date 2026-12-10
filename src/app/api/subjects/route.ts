@@ -19,6 +19,33 @@ function sanitizeSnippetArray(raw: unknown, fallback: string[]): string[] {
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
+function normalizeSubjectCategory(raw: unknown): 'Subject' | 'Lab' {
+  return raw === 'Lab' ? 'Lab' : 'Subject';
+}
+
+function isMissingColumnError(err: any, columnName: string): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || err.hint || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes(columnName.toLowerCase()) && (msg.includes('column') || msg.includes('schema cache')))
+  );
+}
+
+function isMissingOptionalTable(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
+}
+
 /**
  * GET /api/subjects
  * Public curriculum read for Students, Coordinators, and Admin.
@@ -52,10 +79,14 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const buildQuery = () => {
+    const buildQuery = (includeCategory: boolean) => {
       let query = client
         .from('subjects')
-        .select('id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at')
+        .select(
+          includeCategory
+            ? 'id, title, code, year, branch, semester, category, unit_snippets, pyq_snippets, created_at'
+            : 'id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at'
+        )
         .order('created_at', { ascending: true });
 
       if (year && year !== 'All') query = query.eq('year', year);
@@ -67,17 +98,31 @@ export async function GET(req: NextRequest) {
       return query;
     };
 
-    const { data, error } =
+    let { data, error } =
       limit !== null
-        ? await fetchRangeChunked(buildQuery, offset, offset + limit - 1)
-        : await fetchAllRowsPaginated(buildQuery);
+        ? await fetchRangeChunked(() => buildQuery(true), offset, offset + limit - 1)
+        : await fetchAllRowsPaginated(() => buildQuery(true));
+
+    if (error && isMissingColumnError(error, 'category')) {
+      const retry =
+        limit !== null
+          ? await fetchRangeChunked(() => buildQuery(false), offset, offset + limit - 1)
+          : await fetchAllRowsPaginated(() => buildQuery(false));
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       console.error('Subjects GET error:', error);
       return NextResponse.json({ success: false, error: 'Failed to load subjects.' }, { status: 500 });
     }
 
-    return NextResponse.json({ success: true, subjects: data || [] });
+    const normalizedSubjects = (data || []).map((row: any) => ({
+      ...row,
+      category: row?.category === 'Lab' ? 'Lab' : 'Subject',
+    }));
+
+    return NextResponse.json({ success: true, subjects: normalizedSubjects });
   } catch (err: any) {
     console.error('Subjects GET exception:', err);
     return NextResponse.json(
@@ -108,7 +153,13 @@ export async function POST(req: NextRequest) {
     const branch = typeof body.branch === 'string' ? body.branch.trim().slice(0, 80) : '';
     const semester = typeof body.semester === 'string' ? body.semester.trim().slice(0, 32) : '';
     const title = typeof body.title === 'string' ? body.title.trim() : '';
-    const code = typeof body.code === 'string' && body.code.trim() ? body.code.trim().slice(0, 32) : 'SUB101';
+    const category = normalizeSubjectCategory(body.category);
+    const code =
+      typeof body.code === 'string' && body.code.trim()
+        ? body.code.trim().slice(0, 32)
+        : category === 'Lab'
+        ? 'LAB101'
+        : 'SUB101';
 
     if (!year || !branch || !semester || !title) {
       return NextResponse.json(
@@ -161,22 +212,42 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { error } = await client.from('subjects').insert([
+    const baseSubjectRow = {
+      title,
+      code,
+      year,
+      branch,
+      semester,
+      unit_snippets: sanitizeSnippetArray(body?.unitSnippets, [
+        `${title} Unit 1 concepts.`,
+        `${title} Unit 2 examples.`,
+      ]),
+      pyq_snippets: sanitizeSnippetArray(body?.pyqSnippets, [
+        `Important University Question Paper for ${title}.`,
+      ]),
+    };
+
+    let { error } = await client.from('subjects').insert([
       {
-        title,
-        code,
-        year,
-        branch,
-        semester,
-        unit_snippets: sanitizeSnippetArray(body?.unitSnippets, [
-          `${title} Unit 1 concepts.`,
-          `${title} Unit 2 examples.`,
-        ]),
-        pyq_snippets: sanitizeSnippetArray(body?.pyqSnippets, [
-          `Important University Question Paper for ${title}.`,
-        ]),
+        ...baseSubjectRow,
+        category,
       },
     ]);
+
+    if (error && isMissingColumnError(error, 'category')) {
+      if (category === 'Lab') {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Database migration required: please run supabase-schema.sql in Supabase SQL Editor to add subjects.category for Labs.',
+          },
+          { status: 503 }
+        );
+      }
+      const fallbackInsert = await client.from('subjects').insert([baseSubjectRow]);
+      error = fallbackInsert.error;
+    }
 
     if (error) {
       console.error('Subjects POST insert error:', error);
@@ -216,6 +287,8 @@ export async function PATCH(req: NextRequest) {
     const oldTitle = typeof body.oldTitle === 'string' ? body.oldTitle.trim() : '';
     const newTitle = typeof body.newTitle === 'string' ? body.newTitle.trim() : '';
     const newCode = typeof body.newCode === 'string' ? body.newCode.trim() : '';
+    const hasNewCategory = body.newCategory === 'Subject' || body.newCategory === 'Lab';
+    const newCategory = hasNewCategory ? normalizeSubjectCategory(body.newCategory) : undefined;
 
     if (!year || !branch || !semester || !oldTitle || !newTitle || !newCode) {
       return NextResponse.json(
@@ -246,15 +319,41 @@ export async function PATCH(req: NextRequest) {
     }
 
     const branchAliases = getBranchFilterAliases(branch);
-    const { data: existingSubj, error: existingSubjErr } = await client
-      .from('subjects')
-      .select('id, code')
-      .eq('year', year)
-      .in('branch', branchAliases)
-      .eq('semester', semester)
-      .eq('title', oldTitle)
-      .limit(1)
-      .maybeSingle();
+    let existingSubj: { id: string; code: string; category?: 'Subject' | 'Lab' } | null = null;
+    let existingSubjErr: any = null;
+    {
+      const resWithCat = await client
+        .from('subjects')
+        .select('id, code, category')
+        .eq('year', year)
+        .in('branch', branchAliases)
+        .eq('semester', semester)
+        .eq('title', oldTitle)
+        .limit(1)
+        .maybeSingle();
+
+      if (resWithCat.error && isMissingColumnError(resWithCat.error, 'category')) {
+        const resNoCat = await client
+          .from('subjects')
+          .select('id, code')
+          .eq('year', year)
+          .in('branch', branchAliases)
+          .eq('semester', semester)
+          .eq('title', oldTitle)
+          .limit(1)
+          .maybeSingle();
+        existingSubj = resNoCat.data ? { ...resNoCat.data, category: 'Subject' } : null;
+        existingSubjErr = resNoCat.error;
+      } else {
+        existingSubj = resWithCat.data
+          ? {
+              ...resWithCat.data,
+              category: resWithCat.data.category === 'Lab' ? 'Lab' : 'Subject',
+            }
+          : null;
+        existingSubjErr = resWithCat.error;
+      }
+    }
 
     if (existingSubjErr) {
       console.error('Subjects PATCH lookup error:', existingSubjErr);
@@ -264,24 +363,27 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Subject not found.' }, { status: 404 });
     }
 
-    if (oldTitle !== newTitle) {
-      const { data: duplicateRows, error: dupErr } = await client
+    if (oldTitle.toLowerCase() !== newTitle.toLowerCase()) {
+      const { data: semSubjects, error: dupErr } = await client
         .from('subjects')
-        .select('id')
+        .select('id, title')
         .eq('year', year)
         .in('branch', branchAliases)
-        .eq('semester', semester)
-        .eq('title', newTitle)
-        .neq('id', existingSubj.id)
-        .limit(1);
+        .eq('semester', semester);
 
       if (dupErr) {
         console.error('Subjects PATCH duplicate lookup error:', dupErr);
         return NextResponse.json({ success: false, error: 'Failed to verify subject title uniqueness.' }, { status: 500 });
       }
-      if (duplicateRows && duplicateRows.length > 0) {
+      const normalizedNew = newTitle.toLowerCase();
+      const duplicateMatch = (semSubjects || []).find(
+        (s: any) =>
+          s.id !== existingSubj!.id &&
+          String(s.title || '').trim().toLowerCase() === normalizedNew
+      );
+      if (duplicateMatch) {
         return NextResponse.json(
-          { success: false, error: `Subject "${newTitle}" already exists for ${year} / ${branch} / ${semester}.` },
+          { success: false, error: `Subject "${duplicateMatch.title}" already exists for ${year} / ${branch} / ${semester}.` },
           { status: 409 }
         );
       }
@@ -289,27 +391,57 @@ export async function PATCH(req: NextRequest) {
 
     let prevNoteIds: string[] = [];
     let prevPyqIds: string[] = [];
+    let prevLabManualIds: string[] = [];
     let prevLectureIds: string[] = [];
     if (oldTitle !== newTitle) {
-      const [nSnap, pSnap, lSnap] = await Promise.all([
+      const [nSnap, pSnap, lmSnap, lSnap] = await Promise.all([
         client.from('notes').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
         client.from('pyqs').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
+        client.from('lab_manuals').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
         client.from('lectures').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
       ]);
-      if (nSnap.error || pSnap.error || lSnap.error) {
-        console.error('Subjects PATCH snapshot error:', nSnap.error || pSnap.error || lSnap.error);
+      const lmFatalErr = lmSnap.error && !isMissingOptionalTable(lmSnap.error) ? lmSnap.error : null;
+      if (nSnap.error || pSnap.error || lmFatalErr || lSnap.error) {
+        console.error('Subjects PATCH snapshot error:', nSnap.error || pSnap.error || lmFatalErr || lSnap.error);
         return NextResponse.json({ success: false, error: 'Failed to verify linked materials before rename.' }, { status: 500 });
       }
       prevNoteIds = (nSnap.data || []).map((r: any) => r.id).filter(Boolean);
       prevPyqIds = (pSnap.data || []).map((r: any) => r.id).filter(Boolean);
+      prevLabManualIds = lmSnap.error ? [] : (lmSnap.data || []).map((r: any) => r.id).filter(Boolean);
       prevLectureIds = (lSnap.data || []).map((r: any) => r.id).filter(Boolean);
     }
 
-    const { data: updatedRows, error } = await client
+    const updatePayload: { title: string; code: string; category?: 'Subject' | 'Lab' } = {
+      title: newTitle,
+      code: newCode,
+      ...(newCategory ? { category: newCategory } : {}),
+    };
+
+    let { data: updatedRows, error } = await client
       .from('subjects')
-      .update({ title: newTitle, code: newCode })
+      .update(updatePayload)
       .eq('id', existingSubj.id)
       .select('id');
+
+    if (error && newCategory && isMissingColumnError(error, 'category')) {
+      if (newCategory === 'Lab') {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Database migration required: please run supabase-schema.sql in Supabase SQL Editor to add subjects.category for Labs.',
+          },
+          { status: 503 }
+        );
+      }
+      const fallbackUpdate = await client
+        .from('subjects')
+        .update({ title: newTitle, code: newCode })
+        .eq('id', existingSubj.id)
+        .select('id');
+      updatedRows = fallbackUpdate.data;
+      error = fallbackUpdate.error;
+    }
 
     if (error) {
       console.error('Subjects PATCH error:', error);
@@ -320,28 +452,41 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (oldTitle !== newTitle) {
-      const [nUpd, pUpd, lUpd] = await Promise.all([
+      const [nUpd, pUpd, lmUpd, lUpd] = await Promise.all([
         prevNoteIds.length > 0
           ? client.from('notes').update({ subject: newTitle }).in('id', prevNoteIds)
           : Promise.resolve({ error: null }),
         prevPyqIds.length > 0
           ? client.from('pyqs').update({ subject: newTitle }).in('id', prevPyqIds)
           : Promise.resolve({ error: null }),
+        prevLabManualIds.length > 0
+          ? client.from('lab_manuals').update({ subject: newTitle }).in('id', prevLabManualIds)
+          : Promise.resolve({ error: null }),
         prevLectureIds.length > 0
           ? client.from('lectures').update({ subject: newTitle }).in('id', prevLectureIds)
           : Promise.resolve({ error: null }),
       ]);
-      const cascadeErr = nUpd.error || pUpd.error || lUpd.error;
+      const cascadeErr = nUpd.error || pUpd.error || lmUpd.error || lUpd.error;
       if (cascadeErr) {
         console.error('Subjects PATCH cascade error:', cascadeErr);
         // Roll back subject row AND any material tables that succeeded before partial failure
         await Promise.all([
-          client.from('subjects').update({ title: oldTitle, code: existingSubj.code }).eq('id', existingSubj.id),
+          client
+            .from('subjects')
+            .update({
+              title: oldTitle,
+              code: existingSubj.code,
+              ...(newCategory && existingSubj.category ? { category: existingSubj.category } : {}),
+            })
+            .eq('id', existingSubj.id),
           !nUpd.error && prevNoteIds.length > 0
             ? client.from('notes').update({ subject: oldTitle }).in('id', prevNoteIds)
             : Promise.resolve(),
           !pUpd.error && prevPyqIds.length > 0
             ? client.from('pyqs').update({ subject: oldTitle }).in('id', prevPyqIds)
+            : Promise.resolve(),
+          !lmUpd.error && prevLabManualIds.length > 0
+            ? client.from('lab_manuals').update({ subject: oldTitle }).in('id', prevLabManualIds)
             : Promise.resolve(),
           !lUpd.error && prevLectureIds.length > 0
             ? client.from('lectures').update({ subject: oldTitle }).in('id', prevLectureIds)

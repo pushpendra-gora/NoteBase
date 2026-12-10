@@ -20,6 +20,32 @@ const TRUSTED_DOCUMENT_HOSTS = new Set([
   'lh3.googleusercontent.com',
 ]);
 
+type DocTableName = 'notes' | 'pyqs' | 'lab_manuals';
+
+function isMissingOptionalTable(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('could not find the table') ||
+    (msg.includes('relation') && msg.includes('does not exist'))
+  );
+}
+
+function normalizeDocType(raw: unknown): 'Notes' | 'PYQ' | 'Lab Manual' {
+  if (raw === 'PYQ' || raw === 'PYQs') return 'PYQ';
+  if (raw === 'Lab Manual') return 'Lab Manual';
+  return 'Notes';
+}
+
+function getTableForDocType(docType: 'Notes' | 'PYQ' | 'Lab Manual'): DocTableName {
+  if (docType === 'PYQ') return 'pyqs';
+  if (docType === 'Lab Manual') return 'lab_manuals';
+  return 'notes';
+}
+
 function normalizeTrustedDocumentUrl(raw: string): string | null {
   const safe = normalizeSafeExternalUrl(raw);
   if (!safe) return null;
@@ -87,12 +113,15 @@ export async function GET(req: NextRequest) {
     };
 
     if (countsOnly) {
-      const [notesRes, pyqsRes] = await Promise.all([
+      const [notesRes, pyqsRes, labManualsRes] = await Promise.all([
         applyFilters(client.from('notes').select('id', { count: 'exact', head: true })),
         applyFilters(client.from('pyqs').select('id', { count: 'exact', head: true })),
+        applyFilters(client.from('lab_manuals').select('id', { count: 'exact', head: true })),
       ]);
-      if (notesRes.error || pyqsRes.error) {
-        console.error('Documents count query error:', notesRes.error || pyqsRes.error);
+      const labFatalErr =
+        labManualsRes.error && !isMissingOptionalTable(labManualsRes.error) ? labManualsRes.error : null;
+      if (notesRes.error || pyqsRes.error || labFatalErr) {
+        console.error('Documents count query error:', notesRes.error || pyqsRes.error || labFatalErr);
         return NextResponse.json(
           { success: false, error: 'Failed to load document counts.' },
           { status: 500 }
@@ -100,19 +129,24 @@ export async function GET(req: NextRequest) {
       }
       const notesCount = notesRes.count ?? 0;
       const pyqsCount = pyqsRes.count ?? 0;
+      const labManualsCount = labManualsRes.error ? 0 : (labManualsRes.count ?? 0);
       return NextResponse.json({
         success: true,
         notesCount,
         pyqsCount,
-        totalFilesCount: notesCount + pyqsCount,
+        labManualsCount,
+        totalFilesCount: notesCount + pyqsCount + labManualsCount,
       });
     }
 
     const METADATA_COLUMNS = 'id, title, year, branch, semester, subject, code, pages, size, owner, file_url, file_path, created_at';
     const allDocs: any[] = [];
     const perTableFetchEnd = limit !== null ? offset + limit : null;
+    const includeNotes = !type || type === 'All' || type === 'Notes';
+    const includePyqs = !type || type === 'All' || type === 'PYQ' || type === 'PYQs';
+    const includeLabManuals = !type || type === 'All' || type === 'Lab Manual';
 
-    if (type !== 'PYQ' && type !== 'PYQs') {
+    if (includeNotes) {
       const buildNotesQuery = () =>
         applyFilters(
           client
@@ -138,7 +172,7 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    if (type !== 'Notes') {
+    if (includePyqs) {
       const isOnlyPyq = type === 'PYQ' || type === 'PYQs';
       const buildPyqsQuery = () =>
         applyFilters(
@@ -165,6 +199,45 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    if (includeLabManuals) {
+      const isOnlyLabManual = type === 'Lab Manual';
+      const buildLabManualsQuery = () =>
+        applyFilters(
+          client
+            .from('lab_manuals')
+            .select(METADATA_COLUMNS)
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+        );
+
+      const { data, error } =
+        perTableFetchEnd !== null
+          ? isOnlyLabManual
+            ? await fetchRangeChunked(buildLabManualsQuery, offset, offset + limit!)
+            : await fetchRangeChunked(buildLabManualsQuery, 0, perTableFetchEnd)
+          : await fetchAllRowsPaginated(buildLabManualsQuery);
+
+      if (error) {
+        if (isMissingOptionalTable(error)) {
+          if (isOnlyLabManual) {
+            return NextResponse.json(
+              {
+                success: false,
+                error:
+                  'Database migration required: please run supabase-schema.sql in Supabase SQL Editor to create lab_manuals.',
+              },
+              { status: 503 }
+            );
+          }
+        } else {
+          console.error('Error fetching lab_manuals:', error);
+          return NextResponse.json({ success: false, error: 'Failed to load documents.' }, { status: 500 });
+        }
+      } else if (data) {
+        allDocs.push(...data.map((d: any) => ({ ...d, type: 'Lab Manual' })));
+      }
+    }
+
     allDocs.sort((a, b) => {
       const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
       const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
@@ -173,7 +246,8 @@ export async function GET(req: NextRequest) {
     });
 
     if (limit !== null) {
-      const isSingleTable = type === 'Notes' || type === 'PYQ' || type === 'PYQs';
+      const isSingleTable =
+        type === 'Notes' || type === 'PYQ' || type === 'PYQs' || type === 'Lab Manual';
       if (isSingleTable) {
         const hasMore = allDocs.length > limit;
         return NextResponse.json({
@@ -288,28 +362,64 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const isPyqType = type === 'PYQ' || type === 'PYQs';
-    const targetTable = isPyqType ? 'pyqs' : 'notes';
-    const otherTable = isPyqType ? 'notes' : 'pyqs';
+    if (
+      type !== undefined &&
+      type !== null &&
+      type !== '' &&
+      !['Notes', 'PYQ', 'PYQs', 'Lab Manual'].includes(String(type))
+    ) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid document type. Expected Notes, PYQ, or Lab Manual.' },
+        { status: 400 }
+      );
+    }
+
+    const normalizedType = normalizeDocType(type);
+    const targetTable = getTableForDocType(normalizedType);
+    const otherTables: DocTableName[] = (['notes', 'pyqs', 'lab_manuals'] as DocTableName[]).filter(
+      (t) => t !== targetTable
+    );
     const targetId =
       typeof id === 'string' && id.trim()
         ? id.trim().slice(0, 120)
         : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    // Check BOTH tables for ID collision and Coordinator Drive ID cross-tenant reuse
-    const [existingRes, otherRes] = await Promise.all([
+    // Check ALL tables for ID collision and Coordinator Drive ID cross-tenant reuse
+    const [existingRes, ...otherResList] = await Promise.all([
       client.from(targetTable).select('id, year, branch, created_at').eq('id', targetId).limit(1).maybeSingle(),
-      client.from(otherTable).select('id').eq('id', targetId).limit(1).maybeSingle(),
+      ...otherTables.map((t) =>
+        client.from(t).select('id').eq('id', targetId).limit(1).maybeSingle().then((res) => ({ table: t, ...res }))
+      ),
     ]);
-    if (existingRes.error || otherRes.error) {
-      console.error('Documents POST lookup error:', existingRes.error || otherRes.error);
+    if (existingRes.error) {
+      if (targetTable === 'lab_manuals' && isMissingOptionalTable(existingRes.error)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Database migration required: please run supabase-schema.sql in Supabase SQL Editor to create lab_manuals.',
+          },
+          { status: 503 }
+        );
+      }
+      console.error('Documents POST lookup error:', existingRes.error);
+      return NextResponse.json(
+        { success: false, error: 'Failed to verify existing document state.' },
+        { status: 500 }
+      );
+    }
+    const otherLookupError = otherResList.find(
+      (res) => res.error && !(res.table === 'lab_manuals' && isMissingOptionalTable(res.error))
+    );
+    if (otherLookupError) {
+      console.error('Documents POST lookup error:', otherLookupError.error);
       return NextResponse.json(
         { success: false, error: 'Failed to verify existing document state.' },
         { status: 500 }
       );
     }
     const existingDoc = existingRes.data;
-    const otherTableCollision = otherRes.data;
+    const otherTableCollision = otherResList.some((res) => !res.error && Boolean(res.data));
 
     if (otherTableCollision) {
       return NextResponse.json(
@@ -347,7 +457,7 @@ export async function POST(req: NextRequest) {
         );
       }
       for (const candidateDriveId of candidateDriveIds) {
-        const [nDrive, pDrive] = await Promise.all([
+        const [nDrive, pDrive, lmDrive] = await Promise.all([
           client
             .from('notes')
             .select('id, year, branch, file_url, file_path')
@@ -356,15 +466,25 @@ export async function POST(req: NextRequest) {
             .from('pyqs')
             .select('id, year, branch, file_url, file_path')
             .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
+          client
+            .from('lab_manuals')
+            .select('id, year, branch, file_url, file_path')
+            .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
         ]);
-        if (nDrive.error || pDrive.error) {
-          console.error('Documents POST Drive-ID uniqueness lookup error:', nDrive.error || pDrive.error);
+        const lmDriveErr = lmDrive.error && !isMissingOptionalTable(lmDrive.error) ? lmDrive.error : null;
+        if (nDrive.error || pDrive.error || lmDriveErr) {
+          console.error('Documents POST Drive-ID uniqueness lookup error:', nDrive.error || pDrive.error || lmDriveErr);
           return NextResponse.json(
             { success: false, error: 'Failed to verify Drive file ownership.' },
             { status: 500 }
           );
         }
-        const otherBranchRef = [...(nDrive.data || []), ...(pDrive.data || [])].some((r: any) => {
+        const combinedDriveRows = [
+          ...(nDrive.data || []),
+          ...(pDrive.data || []),
+          ...(lmDrive.error ? [] : lmDrive.data || []),
+        ];
+        const otherBranchRef = combinedDriveRows.some((r: any) => {
           const sameId = r.id === targetId;
           if (sameId) return false;
           const matchesTargetDrive =
@@ -388,7 +508,14 @@ export async function POST(req: NextRequest) {
       branch: branch.trim(),
       semester: semester.trim(),
       subject: subject.trim(),
-      code: (typeof code === 'string' && code.trim()) ? code.trim().slice(0, 32) : (isPyqType ? 'PYQ101' : 'DOC101'),
+      code:
+        typeof code === 'string' && code.trim()
+          ? code.trim().slice(0, 32)
+          : normalizedType === 'PYQ'
+          ? 'PYQ101'
+          : normalizedType === 'Lab Manual'
+          ? 'LAB101'
+          : 'DOC101',
       pages: typeof pages === 'number' && pages > 0 ? Math.min(10000, Math.floor(pages)) : 0,
       size: typeof size === 'string' && size.trim() ? size.trim().slice(0, 32) : '',
       owner: (typeof owner === 'string' && owner.trim()) ? owner.trim().slice(0, 100) : 'Department Faculty',
@@ -425,6 +552,7 @@ export async function POST(req: NextRequest) {
       await adjustMaterialCounts(client, {
         notes: targetTable === 'notes' ? 1 : 0,
         pyqs: targetTable === 'pyqs' ? 1 : 0,
+        labManuals: targetTable === 'lab_manuals' ? 1 : 0,
         year: payload.year,
         yearDelta: 1,
       });
@@ -498,18 +626,36 @@ export async function PATCH(req: NextRequest) {
     const cleanTitle = title.trim();
     let updatedCount = 0;
 
-    // Verify per-table ownership strictly so a same-id row in the other table is never mutated
+    // Verify per-table ownership strictly so a same-id row in another table is never mutated
     if (!adminSession && coordSession) {
-      const [nRes, pRes] = await Promise.all([
-        type !== 'PYQ' && type !== 'PYQs'
+      const checkNotes = !type || type === 'All' || type === 'Notes';
+      const checkPyqs = !type || type === 'All' || type === 'PYQ' || type === 'PYQs';
+      const checkLabManuals = !type || type === 'All' || type === 'Lab Manual';
+
+      const [nRes, pRes, lmRes] = await Promise.all([
+        checkNotes
           ? client.from('notes').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
           : Promise.resolve({ data: null, error: null }),
-        type !== 'Notes'
+        checkPyqs
           ? client.from('pyqs').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
           : Promise.resolve({ data: null, error: null }),
+        checkLabManuals
+          ? client.from('lab_manuals').select('year, branch').eq('id', cleanId).limit(1).maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
       ]);
-      if (nRes.error || pRes.error) {
-        console.error('Documents PATCH ownership lookup error:', nRes.error || pRes.error);
+      if (type === 'Lab Manual' && lmRes.error && isMissingOptionalTable(lmRes.error)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Database migration required: please run supabase-schema.sql in Supabase SQL Editor to create lab_manuals.',
+          },
+          { status: 503 }
+        );
+      }
+      const lmFatalErr = lmRes.error && !isMissingOptionalTable(lmRes.error) ? lmRes.error : null;
+      if (nRes.error || pRes.error || lmFatalErr) {
+        console.error('Documents PATCH ownership lookup error:', nRes.error || pRes.error || lmFatalErr);
         return NextResponse.json(
           { success: false, error: 'Failed to verify document ownership.' },
           { status: 500 }
@@ -527,8 +673,15 @@ export async function PATCH(req: NextRequest) {
           coordSession.branch &&
           isBranchMatch(pRes.data.branch, coordSession.branch)
       );
+      const ownsLabManuals = Boolean(
+        !lmRes.error &&
+          lmRes.data &&
+          lmRes.data.year === coordSession.year &&
+          coordSession.branch &&
+          isBranchMatch(lmRes.data.branch, coordSession.branch)
+      );
 
-      if (!ownsNotes && !ownsPyqs) {
+      if (!ownsNotes && !ownsPyqs && !ownsLabManuals) {
         return NextResponse.json(
           { success: false, error: 'Forbidden. You cannot modify documents outside your assigned Year & Branch.' },
           { status: 403 }
@@ -551,6 +704,14 @@ export async function PATCH(req: NextRequest) {
         }
         updatedCount += rows?.length || 0;
       }
+      if (ownsLabManuals) {
+        const { data: rows, error } = await client.from('lab_manuals').update({ title: cleanTitle }).eq('id', cleanId).select('id');
+        if (error) {
+          console.error('Documents PATCH lab_manuals error:', error);
+          return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
+        }
+        updatedCount += rows?.length || 0;
+      }
     } else if (type === 'PYQ' || type === 'PYQs') {
       const { data: rows, error } = await client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id');
       if (error) {
@@ -565,19 +726,41 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
       }
       updatedCount = rows?.length || 0;
+    } else if (type === 'Lab Manual') {
+      const { data: rows, error } = await client.from('lab_manuals').update({ title: cleanTitle }).eq('id', cleanId).select('id');
+      if (error) {
+        if (isMissingOptionalTable(error)) {
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                'Database migration required: please run supabase-schema.sql in Supabase SQL Editor to create lab_manuals.',
+            },
+            { status: 503 }
+          );
+        }
+        console.error('Documents PATCH lab_manuals error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to update document.' }, { status: 500 });
+      }
+      updatedCount = rows?.length || 0;
     } else {
-      const [nUpd, pUpd] = await Promise.all([
+      const [nUpd, pUpd, lmUpd] = await Promise.all([
         client.from('notes').update({ title: cleanTitle }).eq('id', cleanId).select('id'),
         client.from('pyqs').update({ title: cleanTitle }).eq('id', cleanId).select('id'),
+        client.from('lab_manuals').update({ title: cleanTitle }).eq('id', cleanId).select('id'),
       ]);
-      if (nUpd.error || pUpd.error) {
-        console.error('Documents PATCH multi-table error:', nUpd.error || pUpd.error);
+      const lmUpdErr = lmUpd.error && !isMissingOptionalTable(lmUpd.error) ? lmUpd.error : null;
+      if (nUpd.error || pUpd.error || lmUpdErr) {
+        console.error('Documents PATCH multi-table error:', nUpd.error || pUpd.error || lmUpdErr);
         return NextResponse.json(
           { success: false, error: 'Failed to update document.' },
           { status: 500 }
         );
       }
-      updatedCount = (nUpd.data?.length || 0) + (pUpd.data?.length || 0);
+      updatedCount =
+        (nUpd.data?.length || 0) +
+        (pUpd.data?.length || 0) +
+        (lmUpd.error ? 0 : lmUpd.data?.length || 0);
     }
 
     if (updatedCount === 0) {
@@ -626,8 +809,15 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    // Look up existing DB row for authorization, Drive cleanup, and counter decrement
-    let dbRow: { year?: string; branch?: string; file_url?: string | null; file_path?: string | null; _table?: 'notes' | 'pyqs' } | null = null;
+    // Look up existing DB row(s) for authorization, Drive cleanup, and counter decrement
+    type MatchedDeleteRow = {
+      year?: string;
+      branch?: string;
+      file_url?: string | null;
+      file_path?: string | null;
+      _table: DocTableName;
+    };
+    const matchedRows: MatchedDeleteRow[] = [];
     try {
       if (type === 'PYQ' || type === 'PYQs') {
         const { data, error } = await client.from('pyqs').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
@@ -635,39 +825,60 @@ export async function DELETE(req: NextRequest) {
           console.error('Documents DELETE pyqs lookup error:', error);
           return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
         }
-        if (data) dbRow = { ...data, _table: 'pyqs' };
+        if (data) matchedRows.push({ ...data, _table: 'pyqs' });
       } else if (type === 'Notes') {
         const { data, error } = await client.from('notes').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
         if (error) {
           console.error('Documents DELETE notes lookup error:', error);
           return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
         }
-        if (data) dbRow = { ...data, _table: 'notes' };
-      } else {
-        const [nRes, pRes] = await Promise.all([
-          client.from('notes').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
-          client.from('pyqs').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
-        ]);
-        if (nRes.error || pRes.error) {
-          console.error('Documents DELETE lookup error:', nRes.error || pRes.error);
+        if (data) matchedRows.push({ ...data, _table: 'notes' });
+      } else if (type === 'Lab Manual') {
+        const { data, error } = await client.from('lab_manuals').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle();
+        if (error) {
+          if (isMissingOptionalTable(error)) {
+            return NextResponse.json(
+              { success: false, error: 'Database migration required: lab_manuals table missing.' },
+              { status: 503 }
+            );
+          }
+          console.error('Documents DELETE lab_manuals lookup error:', error);
           return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
         }
-        if (nRes.data) dbRow = { ...nRes.data, _table: 'notes' };
-        else if (pRes.data) dbRow = { ...pRes.data, _table: 'pyqs' };
+        if (data) matchedRows.push({ ...data, _table: 'lab_manuals' });
+      } else {
+        const [nRes, pRes, lmRes] = await Promise.all([
+          client.from('notes').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
+          client.from('pyqs').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
+          client.from('lab_manuals').select('year, branch, file_url, file_path').eq('id', id).limit(1).maybeSingle(),
+        ]);
+        const lmFatalErr = lmRes.error && !isMissingOptionalTable(lmRes.error) ? lmRes.error : null;
+        if (nRes.error || pRes.error || lmFatalErr) {
+          console.error('Documents DELETE lookup error:', nRes.error || pRes.error || lmFatalErr);
+          return NextResponse.json({ success: false, error: 'Failed to look up document.' }, { status: 500 });
+        }
+        if (nRes.data) matchedRows.push({ ...nRes.data, _table: 'notes' });
+        if (pRes.data) matchedRows.push({ ...pRes.data, _table: 'pyqs' });
+        if (!lmRes.error && lmRes.data) matchedRows.push({ ...lmRes.data, _table: 'lab_manuals' });
       }
     } catch (lookupErr) {
       console.error('Documents DELETE lookup exception:', lookupErr);
       return NextResponse.json({ success: false, error: 'Failed to verify document ownership.' }, { status: 500 });
     }
 
+    const dbRow = matchedRows[0] || null;
+
     if (!adminSession && coordSession) {
-      if (
-        !dbRow ||
-        dbRow.year !== coordSession.year ||
-        !coordSession.branch ||
-        !dbRow.branch ||
-        !isBranchMatch(dbRow.branch, coordSession.branch)
-      ) {
+      const ownsAllMatched =
+        matchedRows.length > 0 &&
+        matchedRows.every(
+          (r) =>
+            r.year === coordSession.year &&
+            coordSession.branch &&
+            r.branch &&
+            isBranchMatch(r.branch, coordSession.branch)
+        );
+      if (!ownsAllMatched) {
         return NextResponse.json(
           { success: false, error: 'Forbidden. You cannot delete documents outside your assigned Year & Branch.' },
           { status: 403 }
@@ -676,8 +887,8 @@ export async function DELETE(req: NextRequest) {
     }
 
     const fileRefToDelete: string | null =
-      dbRow?.file_url ||
-      dbRow?.file_path ||
+      matchedRows.find((r) => Boolean(r.file_url || r.file_path))?.file_url ||
+      matchedRows.find((r) => Boolean(r.file_url || r.file_path))?.file_path ||
       (adminSession ? paramFileUrl || paramFilePath || null : null);
 
     const skipCount = Boolean(adminSession && searchParams.get('skipCount') === '1');
@@ -685,6 +896,7 @@ export async function DELETE(req: NextRequest) {
     // Delete from DB FIRST so a Supabase error never leaves an orphan row pointing to a trashed Drive file
     let deletedNotesRows: Array<{ id: string; year?: string | null }> = [];
     let deletedPyqsRows: Array<{ id: string; year?: string | null }> = [];
+    let deletedLabManualsRows: Array<{ id: string; year?: string | null }> = [];
 
     if (type === 'PYQ' || type === 'PYQs') {
       const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
@@ -700,27 +912,49 @@ export async function DELETE(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedNotesRows = delData || [];
-    } else if (dbRow?._table === 'notes') {
+    } else if (type === 'Lab Manual') {
+      const { data: delData, error } = await client.from('lab_manuals').delete().eq('id', id).select('id, year');
+      if (error) {
+        if (isMissingOptionalTable(error)) {
+          return NextResponse.json(
+            { success: false, error: 'Database migration required: lab_manuals table missing.' },
+            { status: 503 }
+          );
+        }
+        console.error('Documents DELETE lab_manuals error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
+      }
+      deletedLabManualsRows = delData || [];
+    } else if (matchedRows.length === 1 && dbRow?._table === 'notes') {
       const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
       if (error) {
         console.error('Documents DELETE notes error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedNotesRows = delData || [];
-    } else if (dbRow?._table === 'pyqs') {
+    } else if (matchedRows.length === 1 && dbRow?._table === 'pyqs') {
       const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
       if (error) {
         console.error('Documents DELETE pyqs error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedPyqsRows = delData || [];
+    } else if (matchedRows.length === 1 && dbRow?._table === 'lab_manuals') {
+      const { data: delData, error } = await client.from('lab_manuals').delete().eq('id', id).select('id, year');
+      if (error) {
+        console.error('Documents DELETE lab_manuals error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
+      }
+      deletedLabManualsRows = delData || [];
     } else {
-      const [nDel, pDel] = await Promise.all([
+      const [nDel, pDel, lmDel] = await Promise.all([
         client.from('notes').delete().eq('id', id).select('id, year'),
         client.from('pyqs').delete().eq('id', id).select('id, year'),
+        client.from('lab_manuals').delete().eq('id', id).select('id, year'),
       ]);
-      if (nDel.error || pDel.error) {
-        console.error('Documents DELETE multi error:', nDel.error || pDel.error);
+      const lmDelErr = lmDel.error && !isMissingOptionalTable(lmDel.error) ? lmDel.error : null;
+      if (nDel.error || pDel.error || lmDelErr) {
+        console.error('Documents DELETE multi error:', nDel.error || pDel.error || lmDelErr);
         return NextResponse.json(
           { success: false, error: 'Failed to delete document.' },
           { status: 500 }
@@ -728,14 +962,18 @@ export async function DELETE(req: NextRequest) {
       }
       deletedNotesRows = nDel.data || [];
       deletedPyqsRows = pDel.data || [];
+      deletedLabManualsRows = lmDel.error ? [] : lmDel.data || [];
     }
 
     let canTrashDriveFile =
-      deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || Boolean(adminSession && (paramFileUrl || paramFilePath));
-    if (canTrashDriveFile && !adminSession && coordSession && fileRefToDelete) {
+      deletedNotesRows.length > 0 ||
+      deletedPyqsRows.length > 0 ||
+      deletedLabManualsRows.length > 0 ||
+      Boolean(adminSession && (paramFileUrl || paramFilePath));
+    if (canTrashDriveFile && fileRefToDelete) {
       const targetDriveId = extractGoogleDriveFileId(fileRefToDelete);
       if (targetDriveId) {
-        const [remNotes, remPyqs, remLectures] = await Promise.all([
+        const [remNotes, remPyqs, remLabManuals, remLectures] = await Promise.all([
           client
             .from('notes')
             .select('id, file_url, file_path')
@@ -745,19 +983,30 @@ export async function DELETE(req: NextRequest) {
             .select('id, file_url, file_path')
             .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
           client
+            .from('lab_manuals')
+            .select('id, file_url, file_path')
+            .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
+          client
             .from('lectures')
             .select('id, link')
             .ilike('link', `%${targetDriveId}%`),
         ]);
-        if (remNotes.error || remPyqs.error || remLectures.error) {
+        const remLmErr =
+          remLabManuals.error && !isMissingOptionalTable(remLabManuals.error) ? remLabManuals.error : null;
+        if (remNotes.error || remPyqs.error || remLmErr || remLectures.error) {
           console.error(
             'Documents DELETE reference lookup error:',
-            remNotes.error || remPyqs.error || remLectures.error
+            remNotes.error || remPyqs.error || remLmErr || remLectures.error
           );
           canTrashDriveFile = false;
         } else {
+          const remainingDocRows = [
+            ...(remNotes.data || []),
+            ...(remPyqs.data || []),
+            ...(remLabManuals.error ? [] : remLabManuals.data || []),
+          ];
           const stillReferencedElsewhere =
-            [...(remNotes.data || []), ...(remPyqs.data || [])].some(
+            remainingDocRows.some(
               (r: any) =>
                 extractGoogleDriveFileId(r.file_url) === targetDriveId ||
                 extractGoogleDriveFileId(r.file_path) === targetDriveId
@@ -777,14 +1026,16 @@ export async function DELETE(req: NextRequest) {
         ? await deleteFileFromGoogleDriveServer(fileRefToDelete, client)
         : { attempted: false, deleted: false };
 
-    if (!skipCount && (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0)) {
+    if (!skipCount && (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || deletedLabManualsRows.length > 0)) {
       const yearAdjustments = [
         ...deletedNotesRows.map((r) => ({ year: r.year || null, delta: -1 })),
         ...deletedPyqsRows.map((r) => ({ year: r.year || null, delta: -1 })),
+        ...deletedLabManualsRows.map((r) => ({ year: r.year || null, delta: -1 })),
       ];
       await adjustMaterialCounts(client, {
         notes: -deletedNotesRows.length,
         pyqs: -deletedPyqsRows.length,
+        labManuals: -deletedLabManualsRows.length,
         yearAdjustments,
       });
     }

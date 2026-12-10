@@ -3,6 +3,7 @@ import { SupabaseClient } from '@supabase/supabase-js';
 export interface MaterialCountsSnapshot {
   notes: number;
   pyqs: number;
+  labManuals?: number;
   lectures: number;
   totalFiles: number;
   coordinators: number;
@@ -72,6 +73,7 @@ function isValidSnapshot(raw: any): raw is MaterialCountsSnapshot {
       typeof raw === 'object' &&
       typeof raw.notes === 'number' &&
       typeof raw.pyqs === 'number' &&
+      typeof raw.labManuals === 'number' &&
       typeof raw.lectures === 'number' &&
       typeof raw.totalFiles === 'number' &&
       typeof raw.coordinators === 'number' &&
@@ -94,10 +96,11 @@ export async function recomputeAndSaveMaterialCounts(
   const targetRow = await resolveTargetAdminRow(client, adminId);
   const targetAdminId = targetRow.id;
 
-  const [notesTotal, pyqsTotal, lecsTotal, coordsTotal, openIssuesTotal, openStudentIssuesTotal, ...yearResults] =
+  const [notesTotal, pyqsTotal, labManualsTotal, lecsTotal, coordsTotal, openIssuesTotal, openStudentIssuesTotal, ...yearResults] =
     await Promise.all([
       client.from('notes').select('id', { count: 'exact', head: true }),
       client.from('pyqs').select('id', { count: 'exact', head: true }),
+      client.from('lab_manuals').select('id', { count: 'exact', head: true }),
       client.from('lectures').select('id', { count: 'exact', head: true }),
       client.from('coordinators').select('id', { count: 'exact', head: true }),
       client.from('coordinator_issues').select('id', { count: 'exact', head: true }).eq('status', 'Open'),
@@ -105,6 +108,7 @@ export async function recomputeAndSaveMaterialCounts(
       ...YEAR_KEYS.flatMap((yr) => [
         client.from('notes').select('id', { count: 'exact', head: true }).eq('year', yr),
         client.from('pyqs').select('id', { count: 'exact', head: true }).eq('year', yr),
+        client.from('lab_manuals').select('id', { count: 'exact', head: true }).eq('year', yr),
         client.from('lectures').select('id', { count: 'exact', head: true }).eq('year', yr),
       ]),
     ]);
@@ -120,7 +124,11 @@ export async function recomputeAndSaveMaterialCounts(
     );
   };
 
-  const yearError = yearResults.find((r) => r.error)?.error;
+  const yearError = yearResults.find((r, i) => {
+    const isLabYearSlot = i % 4 === 2;
+    return r.error && !(isLabYearSlot && isMissingOptionalTable(r.error));
+  })?.error;
+  const labManualsError = isMissingOptionalTable(labManualsTotal.error) ? null : labManualsTotal.error;
   const issuesError = isMissingOptionalTable(openIssuesTotal.error) ? null : openIssuesTotal.error;
   const studentIssuesError = isMissingOptionalTable(openStudentIssuesTotal.error)
     ? null
@@ -128,6 +136,7 @@ export async function recomputeAndSaveMaterialCounts(
   const coreError =
     notesTotal.error ||
     pyqsTotal.error ||
+    labManualsError ||
     lecsTotal.error ||
     coordsTotal.error ||
     issuesError ||
@@ -136,6 +145,7 @@ export async function recomputeAndSaveMaterialCounts(
 
   const notes = notesTotal.count ?? 0;
   const pyqs = pyqsTotal.count ?? 0;
+  const labManuals = labManualsTotal.error ? 0 : (labManualsTotal.count ?? 0);
   const lectures = lecsTotal.count ?? 0;
 
   const years: MaterialCountsSnapshot['years'] = {
@@ -146,17 +156,19 @@ export async function recomputeAndSaveMaterialCounts(
   };
 
   YEAR_KEYS.forEach((yr, idx) => {
-    const n = yearResults[idx * 3]?.count ?? 0;
-    const p = yearResults[idx * 3 + 1]?.count ?? 0;
-    const l = yearResults[idx * 3 + 2]?.count ?? 0;
-    years[yr] = n + p + l;
+    const n = yearResults[idx * 4]?.count ?? 0;
+    const p = yearResults[idx * 4 + 1]?.count ?? 0;
+    const lm = yearResults[idx * 4 + 2]?.error ? 0 : (yearResults[idx * 4 + 2]?.count ?? 0);
+    const l = yearResults[idx * 4 + 3]?.count ?? 0;
+    years[yr] = n + p + lm + l;
   });
 
   const snapshot: MaterialCountsSnapshot = {
     notes,
     pyqs,
+    labManuals,
     lectures,
-    totalFiles: notes + pyqs + lectures,
+    totalFiles: notes + pyqs + labManuals + lectures,
     coordinators: coordsTotal.count ?? 0,
     openIssues: openIssuesTotal.error ? 0 : (openIssuesTotal.count ?? 0),
     openStudentIssues: openStudentIssuesTotal.error ? 0 : (openStudentIssuesTotal.count ?? 0),
@@ -176,16 +188,17 @@ export async function recomputeAndSaveMaterialCounts(
   let columnMissing = false;
   let savedToColumn = false;
   try {
-    const { error: saveErr } = await client
+    const { data: updateRows, error: saveErr } = await client
       .from('admin_credentials')
       .update({ material_counts: snapshot })
-      .eq('id', targetAdminId);
+      .eq('id', targetAdminId)
+      .select('id');
     if (saveErr) {
       const msg = String(saveErr.message || '').toLowerCase();
       if (msg.includes('material_counts') || saveErr.code === '42703' || saveErr.code === 'PGRST204') {
         columnMissing = true;
       }
-    } else {
+    } else if (Array.isArray(updateRows) && updateRows.length > 0) {
       savedToColumn = true;
     }
   } catch {
@@ -246,6 +259,7 @@ export async function adjustMaterialCounts(
   delta: {
     notes?: number;
     pyqs?: number;
+    labManuals?: number;
     lectures?: number;
     coordinators?: number;
     openIssues?: number;
@@ -279,6 +293,7 @@ export async function adjustMaterialCounts(
         const curr = targetRow.material_counts;
         const notes = Math.max(0, (curr.notes || 0) + (delta.notes || 0));
         const pyqs = Math.max(0, (curr.pyqs || 0) + (delta.pyqs || 0));
+        const labManuals = Math.max(0, (curr.labManuals || 0) + (delta.labManuals || 0));
         const lectures = Math.max(0, (curr.lectures || 0) + (delta.lectures || 0));
         const coordinators = Math.max(0, (curr.coordinators || 0) + (delta.coordinators || 0));
         const openIssues = Math.max(0, (curr.openIssues || 0) + (delta.openIssues || 0));
@@ -313,8 +328,9 @@ export async function adjustMaterialCounts(
         const updated: MaterialCountsSnapshot = {
           notes,
           pyqs,
+          labManuals,
           lectures,
-          totalFiles: notes + pyqs + lectures,
+          totalFiles: notes + pyqs + labManuals + lectures,
           coordinators,
           openIssues,
           openStudentIssues,

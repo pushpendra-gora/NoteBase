@@ -46,7 +46,7 @@ export async function GET(req: NextRequest) {
 
   const tablesStatus: Record<string, { exists: boolean }> = {};
 
-  const publicCheckTables = ['notes', 'pyqs', 'subjects'] as const;
+  const publicCheckTables = ['notes', 'pyqs', 'lab_manuals', 'lectures', 'subjects'] as const;
   for (const tbl of publicCheckTables) {
     try {
       const { error } = await client.from(tbl).select('id').limit(1);

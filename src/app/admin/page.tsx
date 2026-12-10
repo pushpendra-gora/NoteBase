@@ -22,6 +22,7 @@ import {
   Download, 
   Search, 
   FileText, 
+  FlaskConical,
   Eye, 
   EyeOff,
   Key,
@@ -80,7 +81,8 @@ import {
   fetchSubjectsFromSupabase,
   insertSubjectToSupabase,
   updateSubjectInSupabase,
-  deleteSubjectFromSupabase
+  deleteSubjectFromSupabase,
+  lastSubjectServiceError
 } from '../../lib/supabaseService';
 import {
   isSupabaseConfigured
@@ -119,7 +121,7 @@ interface AdminMaterial {
   branch: string;
   semester?: string;
   subject: string;
-  type: 'Notes' | 'PYQs' | 'Lectures';
+  type: 'Notes' | 'PYQs' | 'Lab Manual' | 'Lectures';
   uploadedBy: string;
   link?: string;
   file_url?: string;
@@ -216,21 +218,25 @@ export default function AdminPage() {
 
   // Manage by Year / Manage by Branch View State
   const [selectedManageYear, setSelectedManageYear] = useState<YearOption>('1st Year');
-  const [manageYearTypeFilter, setManageYearTypeFilter] = useState<'All' | 'Notes' | 'PYQs' | 'Lectures'>('All');
+  const [manageYearTypeFilter, setManageYearTypeFilter] = useState<
+    'All' | 'Notes' | 'PYQs' | 'Lab Manual' | 'Lectures'
+  >('All');
   const [selectedManageBranch, setSelectedManageBranch] = useState<BranchOption>('CSE(AI&ML)');
   const [manageBranchYearFilter, setManageBranchYearFilter] = useState<'All' | YearOption>('All');
 
-  // Admin Add / Manage Subjects State
+  // Admin Add / Manage Subjects & Labs State
   const [subjYear, setSubjYear] = useState<YearOption>('2nd Year');
   const [subjBranch, setSubjBranch] = useState<BranchOption>('CSE(AI&ML)');
   const [subjSemester, setSubjSemester] = useState<SemesterOption>('Semester 3');
   const [newAdminSubjectTitle, setNewAdminSubjectTitle] = useState('');
   const [newAdminSubjectCode, setNewAdminSubjectCode] = useState('');
+  const [newAdminSubjectCategory, setNewAdminSubjectCategory] = useState<'Subject' | 'Lab'>('Subject');
   const [isAddingAdminSubject, setIsAddingAdminSubject] = useState(false);
   const [adminSubjectsVersion, setAdminSubjectsVersion] = useState(0);
   const [editingAdminSubject, setEditingAdminSubject] = useState<SubjectMeta | null>(null);
   const [editAdminSubjTitle, setEditAdminSubjTitle] = useState('');
   const [editAdminSubjCode, setEditAdminSubjCode] = useState('');
+  const [editAdminSubjCategory, setEditAdminSubjCategory] = useState<'Subject' | 'Lab'>('Subject');
 
   // Real Supabase Server Health & Connection State
   const [supabaseHealth, setSupabaseHealth] = useState<{
@@ -255,11 +261,13 @@ export default function AdminPage() {
   const [isLoadingMoreRecent, setIsLoadingMoreRecent] = useState(false);
   const [counterColumnMissing, setCounterColumnMissing] = useState(false);
   const [isLoadingMaterials, setIsLoadingMaterials] = useState(false);
+  const [hasSyncedAllMaterials, setHasSyncedAllMaterials] = useState(false);
   const [isLoadingCoordinators, setIsLoadingCoordinators] = useState(false);
   const [isLoadingSummary, setIsLoadingSummary] = useState(false);
   const [dashboardSummary, setDashboardSummary] = useState<{
     notes: number;
     pyqs: number;
+    labManuals?: number;
     lectures: number;
     totalFiles: number;
     coordinators: number;
@@ -371,6 +379,7 @@ export default function AdminPage() {
       if (cloudDocs === null && cloudLecs === null) return;
 
       loadedResourcesRef.current.materials = true;
+      setHasSyncedAllMaterials(true);
 
       if (cloudDocs !== null && typeof window !== 'undefined') {
         try {
@@ -378,11 +387,21 @@ export default function AdminPage() {
             id: d.id,
             title: d.title,
             subject: d.subject,
-            code: d.code || (d.type === 'PYQ' ? 'PYQ101' : 'DOC101'),
+            code:
+              d.code ||
+              (d.type === 'PYQ' || d.type === 'PYQs'
+                ? 'PYQ101'
+                : d.type === 'Lab Manual'
+                ? 'LAB101'
+                : 'DOC101'),
             year: d.year,
             branch: d.branch,
             semester: d.semester,
-            type: (d.type === 'PYQ' ? 'PYQ' : 'Notes') as 'Notes' | 'PYQ',
+            type: (d.type === 'PYQ' || d.type === 'PYQs'
+              ? 'PYQ'
+              : d.type === 'Lab Manual'
+              ? 'Lab Manual'
+              : 'Notes') as 'Notes' | 'PYQ' | 'Lab Manual',
             pages: typeof d.pages === 'number' && d.pages > 0 ? d.pages : 0,
             size: typeof d.size === 'string' ? d.size : '',
             owner: d.owner || 'Department Faculty',
@@ -410,7 +429,11 @@ export default function AdminPage() {
               branch: d.branch,
               semester: d.semester,
               subject: d.subject,
-              type: (d.type === 'PYQ' ? 'PYQs' : 'Notes') as 'Notes' | 'PYQs',
+              type: (d.type === 'PYQ' || d.type === 'PYQs'
+                ? 'PYQs'
+                : d.type === 'Lab Manual'
+                ? 'Lab Manual'
+                : 'Notes') as 'Notes' | 'PYQs' | 'Lab Manual',
               uploadedBy: d.owner || 'Department',
               file_url: d.file_url,
               file_path: d.file_path,
@@ -941,7 +964,7 @@ export default function AdminPage() {
   }, []);
 
   // Sequential Cascading Filters (Year -> Branch -> Semester -> Subject)
-  const [typeFilter, setTypeFilter] = useState<'All' | 'Notes' | 'PYQs' | 'Lectures'>('All');
+  const [typeFilter, setTypeFilter] = useState<'All' | 'Notes' | 'PYQs' | 'Lab Manual' | 'Lectures'>('All');
   const [yearFilter, setYearFilter] = useState<string>('All');
   const [branchFilter, setBranchFilter] = useState<string>('All');
   const [semesterFilter, setSemesterFilter] = useState<string>('All');
@@ -959,7 +982,7 @@ export default function AdminPage() {
   const [uploadBranch, setUploadBranch] = useState<BranchOption | ''>('');
   const [uploadSemester, setUploadSemester] = useState<SemesterOption | ''>('');
   const [uploadSubject, setUploadSubject] = useState<string>('');
-  const [uploadType, setUploadType] = useState<'Notes' | 'PYQ' | 'Lectures' | ''>('');
+  const [uploadType, setUploadType] = useState<'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures' | ''>('');
   const [uploadDisplayTitle, setUploadDisplayTitle] = useState<string>('');
   const [uploadLectureLink, setUploadLectureLink] = useState<string>('');
   const [uploadOwnerName, setUploadOwnerName] = useState<string>('');
@@ -1121,13 +1144,15 @@ export default function AdminPage() {
 
   // Live counts helper: uses loaded materials/coordinators if fetched, otherwise lightweight summary counts
   const liveCounts = useMemo(() => {
-    if (loadedResourcesRef.current.materials) {
+    if (hasSyncedAllMaterials) {
       const notes = materials.filter((m) => m.type === 'Notes').length;
       const pyqs = materials.filter((m) => m.type === 'PYQs').length;
+      const labManuals = materials.filter((m) => m.type === 'Lab Manual').length;
       const lectures = materials.filter((m) => m.type === 'Lectures').length;
       return {
         notes,
         pyqs,
+        labManuals,
         lectures,
         totalFiles: materials.length,
         years: {
@@ -1141,6 +1166,7 @@ export default function AdminPage() {
     return {
       notes: dashboardSummary?.notes ?? 0,
       pyqs: dashboardSummary?.pyqs ?? 0,
+      labManuals: dashboardSummary?.labManuals ?? 0,
       lectures: dashboardSummary?.lectures ?? 0,
       totalFiles: dashboardSummary?.totalFiles ?? 0,
       years: dashboardSummary?.years ?? {
@@ -1150,7 +1176,7 @@ export default function AdminPage() {
         '4th Year': 0,
       },
     };
-  }, [materials, dashboardSummary]);
+  }, [hasSyncedAllMaterials, materials, dashboardSummary]);
 
   const liveCoordinatorsCount = loadedResourcesRef.current.coordinators
     ? coordinators.length
@@ -1541,6 +1567,8 @@ export default function AdminPage() {
       const offset = reset ? 0 : (opts?.offsetOverride ?? recentServerOffsetRef.current);
       if (reset) {
         recentServerOffsetRef.current = 0;
+        setRecentMaterials([]);
+        setHasMoreRecent(false);
         setIsLoadingRecent(true);
       } else {
         setIsLoadingMoreRecent(true);
@@ -1611,6 +1639,7 @@ export default function AdminPage() {
         });
         if (typeFilter === 'Notes') q.set('type', 'Notes');
         else if (typeFilter === 'PYQs') q.set('type', 'PYQ');
+        else if (typeFilter === 'Lab Manual') q.set('type', 'Lab Manual');
         else q.set('type', 'All');
 
         if (yearFilter !== 'All') q.set('year', yearFilter);
@@ -1652,7 +1681,11 @@ export default function AdminPage() {
             branch: d.branch,
             semester: d.semester,
             subject: d.subject,
-            type: (d.type === 'PYQ' ? 'PYQs' : 'Notes') as 'Notes' | 'PYQs',
+            type: (d.type === 'PYQ' || d.type === 'PYQs'
+              ? 'PYQs'
+              : d.type === 'Lab Manual'
+              ? 'Lab Manual'
+              : 'Notes') as 'Notes' | 'PYQs' | 'Lab Manual',
             uploadedBy: d.owner || 'Department',
             file_url: d.file_url,
             file_path: d.file_path,
@@ -1809,7 +1842,12 @@ export default function AdminPage() {
           body: JSON.stringify({
             id: targetId,
             title: dbTitle,
-            type: targetType === 'PYQs' ? 'PYQ' : 'Notes',
+            type:
+              targetType === 'PYQs'
+                ? 'PYQ'
+                : targetType === 'Lab Manual'
+                ? 'Lab Manual'
+                : 'Notes',
           }),
         });
         const data = await res.json().catch(() => ({}));
@@ -1875,15 +1913,18 @@ export default function AdminPage() {
     if (isAddingAdminSubject) return;
     const cleanTitle = newAdminSubjectTitle.trim();
     if (!cleanTitle) {
-      showToast('Please enter Subject Name.', 'error');
+      showToast(`Please enter ${newAdminSubjectCategory === 'Lab' ? 'Lab' : 'Subject'} Name.`, 'error');
       return;
     }
 
-    const alphaPrefix = cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) || 'SUB';
+    const alphaPrefix =
+      cleanTitle.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) ||
+      (newAdminSubjectCategory === 'Lab' ? 'LAB' : 'SUB');
     const cleanCode = newAdminSubjectCode.trim() || `${alphaPrefix}101`;
     const newSubj: SubjectMeta = {
       title: cleanTitle,
       code: cleanCode,
+      category: newAdminSubjectCategory,
       unitSnippets: [
         `${cleanTitle} Unit 1 fundamental concepts, definitions, and theory.`,
         `${cleanTitle} Unit 2 analytical models, problem solving, and derivations.`,
@@ -1897,7 +1938,7 @@ export default function AdminPage() {
 
     const existingSubjs = getSubjectsFor(subjYear, subjBranch, subjSemester);
     if (existingSubjs.some((s) => s.title.toLowerCase() === cleanTitle.toLowerCase())) {
-      showToast(`Subject "${cleanTitle}" already exists in ${subjBranch} (${subjSemester}).`, 'error');
+      showToast(`"${cleanTitle}" already exists in ${subjBranch} (${subjSemester}).`, 'error');
       return;
     }
 
@@ -1905,15 +1946,19 @@ export default function AdminPage() {
     try {
       const ok = await insertSubjectToSupabase(subjYear, subjBranch, subjSemester, newSubj);
       if (!ok) {
-        showToast(`Failed to save subject "${cleanTitle}" to server database.`, 'error');
+        showToast(lastSubjectServiceError || `Failed to save "${cleanTitle}" to server database.`, 'error');
         return;
       }
 
       addSubjectFor(subjYear, subjBranch, subjSemester, newSubj);
       setNewAdminSubjectTitle('');
       setNewAdminSubjectCode('');
+      setNewAdminSubjectCategory('Subject');
       setAdminSubjectsVersion((v) => v + 1);
-      showToast(`✅ Subject "${cleanTitle}" added for ${subjYear} • ${subjBranch} (${subjSemester})!`, 'success');
+      showToast(
+        `✅ ${newAdminSubjectCategory} "${cleanTitle}" added for ${subjYear} • ${subjBranch} (${subjSemester})!`,
+        'success'
+      );
     } finally {
       setIsAddingAdminSubject(false);
     }
@@ -1925,28 +1970,62 @@ export default function AdminPage() {
     const newTitle = editAdminSubjTitle.trim();
     const newCode = editAdminSubjCode.trim() || editingAdminSubject.code;
     if (!newTitle) {
-      showToast('Subject Name cannot be empty.', 'error');
+      showToast(`${editAdminSubjCategory} Name cannot be empty.`, 'error');
+      return;
+    }
+
+    const oldTitle = editingAdminSubject.title;
+    const existingSubjs = getSubjectsFor(subjYear, subjBranch, subjSemester);
+    const duplicateMatch = existingSubjs.find(
+      (s) => s.title !== oldTitle && s.title.toLowerCase() === newTitle.toLowerCase()
+    );
+    if (duplicateMatch) {
+      showToast(`"${duplicateMatch.title}" already exists in ${subjBranch} (${subjSemester}).`, 'error');
       return;
     }
 
     setIsSavingAdminSubjectEdit(true);
     try {
-      const oldTitle = editingAdminSubject.title;
-      const ok = await updateSubjectInSupabase(subjYear, subjBranch, subjSemester, oldTitle, newTitle, newCode);
+      const ok = await updateSubjectInSupabase(
+        subjYear,
+        subjBranch,
+        subjSemester,
+        oldTitle,
+        newTitle,
+        newCode,
+        editAdminSubjCategory
+      );
       if (!ok) {
-        showToast('Failed to update subject on server database.', 'error');
+        showToast(
+          lastSubjectServiceError ||
+            `Failed to update ${editAdminSubjCategory.toLowerCase()} on server database.`,
+          'error'
+        );
         return;
       }
 
       updateSubjectFor(subjYear, subjBranch, subjSemester, oldTitle, {
         title: newTitle,
-        code: newCode
+        code: newCode,
+        category: editAdminSubjCategory,
       });
+
+      if (
+        uploadYear === subjYear &&
+        uploadBranch === subjBranch &&
+        uploadSemester === subjSemester &&
+        uploadSubject === oldTitle
+      ) {
+        setUploadSubject('');
+      }
 
       // Update materials list state in memory if subject was renamed
       if (oldTitle !== newTitle) {
         const renameMatch = (m: AdminMaterial) =>
-          m.year === subjYear && m.branch === subjBranch && m.semester === subjSemester && m.subject === oldTitle
+          m.year === subjYear &&
+          isBranchMatch(m.branch, subjBranch) &&
+          m.semester === subjSemester &&
+          m.subject === oldTitle
             ? { ...m, subject: newTitle }
             : m;
         setMaterials((prev) => prev.map(renameMatch));
@@ -1954,8 +2033,9 @@ export default function AdminPage() {
       }
 
       setEditingAdminSubject(null);
+      setEditAdminSubjCategory('Subject');
       setAdminSubjectsVersion((v) => v + 1);
-      showToast(`✅ Subject updated to "${newTitle}" in Supabase & Coordinator portals!`, 'success');
+      showToast(`✅ ${editAdminSubjCategory} updated to "${newTitle}" in Supabase & Coordinator portals!`, 'success');
     } finally {
       setIsSavingAdminSubjectEdit(false);
     }
@@ -1968,10 +2048,18 @@ export default function AdminPage() {
       onConfirm: async () => {
         const ok = await deleteSubjectFromSupabase(subjYear, subjBranch, subjSemester, title);
         if (!ok) {
-          showToast(`Failed to delete subject "${title}" from server database.`, 'error');
+          showToast(lastSubjectServiceError || `Failed to delete subject "${title}" from server database.`, 'error');
           return;
         }
         deleteSubjectFor(subjYear, subjBranch, subjSemester, title);
+        if (
+          uploadYear === subjYear &&
+          uploadBranch === subjBranch &&
+          uploadSemester === subjSemester &&
+          uploadSubject === title
+        ) {
+          setUploadSubject('');
+        }
         setAdminSubjectsVersion((v) => v + 1);
         showToast(`Subject "${title}" deleted.`, 'success');
       }
@@ -2007,13 +2095,19 @@ export default function AdminPage() {
     try {
       const subs = getSubjectsFor(uploadYear, uploadBranch, uploadSemester);
       if (subs && subs.length > 0) {
-        return subs.map(s => s.title);
+        if (uploadType === 'Lab Manual') {
+          return subs.filter((s) => s.category === 'Lab').map((s) => s.title);
+        }
+        if (uploadType) {
+          return subs.filter((s) => s.category !== 'Lab').map((s) => s.title);
+        }
+        return subs.map((s) => s.title);
       }
     } catch {
       // Ignore
     }
     return [];
-  }, [uploadYear, uploadBranch, uploadSemester, adminSubjectsVersion]);
+  }, [uploadYear, uploadBranch, uploadSemester, uploadType, adminSubjectsVersion]);
 
   // Sync subjects from Supabase whenever Upload Material Year/Branch/Semester are selected
   useEffect(() => {
@@ -2082,8 +2176,8 @@ export default function AdminPage() {
       showToast('Please select Semester.', 'error');
       return;
     }
-    if (!uploadSubject) {
-      showToast('Please select Subject.', 'error');
+    if (!uploadSubject || !uploadSubjects.includes(uploadSubject)) {
+      showToast(uploadType === 'Lab Manual' ? 'Please select Lab.' : 'Please select Subject.', 'error');
       return;
     }
     if (!uploadType) {
@@ -2156,6 +2250,7 @@ export default function AdminPage() {
         showToast(`Lecture "${cleanTitle}" published successfully!`, 'success');
 
         setUploadDisplayTitle('');
+        setUploadSubject('');
         setUploadLectureLink('');
       } catch (err) {
         console.error(err);
@@ -2187,7 +2282,8 @@ export default function AdminPage() {
       ? resolveDocumentFilename(cleanTitle, sourceHintName)
       : cleanTitle;
     const finalFileName = resolveDocumentFilename(cleanTitle, sourceHintName);
-    const finalType: 'Notes' | 'PYQ' = uploadType === 'PYQ' ? 'PYQ' : 'Notes';
+    const finalType: 'Notes' | 'PYQ' | 'Lab Manual' =
+      uploadType === 'PYQ' ? 'PYQ' : uploadType === 'Lab Manual' ? 'Lab Manual' : 'Notes';
     const calculatedSize = selectedUploadFile ? formatFileSize(selectedUploadFile.size) : '';
     const uploadStartedAt = Date.now();
     setIsUploadingMaterial(true);
@@ -2247,11 +2343,14 @@ export default function AdminPage() {
 
       // 2. Save note doc metadata strictly via server API
       const docId = `doc-admin-${Date.now()}`;
+      const alphaPrefix =
+        finalSubject.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4) ||
+        (finalType === 'Lab Manual' ? 'LAB' : 'SUB');
       const noteDoc: NoteDocument = {
         id: docId,
         title: resolvedDocTitle,
         subject: finalSubject,
-        code: finalSubject.slice(0, 4).toUpperCase().replace(/[^A-Z]/g, '') + '101',
+        code: `${alphaPrefix}101`,
         year: uploadYear,
         branch: uploadBranch,
         semester: uploadSemester,
@@ -2304,7 +2403,7 @@ export default function AdminPage() {
         branch: uploadBranch,
         semester: uploadSemester,
         subject: finalSubject,
-        type: finalType === 'PYQ' ? 'PYQs' : 'Notes',
+        type: finalType === 'PYQ' ? 'PYQs' : finalType === 'Lab Manual' ? 'Lab Manual' : 'Notes',
         uploadedBy: finalOwner,
         file_url: uploadedFileUrl,
         file_path: uploadedFilePath
@@ -2318,6 +2417,7 @@ export default function AdminPage() {
 
       // Reset form
       setUploadDisplayTitle('');
+      setUploadSubject('');
       setUploadOwnerName('');
       setSelectedUploadFile(null);
       if (uploadFileInputRef.current) {
@@ -2419,7 +2519,12 @@ export default function AdminPage() {
           return;
         }
 
-        const docType = target?.type === 'PYQs' ? 'PYQ' : 'Notes';
+        const docType =
+          target?.type === 'PYQs'
+            ? 'PYQ'
+            : target?.type === 'Lab Manual'
+            ? 'Lab Manual'
+            : 'Notes';
         const res = await deleteDocumentEverywhere({
           id,
           type: target?.type,
@@ -2509,7 +2614,12 @@ export default function AdminPage() {
               const ok = await deleteLectureFromSupabase(t.id);
               return { id: t.id, type: t.type, success: ok, driveDeleted: false, driveNeedsScriptUpdate: false };
             }
-            const docType = t.type === 'PYQs' ? 'PYQ' : 'Notes';
+            const docType =
+              t.type === 'PYQs'
+                ? 'PYQ'
+                : t.type === 'Lab Manual'
+                ? 'Lab Manual'
+                : 'Notes';
             const res = await deleteDocumentEverywhere({
               id: t.id,
               type: t.type,
@@ -3756,8 +3866,8 @@ export default function AdminPage() {
            ================================================================= */}
         {activeNav === 'Dashboard' && (
           <div className="space-y-6 animate-in fade-in duration-200">
-            {/* 1. TOP STAT KPI CARDS (4 Clickable Cards Row) */}
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* 1. TOP STAT KPI CARDS (5 Clickable Cards Row) */}
+            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
               
               {/* Card 1: Total Notes */}
               <button
@@ -3765,6 +3875,7 @@ export default function AdminPage() {
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('Notes');
+                  setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-indigo-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
               >
@@ -3789,6 +3900,7 @@ export default function AdminPage() {
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('PYQs');
+                  setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-blue-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
               >
@@ -3807,7 +3919,32 @@ export default function AdminPage() {
                 </div>
               </button>
 
-              {/* Card 3: Coordinators */}
+              {/* Card 3: Lab Manuals */}
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveNav('All Materials');
+                  setTypeFilter('Lab Manual');
+                  setShowAllUnfiltered(true);
+                }}
+                className="bg-white hover:border-teal-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
+              >
+                <div className="flex items-center space-x-3.5">
+                  <div className="w-12 h-12 rounded-2xl bg-teal-50 group-hover:bg-teal-100 text-teal-600 flex items-center justify-center shrink-0 transition-colors">
+                    <FlaskConical className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <p className="text-xs text-slate-500 font-medium">Lab Manuals</p>
+                    <div className="flex items-baseline space-x-2 mt-0.5">
+                      <span className="text-2xl font-black text-slate-900">
+                        {isLoadingSummary && !dashboardSummary ? '...' : liveCounts.labManuals}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </button>
+
+              {/* Card 4: Coordinators */}
               <button
                 type="button"
                 onClick={() => setActiveNav('Coordinators')}
@@ -3826,12 +3963,13 @@ export default function AdminPage() {
                 </div>
               </button>
 
-              {/* Card 4: Total Files & Storage Progress */}
+              {/* Card 5: Total Files & Storage Progress */}
               <button
                 type="button"
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('All');
+                  setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-emerald-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
               >
@@ -3898,10 +4036,9 @@ export default function AdminPage() {
                     type="button"
                     disabled={isLoadingSummary || isLoadingMaterials}
                     onClick={() => {
+                      syncDashboardSummary(true, true);
                       if (loadedResourcesRef.current.materials) {
                         syncAllMaterials(true);
-                      } else {
-                        syncDashboardSummary(true, true);
                       }
                     }}
                     className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-all cursor-pointer disabled:opacity-60"
@@ -4071,6 +4208,7 @@ export default function AdminPage() {
                   onClick={() => {
                     if (!canFetchMaterials) return;
                     loadedResourcesRef.current.materials = false;
+                    setHasSyncedAllMaterials(false);
                     fetchRecentMaterialsPage({ reset: true });
                   }}
                   className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50 mr-1"
@@ -4113,6 +4251,18 @@ export default function AdminPage() {
                 >
                   <FileCheck className={`w-3.5 h-3.5 ${typeFilter === 'PYQs' ? 'text-white' : 'text-slate-400'}`} />
                   <span>PYQs</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTypeFilter('Lab Manual')}
+                  className={`inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl transition-all cursor-pointer ${
+                    typeFilter === 'Lab Manual'
+                      ? 'bg-[#3b49df] text-white shadow-sm'
+                      : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  <FlaskConical className={`w-3.5 h-3.5 ${typeFilter === 'Lab Manual' ? 'text-white' : 'text-slate-400'}`} />
+                  <span>Lab Manual</span>
                 </button>
                 <button
                   type="button"
@@ -4370,6 +4520,8 @@ export default function AdminPage() {
                               ? 'bg-blue-50 text-blue-700 border-blue-100' 
                               : m.type === 'Lectures'
                               ? 'bg-purple-50 text-purple-700 border-purple-100'
+                              : m.type === 'Lab Manual'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-100'
                               : 'bg-cyan-50 text-cyan-700 border-cyan-100'
                           }`}>
                             {m.type}
@@ -4766,7 +4918,7 @@ export default function AdminPage() {
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Subject <span className="text-red-500">*</span>
+                    {uploadType === 'Lab Manual' ? 'Lab' : 'Subject'} <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
                     <select
@@ -4779,13 +4931,28 @@ export default function AdminPage() {
                           : 'bg-white border-slate-200 text-slate-800 cursor-pointer'
                       }`}
                     >
-                      <option value="">{uploadSemester ? 'Select Subject' : 'Select Semester First'}</option>
+                      <option value="">
+                        {!uploadSemester
+                          ? 'Select Semester First'
+                          : uploadType === 'Lab Manual'
+                          ? uploadSubjects.length === 0
+                            ? 'No Labs added for this semester yet'
+                            : 'Select Lab'
+                          : uploadSubjects.length === 0
+                          ? 'No Subjects added for this semester yet'
+                          : 'Select Subject'}
+                      </option>
                       {uploadSubjects.map((sub) => (
                         <option key={sub} value={sub}>{sub}</option>
                       ))}
                     </select>
                     <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   </div>
+                  {uploadType === 'Lab Manual' && uploadSemester && uploadSubjects.length === 0 && (
+                    <p className="text-[11px] text-amber-600 font-medium mt-1">
+                      Tip: Add a Lab in &ldquo;Add Subject&rdquo; first by selecting Category = Lab.
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -4797,12 +4964,23 @@ export default function AdminPage() {
                 <div className="relative">
                   <select
                     value={uploadType}
-                    onChange={(e) => setUploadType(e.target.value as 'Notes' | 'PYQ' | 'Lectures' | '')}
+                    onChange={(e) => {
+                      const nextType = e.target.value as 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures' | '';
+                      if (
+                        !uploadType ||
+                        !nextType ||
+                        (nextType === 'Lab Manual') !== (uploadType === 'Lab Manual')
+                      ) {
+                        setUploadSubject('');
+                      }
+                      setUploadType(nextType);
+                    }}
                     className="w-full h-11 px-3.5 pr-9 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
                   >
                     <option value="">Select Type</option>
                     <option value="Notes">Notes</option>
                     <option value="PYQ">PYQs</option>
+                    <option value="Lab Manual">Lab Manual</option>
                     <option value="Lectures">Lectures</option>
                   </select>
                   <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -4948,7 +5126,7 @@ export default function AdminPage() {
                           : adminUploadProgress !== null
                           ? `Uploading (${adminUploadProgress.percent}%)...`
                           : 'Saving...') 
-                      : (uploadType === 'Lectures' ? 'Publish Video Lecture' : uploadType === 'PYQ' ? 'Upload PYQ Paper' : 'Upload Material')}
+                      : (uploadType === 'Lectures' ? 'Publish Video Lecture' : uploadType === 'PYQ' ? 'Upload PYQ Paper' : uploadType === 'Lab Manual' ? 'Upload Lab Manual' : 'Upload Material')}
                   </span>
                 </button>
                 <button
@@ -4996,6 +5174,7 @@ export default function AdminPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    syncDashboardSummary(true, true);
                     syncAllMaterials(true);
                     syncDriveRegistry(true);
                     syncCoordinators(true);
@@ -5024,7 +5203,7 @@ export default function AdminPage() {
                         {materials.filter(m => m.type !== 'Lectures').length}
                       </span>
                       <span className="text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full">
-                        Notes & PYQs
+                        Notes, PYQs &amp; Lab Manuals
                       </span>
                     </div>
                   </div>
@@ -5472,9 +5651,9 @@ export default function AdminPage() {
                     </span>
                   </div>
                   <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                    <span className="text-slate-500 font-medium">Notes &amp; PYQs Tables</span>
+                    <span className="text-slate-500 font-medium">Notes, PYQs &amp; Lab Manuals</span>
                     <span className="text-indigo-600 font-bold font-mono">
-                      notes ({materials.filter(m => m.type === 'Notes').length}) • pyqs ({materials.filter(m => m.type === 'PYQs').length})
+                      notes ({materials.filter(m => m.type === 'Notes').length}) • pyqs ({materials.filter(m => m.type === 'PYQs').length}) • lab_manuals ({materials.filter(m => m.type === 'Lab Manual').length})
                     </span>
                   </div>
                   <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-100">
@@ -5689,33 +5868,71 @@ export default function AdminPage() {
                   </div>
                 </div>
 
-                {/* Subject Name & Subject Code */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
-                  <div className="sm:col-span-2 space-y-1.5">
-                    <label className="text-xs font-bold text-slate-700 block">
-                      Subject Name <span className="text-red-500">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={newAdminSubjectTitle}
-                      onChange={(e) => setNewAdminSubjectTitle(e.target.value)}
-                      placeholder="e.g. Data Structures & Algorithms"
-                      className="w-full h-11 px-4 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
-                    />
+                {/* Category + Subject/Lab Name + Code */}
+                <div className="pt-2 border-t border-slate-100 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-700">
+                      Entry Category <span className="text-red-500">*</span>
+                    </span>
+                    <div className="inline-flex rounded-xl bg-slate-100 p-1 self-start sm:self-auto">
+                      <button
+                        type="button"
+                        onClick={() => setNewAdminSubjectCategory('Subject')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center space-x-1.5 ${
+                          newAdminSubjectCategory === 'Subject'
+                            ? 'bg-white text-indigo-700 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>Subject</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNewAdminSubjectCategory('Lab')}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center space-x-1.5 ${
+                          newAdminSubjectCategory === 'Lab'
+                            ? 'bg-white text-emerald-700 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <FlaskConical className="w-3.5 h-3.5" />
+                        <span>Lab</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-bold text-slate-700 block">
-                      Subject Code (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={newAdminSubjectCode}
-                      onChange={(e) => setNewAdminSubjectCode(e.target.value)}
-                      placeholder="e.g. CS301"
-                      className="w-full h-11 px-4 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="sm:col-span-2 space-y-1.5">
+                      <label className="text-xs font-bold text-slate-700 block">
+                        {newAdminSubjectCategory === 'Lab' ? 'Lab Name' : 'Subject Name'} <span className="text-red-500">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={newAdminSubjectTitle}
+                        onChange={(e) => setNewAdminSubjectTitle(e.target.value)}
+                        placeholder={
+                          newAdminSubjectCategory === 'Lab'
+                            ? 'e.g. Data Structures & Algorithms Lab'
+                            : 'e.g. Data Structures & Algorithms'
+                        }
+                        className="w-full h-11 px-4 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-700 block">
+                        {newAdminSubjectCategory === 'Lab' ? 'Lab Code (Optional)' : 'Subject Code (Optional)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={newAdminSubjectCode}
+                        onChange={(e) => setNewAdminSubjectCode(e.target.value)}
+                        placeholder={newAdminSubjectCategory === 'Lab' ? 'e.g. CS351' : 'e.g. CS301'}
+                        className="w-full h-11 px-4 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -5723,24 +5940,32 @@ export default function AdminPage() {
                   <button
                     type="submit"
                     disabled={isAddingAdminSubject}
-                    className="px-6 py-2.5 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs font-bold shadow-md shadow-indigo-100 transition-all inline-flex items-center space-x-2 cursor-pointer"
+                    className={`px-6 py-2.5 rounded-2xl disabled:opacity-60 text-white text-xs font-bold shadow-md transition-all inline-flex items-center space-x-2 cursor-pointer ${
+                      newAdminSubjectCategory === 'Lab'
+                        ? 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-100'
+                        : 'bg-[#3b49df] hover:bg-[#323fc0] shadow-indigo-100'
+                    }`}
                   >
                     <Plus className="w-4 h-4" />
-                    <span>{isAddingAdminSubject ? 'Saving Subject...' : 'Save Subject to Database'}</span>
+                    <span>
+                      {isAddingAdminSubject
+                        ? `Saving ${newAdminSubjectCategory}...`
+                        : `Save ${newAdminSubjectCategory} to Database`}
+                    </span>
                   </button>
                 </div>
               </form>
             </div>
 
-            {/* Active Subjects List for Selected Combination */}
+            {/* Active Subjects & Labs List for Selected Combination */}
             <div className="w-full bg-white rounded-3xl border border-slate-100/90 p-6 sm:p-8 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-4">
                 <div>
                   <h3 className="text-base font-bold text-slate-900">
-                    Subjects in {subjYear} • {subjBranch} • {subjSemester} ({currentAdminSubjects.length})
+                    Subjects &amp; Labs in {subjYear} • {subjBranch} • {subjSemester} ({currentAdminSubjects.length})
                   </h3>
                   <p className="text-xs text-slate-400">
-                    These subjects appear for both the {subjBranch} Coordinator and Students.
+                    Subjects appear in Notes/PYQ/Lectures, and Labs appear in Student Lab Manual search.
                   </p>
                 </div>
               </div>
@@ -5748,26 +5973,41 @@ export default function AdminPage() {
               {currentAdminSubjects.length === 0 ? (
                 <div className="py-10 text-center space-y-2 rounded-2xl bg-slate-50/70 border border-dashed border-slate-200">
                   <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
-                  <p className="text-sm font-bold text-slate-700">No Subjects Added Yet</p>
+                  <p className="text-sm font-bold text-slate-700">No Subjects or Labs Added Yet</p>
                   <p className="text-xs text-slate-500">
-                    Use the form above to add subjects for {subjBranch} ({subjSemester}).
+                    Use the form above to add subjects or labs for {subjBranch} ({subjSemester}).
                   </p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {currentAdminSubjects.map((subj) => (
+                  {currentAdminSubjects.map((subj) => {
+                    const isLabItem = subj.category === 'Lab';
+                    return (
                     <div
                       key={subj.code + subj.title}
                       className="p-4 rounded-2xl bg-slate-50/70 hover:bg-white border border-slate-200/80 hover:border-indigo-300 transition-all flex items-center justify-between gap-3 shadow-sm"
                     >
                       <div className="flex items-center space-x-3 min-w-0 flex-1">
-                        <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center font-bold text-[10px] shrink-0 border border-indigo-100">
-                          {subj.code.slice(0, 4)}
+                        <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-[10px] shrink-0 border ${
+                          isLabItem
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-indigo-50 text-indigo-700 border-indigo-100'
+                        }`}>
+                          {isLabItem ? <FlaskConical className="w-4 h-4" /> : subj.code.slice(0, 4)}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <h4 className="text-sm font-bold text-slate-800 truncate" title={subj.title}>
-                            {subj.title}
-                          </h4>
+                          <div className="flex items-center space-x-1.5">
+                            <h4 className="text-sm font-bold text-slate-800 truncate" title={subj.title}>
+                              {subj.title}
+                            </h4>
+                            <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase shrink-0 ${
+                              isLabItem
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : 'bg-slate-200/70 text-slate-600'
+                            }`}>
+                              {isLabItem ? 'Lab' : 'Subject'}
+                            </span>
+                          </div>
                           <span className="text-xs text-slate-400 font-semibold">{subj.code}</span>
                         </div>
                       </div>
@@ -5779,6 +6019,7 @@ export default function AdminPage() {
                             setEditingAdminSubject(subj);
                             setEditAdminSubjTitle(subj.title);
                             setEditAdminSubjCode(subj.code);
+                            setEditAdminSubjCategory(subj.category === 'Lab' ? 'Lab' : 'Subject');
                           }}
                           title={`Edit ${subj.title}`}
                           className="w-8 h-8 rounded-xl hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
@@ -5795,7 +6036,8 @@ export default function AdminPage() {
                         </button>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </div>
@@ -5829,15 +6071,16 @@ export default function AdminPage() {
                   const yrMats = materials.filter((m) => normYear(m.year) === normYear(yr));
                   const yrNotes = yrMats.filter((m) => m.type === 'Notes').length;
                   const yrPyqs = yrMats.filter((m) => m.type === 'PYQs').length;
+                  const yrLabs = yrMats.filter((m) => m.type === 'Lab Manual').length;
                   const yrLecs = yrMats.filter((m) => m.type === 'Lectures').length;
                   const yrCoordsCount = coordinators.filter((c) => normYear(c.year) === normYear(yr)).length;
                   const yrBranchesList: BranchOption[] = yr === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
                   const yrSems = YEAR_SEMESTER_MAP[yr] || [];
-                  const yrSubjectsCount = yrBranchesList.reduce(
-                    (acc, br) =>
-                      acc + yrSems.reduce((sAcc, sem) => sAcc + getSubjectsFor(yr, br, sem).length, 0),
-                    0
+                  const yrAllEntries = yrBranchesList.flatMap((br) =>
+                    yrSems.flatMap((sem) => getSubjectsFor(yr, br, sem))
                   );
+                  const yrRegularSubjsCount = yrAllEntries.filter((s) => s.category !== 'Lab').length;
+                  const yrLabsEntriesCount = yrAllEntries.filter((s) => s.category === 'Lab').length;
                   const isSelected = selectedManageYear === yr;
 
                   return (
@@ -5865,14 +6108,15 @@ export default function AdminPage() {
                       <div>
                         <h3 className="text-lg font-extrabold tracking-tight">{yr}</h3>
                         <p className={`text-xs font-medium mt-0.5 ${isSelected ? 'text-indigo-100' : 'text-slate-500'}`}>
-                          {yrMats.length} Total Materials • {yrSubjectsCount} Subjects
+                          {yrMats.length} Files • {yrRegularSubjsCount} Subjects • {yrLabsEntriesCount} Labs
                         </p>
                       </div>
-                      <div className={`grid grid-cols-3 gap-2 pt-2 border-t text-[11px] font-bold ${
+                      <div className={`grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 border-t text-[11px] font-bold ${
                         isSelected ? 'border-white/20 text-indigo-50' : 'border-slate-100 text-slate-600'
                       }`}>
                         <div>{yrNotes} Notes</div>
                         <div>{yrPyqs} PYQs</div>
+                        <div>{yrLabs} Labs</div>
                         <div>{yrLecs} Videos</div>
                       </div>
                       <div className={`text-[11px] font-semibold ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>
@@ -5960,6 +6204,7 @@ export default function AdminPage() {
                     const brMats = yearMaterials.filter((m) => isBranchMatch(m.branch, br));
                     const brNotes = brMats.filter((m) => m.type === 'Notes').length;
                     const brPyqs = brMats.filter((m) => m.type === 'PYQs').length;
+                    const brLabs = brMats.filter((m) => m.type === 'Lab Manual').length;
                     const brLecs = brMats.filter((m) => m.type === 'Lectures').length;
                     const coord = yearCoords.find((c) => isBranchMatch(c.branch, br));
                     const semSubjects = yearSemesters.flatMap((sem) =>
@@ -5972,7 +6217,7 @@ export default function AdminPage() {
                           <div>
                             <h5 className="text-sm font-bold text-slate-900 leading-snug">{br}</h5>
                             <p className="text-[11px] text-slate-500 mt-0.5">
-                              {semSubjects.length} Subject{semSubjects.length === 1 ? '' : 's'} • {brMats.length} File{brMats.length === 1 ? '' : 's'}
+                              {semSubjects.filter((s) => s.category !== 'Lab').length} Subjects • {semSubjects.filter((s) => s.category === 'Lab').length} Labs • {brMats.length} File{brMats.length === 1 ? '' : 's'}
                             </p>
                           </div>
                           {coord ? (
@@ -5988,9 +6233,10 @@ export default function AdminPage() {
                           )}
                         </div>
 
-                        <div className="flex items-center gap-2 text-[11px] font-semibold text-slate-600">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-slate-600">
                           <span className="px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700">{brNotes} Notes</span>
                           <span className="px-2 py-0.5 rounded-lg bg-amber-50 text-amber-700">{brPyqs} PYQs</span>
+                          <span className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700">{brLabs} Labs</span>
                           <span className="px-2 py-0.5 rounded-lg bg-purple-50 text-purple-700">{brLecs} Lectures</span>
                         </div>
 
@@ -6033,7 +6279,7 @@ export default function AdminPage() {
                     {selectedManageYear} Materials ({filteredYearMaterials.length})
                   </h4>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {(['All', 'Notes', 'PYQs', 'Lectures'] as const).map((t) => (
+                    {(['All', 'Notes', 'PYQs', 'Lab Manual', 'Lectures'] as const).map((t) => (
                       <button
                         key={t}
                         type="button"
@@ -6076,6 +6322,8 @@ export default function AdminPage() {
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                                 m.type === 'PYQs'
                                   ? 'bg-amber-50 text-amber-700'
+                                  : m.type === 'Lab Manual'
+                                  ? 'bg-emerald-50 text-emerald-700'
                                   : m.type === 'Lectures'
                                   ? 'bg-purple-50 text-purple-700'
                                   : 'bg-blue-50 text-blue-700'
@@ -6128,6 +6376,7 @@ export default function AdminPage() {
                   const brMats = materials.filter((m) => isBranchMatch(m.branch, br));
                   const brNotes = brMats.filter((m) => m.type === 'Notes').length;
                   const brPyqs = brMats.filter((m) => m.type === 'PYQs').length;
+                  const brLabs = brMats.filter((m) => m.type === 'Lab Manual').length;
                   const brLecs = brMats.filter((m) => m.type === 'Lectures').length;
                   const brCoordsCount = coordinators.filter((c) => isBranchMatch(c.branch, br)).length;
                   const isSelected = selectedManageBranch === br;
@@ -6150,10 +6399,12 @@ export default function AdminPage() {
                         <h3 className="text-sm font-extrabold leading-snug">{br}</h3>
                         <GitBranch className={`w-4 h-4 shrink-0 ${isSelected ? 'text-indigo-200' : 'text-indigo-500'}`} />
                       </div>
-                      <div className={`flex items-center gap-2 text-[11px] font-bold ${isSelected ? 'text-indigo-50' : 'text-slate-600'}`}>
+                      <div className={`flex flex-wrap items-center gap-1.5 text-[11px] font-bold ${isSelected ? 'text-indigo-50' : 'text-slate-600'}`}>
                         <span>{brNotes} Notes</span>
                         <span>•</span>
                         <span>{brPyqs} PYQs</span>
+                        <span>•</span>
+                        <span>{brLabs} Labs</span>
                         <span>•</span>
                         <span>{brLecs} Videos</span>
                       </div>
@@ -6208,11 +6459,14 @@ export default function AdminPage() {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {relevantYears.map((yr) => {
                   const sems = YEAR_SEMESTER_MAP[yr] || [];
-                  const coord = branchCoords.find((c) => c.year === yr);
+                  const normYear = (y: string) => y.replace(' Year', '').trim().toLowerCase();
+                  const coord = branchCoords.find((c) => normYear(c.year) === normYear(yr));
                   const yrMats = branchMaterials.filter(
-                    (m) => m.year.replace(' Year', '').trim().toLowerCase() === yr.replace(' Year', '').trim().toLowerCase()
+                    (m) => normYear(m.year) === normYear(yr)
                   );
                   const semSubjs = sems.flatMap((sem) => getSubjectsFor(yr, selectedManageBranch, sem));
+                  const regCount = semSubjs.filter((s) => s.category !== 'Lab').length;
+                  const labCount = semSubjs.filter((s) => s.category === 'Lab').length;
 
                   return (
                     <div key={yr} className="bg-white rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-3">
@@ -6235,14 +6489,22 @@ export default function AdminPage() {
                       </div>
 
                       <div className="text-xs text-slate-500">
-                        <strong>{semSubjs.length}</strong> Subjects • <strong>{yrMats.length}</strong> Materials
+                        <strong>{regCount}</strong> Subjects • <strong>{labCount}</strong> Labs • <strong>{yrMats.length}</strong> Materials
                       </div>
 
                       {semSubjs.length > 0 && (
                         <div className="flex flex-wrap gap-1.5 pt-1">
                           {semSubjs.slice(0, 6).map((s) => (
-                            <span key={`${s.title}-${s.code}`} className="text-[10px] font-semibold px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700">
+                            <span
+                              key={`${s.title}-${s.code}`}
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-lg ${
+                                s.category === 'Lab'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
                               {s.title}
+                              {s.category === 'Lab' ? ' (Lab)' : ''}
                             </span>
                           ))}
                           {semSubjs.length > 6 && (
@@ -6338,6 +6600,8 @@ export default function AdminPage() {
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                                 m.type === 'PYQs'
                                   ? 'bg-amber-50 text-amber-700'
+                                  : m.type === 'Lab Manual'
+                                  ? 'bg-emerald-50 text-emerald-700'
                                   : m.type === 'Lectures'
                                   ? 'bg-purple-50 text-purple-700'
                                   : 'bg-blue-50 text-blue-700'
@@ -7110,7 +7374,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    Edit Note Name
+                    Edit Material Name
                   </h3>
                   <p className="text-[11px] text-slate-400">
                     Rename this uploaded material
@@ -7168,6 +7432,8 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
                     editingMaterial.type === 'Notes'
                       ? 'bg-blue-50 text-blue-700 border-blue-100'
+                      : editingMaterial.type === 'Lab Manual'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-100'
                       : editingMaterial.type === 'Lectures'
                       ? 'bg-purple-50 text-purple-700 border-purple-100'
                       : 'bg-cyan-50 text-cyan-700 border-cyan-100'
@@ -7178,11 +7444,11 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               );
             })()}
 
-            {/* Form: Note Name Input Only */}
+            {/* Form: Material Name Input */}
             <form onSubmit={handleSaveMaterialEdit} className="space-y-4">
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Note Name / File Name <span className="text-red-500">*</span>
+                  Material Name / File Name <span className="text-red-500">*</span>
                 </label>
                 <input
                   type="text"
@@ -7550,11 +7816,21 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
           <div className="my-auto bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-100 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
               <div className="flex items-center space-x-2.5">
-                <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                  <BookOpen className="w-5 h-5" />
+                <div className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                  editAdminSubjCategory === 'Lab'
+                    ? 'bg-emerald-50 text-emerald-600'
+                    : 'bg-indigo-50 text-indigo-600'
+                }`}>
+                  {editAdminSubjCategory === 'Lab' ? (
+                    <FlaskConical className="w-5 h-5" />
+                  ) : (
+                    <BookOpen className="w-5 h-5" />
+                  )}
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Edit Subject</h3>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Edit {editAdminSubjCategory}
+                  </h3>
                   <p className="text-[11px] text-slate-400">
                     {subjYear} • {subjBranch} • {subjSemester}
                   </p>
@@ -7572,7 +7848,39 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
             <form onSubmit={handleAdminSaveSubjectEdit} className="space-y-3.5">
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  Subject Name <span className="text-red-500">*</span>
+                  Category
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditAdminSubjCategory('Subject')}
+                    className={`h-9 rounded-xl border text-xs font-bold flex items-center justify-center space-x-1.5 cursor-pointer transition-all ${
+                      editAdminSubjCategory === 'Subject'
+                        ? 'bg-indigo-50 border-indigo-400 text-indigo-700'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>Subject</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditAdminSubjCategory('Lab')}
+                    className={`h-9 rounded-xl border text-xs font-bold flex items-center justify-center space-x-1.5 cursor-pointer transition-all ${
+                      editAdminSubjCategory === 'Lab'
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-700'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" />
+                    <span>Lab</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {editAdminSubjCategory === 'Lab' ? 'Lab Name' : 'Subject Name'} <span className="text-red-500">*</span>
                 </label>
                 <input
                   type="text"
@@ -7585,7 +7893,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  Subject Code
+                  {editAdminSubjCategory === 'Lab' ? 'Lab Code' : 'Subject Code'}
                 </label>
                 <input
                   type="text"

@@ -66,7 +66,34 @@ alter table public.pyqs add column if not exists owner text default 'Department 
 create index if not exists idx_pyqs_lookup on public.pyqs(year, branch, semester, subject);
 
 
--- 1C. DOCUMENTS TABLE (Legacy fallback for backwards compatibility)
+-- 1C. LAB MANUALS TABLE (Stores Lab Manual PDF metadata & Google Drive public links)
+create table if not exists public.lab_manuals (
+  id text primary key,
+  title text not null,
+  year text not null,
+  branch text not null,
+  semester text not null,
+  subject text not null,
+  code text default 'LAB101',
+  pages integer default 20,
+  size text default '3.5 MB',
+  owner text default 'Department Faculty',
+  file_url text,           -- Google Drive public shareable link
+  file_path text,          -- Google Drive file ID
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.lab_manuals add column if not exists file_url text;
+alter table public.lab_manuals add column if not exists file_path text;
+alter table public.lab_manuals add column if not exists code text default 'LAB101';
+alter table public.lab_manuals add column if not exists pages integer default 20;
+alter table public.lab_manuals add column if not exists size text default '3.5 MB';
+alter table public.lab_manuals add column if not exists owner text default 'Department Faculty';
+
+create index if not exists idx_lab_manuals_lookup on public.lab_manuals(year, branch, semester, subject);
+
+
+-- 1D. DOCUMENTS TABLE (Legacy fallback for backwards compatibility)
 create table if not exists public.documents (
   id text primary key,
   title text not null,
@@ -96,11 +123,13 @@ create table if not exists public.subjects (
   year text not null,
   branch text not null,
   semester text not null,
+  category text not null default 'Subject',
   unit_snippets text[] default '{}'::text[],
   pyq_snippets text[] default '{}'::text[],
   created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
 
+alter table public.subjects add column if not exists category text not null default 'Subject';
 alter table public.subjects add column if not exists unit_snippets text[] default '{}'::text[];
 alter table public.subjects add column if not exists pyq_snippets text[] default '{}'::text[];
 
@@ -267,6 +296,7 @@ create table if not exists public.auth_rate_limits (
 -- Enable RLS on all tables
 alter table public.notes enable row level security;
 alter table public.pyqs enable row level security;
+alter table public.lab_manuals enable row level security;
 alter table public.documents enable row level security;
 alter table public.subjects enable row level security;
 alter table public.lectures enable row level security;
@@ -292,6 +322,10 @@ drop policy if exists "Allow insert for pyqs" on public.pyqs;
 drop policy if exists "Allow update for pyqs" on public.pyqs;
 drop policy if exists "Allow delete for pyqs" on public.pyqs;
 drop policy if exists "Public read for pyqs" on public.pyqs;
+
+drop policy if exists "Allow all for lab_manuals" on public.lab_manuals;
+drop policy if exists "Allow public read for lab_manuals" on public.lab_manuals;
+drop policy if exists "Public read for lab_manuals" on public.lab_manuals;
 
 drop policy if exists "Allow all for documents" on public.documents;
 drop policy if exists "Allow public read for documents" on public.documents;
@@ -350,6 +384,7 @@ create policy "Deny anon for auth_rate_limits" on public.auth_rate_limits for al
 -- 6B. Public read-only SELECT on student curriculum tables (all writes strictly via service_role on server)
 create policy "Public read for notes" on public.notes for select to anon, authenticated using (true);
 create policy "Public read for pyqs" on public.pyqs for select to anon, authenticated using (true);
+create policy "Public read for lab_manuals" on public.lab_manuals for select to anon, authenticated using (true);
 create policy "Public read for documents" on public.documents for select to anon, authenticated using (true);
 create policy "Public read for subjects" on public.subjects for select to anon, authenticated using (true);
 create policy "Public read for lectures" on public.lectures for select to anon, authenticated using (true);
@@ -357,7 +392,7 @@ create policy "Public read for lectures" on public.lectures for select to anon, 
 -- Grant least-privilege permissions (writes exclusively via service_role)
 grant usage on schema public to anon, authenticated, service_role;
 revoke all on all tables in schema public from anon, authenticated;
-grant select on public.notes, public.pyqs, public.documents, public.subjects, public.lectures to anon, authenticated;
+grant select on public.notes, public.pyqs, public.lab_manuals, public.documents, public.subjects, public.lectures to anon, authenticated;
 grant all on all tables in schema public to service_role;
 grant all on all sequences in schema public to service_role;
 grant all on all routines in schema public to service_role;

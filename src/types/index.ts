@@ -36,11 +36,14 @@ export type SemesterOption =
   | 'Semester 8';
 export type Semester = SemesterOption;
 
-export type MaterialType = 'All' | 'Notes' | 'PYQ' | 'Lectures';
+export type MaterialType = 'All' | 'Notes' | 'PYQ' | 'Lectures' | 'Lab Manual';
+
+export type SubjectCategory = 'Subject' | 'Lab';
 
 export interface SubjectMeta {
   title: string;
   code: string;
+  category?: SubjectCategory;
   unitSnippets?: string[];
   pyqSnippets?: string[];
 }
@@ -64,7 +67,7 @@ export interface NoteDocument {
   year: YearOption;
   branch: BranchOption;
   semester: SemesterOption;
-  type: 'Notes' | 'PYQ';
+  type: 'Notes' | 'PYQ' | 'Lab Manual';
   pages: number;
   size: string;
   preview: string[];

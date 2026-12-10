@@ -9,6 +9,7 @@ import {
   ChevronDown, 
   Check, 
   FileText,
+  FlaskConical,
   Search,
   RotateCcw,
   Video,
@@ -30,9 +31,28 @@ export default function NoteBaseHome() {
   const [selectedYear, setSelectedYear] = useState<YearOption | null>(null);
   const [selectedBranch, setSelectedBranch] = useState<BranchOption | null>(null);
   const [selectedSemester, setSelectedSemester] = useState<SemesterOption | null>(null);
-  const [selectedType, setSelectedType] = useState<'Notes' | 'PYQ' | 'Lectures' | null>(null);
+  const [selectedType, setSelectedType] = useState<'Notes' | 'PYQ' | 'Lectures' | 'Lab Manual' | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [hasRestoredFilters, setHasRestoredFilters] = useState(false);
+  const searchTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setYearOpen(false);
+        setBranchOpen(false);
+        setSemesterOpen(false);
+        setTypeOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
+    };
+  }, []);
 
   // Restore saved filters strictly on client after hydration
   useEffect(() => {
@@ -59,8 +79,8 @@ export default function NoteBaseHome() {
           ? (savedSemester as SemesterOption)
           : null;
       const validType =
-        validSemester && savedType && ['Notes', 'PYQ', 'Lectures'].includes(savedType)
-          ? (savedType as 'Notes' | 'PYQ' | 'Lectures')
+        validSemester && savedType && ['Notes', 'PYQ', 'Lectures', 'Lab Manual'].includes(savedType)
+          ? (savedType as 'Notes' | 'PYQ' | 'Lectures' | 'Lab Manual')
           : null;
 
       if (validYear) setSelectedYear(validYear);
@@ -194,7 +214,7 @@ export default function NoteBaseHome() {
   };
 
   // 4. Handle Type Selection
-  const handleSelectType = (t: 'Notes' | 'PYQ' | 'Lectures') => {
+  const handleSelectType = (t: 'Notes' | 'PYQ' | 'Lectures' | 'Lab Manual') => {
     setSelectedType(t);
     setTypeOpen(false);
   };
@@ -230,7 +250,11 @@ export default function NoteBaseHome() {
 
     if (typeof window !== 'undefined') {
       try {
-        localStorage.removeItem(`notebase_active_subj_${selectedYear}_${selectedBranch}_${selectedSemester}`);
+        const prefix = `notebase_active_subj_${selectedYear}_${selectedBranch}_${selectedSemester}`;
+        localStorage.removeItem(prefix);
+        for (const t of ['Notes', 'PYQ', 'Lab Manual', 'Lectures']) {
+          localStorage.removeItem(`${prefix}_${t}`);
+        }
       } catch {}
     }
 
@@ -245,7 +269,11 @@ export default function NoteBaseHome() {
     }
 
     // Safety timeout on Lie-Fi cellular networks if Next.js router transition stalls
-    window.setTimeout(() => {
+    if (searchTimerRef.current !== null) {
+      window.clearTimeout(searchTimerRef.current);
+    }
+    searchTimerRef.current = window.setTimeout(() => {
+      searchTimerRef.current = null;
       setIsSearching(false);
     }, 5500);
     router.push(targetUrl);
@@ -304,7 +332,7 @@ export default function NoteBaseHome() {
               <div className="w-20 h-1.5 mx-auto mt-1 rounded-full bg-[#111827]" />
             </div>
             <p className="hidden lg:block text-sm text-slate-500 font-medium mt-3">
-              Select your Year, Branch, Semester, and Material Type to browse notes, PYQs &amp; lectures
+              Select your Year, Branch, Semester, and Material Type to browse notes, PYQs, lab manuals &amp; lectures
             </p>
           </div>
 
@@ -510,6 +538,8 @@ export default function NoteBaseHome() {
                   <div className={`shrink-0 ${isSemesterSelected ? 'text-slate-700' : 'text-slate-400'}`}>
                     {selectedType === 'Lectures' ? (
                       <Video className="w-5 h-5 sm:w-6 sm:h-6 stroke-[2.2] text-purple-600" />
+                    ) : selectedType === 'Lab Manual' ? (
+                      <FlaskConical className="w-5 h-5 sm:w-6 sm:h-6 stroke-[2.2] text-emerald-600" />
                     ) : (
                       <FileText className="w-5 h-5 sm:w-6 sm:h-6 stroke-[2.2]" />
                     )}
@@ -521,7 +551,7 @@ export default function NoteBaseHome() {
                         ? 'text-slate-800' 
                         : 'text-slate-400'
                   }`}>
-                    {selectedType || 'Type (Notes / PYQ / Lectures)'}
+                    {selectedType || 'Type (Notes / PYQ / Lab Manual / Lectures)'}
                   </span>
                 </div>
                 <ChevronDown className={`w-5 h-5 shrink-0 transition-transform duration-200 ${
@@ -529,10 +559,10 @@ export default function NoteBaseHome() {
                 } ${typeOpen ? 'rotate-180' : ''}`} />
               </button>
 
-              {/* Type Dropdown Menu (Notes, PYQ, or Lectures) */}
+              {/* Type Dropdown Menu (Notes, PYQ, Lab Manual, or Lectures) */}
               {typeOpen && isSemesterSelected && (
                 <div className="absolute top-full left-0 right-0 mt-2 bg-white rounded-2xl border border-slate-100 shadow-[0_12px_30px_rgba(0,0,0,0.1)] p-2 z-30 animate-in fade-in zoom-in-95 duration-150">
-                  {(['Notes', 'PYQ', 'Lectures'] as const).map((t) => (
+                  {(['Notes', 'PYQ', 'Lab Manual', 'Lectures'] as const).map((t) => (
                     <button
                       key={t}
                       type="button"
@@ -545,7 +575,13 @@ export default function NoteBaseHome() {
                     >
                       <div className="flex items-center space-x-2">
                         <span className={`w-2 h-2 rounded-full ${
-                          t === 'Notes' ? 'bg-blue-500' : t === 'PYQ' ? 'bg-amber-500' : 'bg-purple-500'
+                          t === 'Notes'
+                            ? 'bg-blue-500'
+                            : t === 'PYQ'
+                            ? 'bg-amber-500'
+                            : t === 'Lab Manual'
+                            ? 'bg-emerald-500'
+                            : 'bg-purple-500'
                         }`} />
                         <span className="font-medium">{t}</span>
                       </div>
@@ -563,8 +599,9 @@ export default function NoteBaseHome() {
             {isYearSelected ? (
               <button
                 type="button"
+                disabled={isSearching}
                 onClick={handleClearFilters}
-                className="inline-flex items-center space-x-1.5 text-xs text-slate-400 hover:text-slate-700 font-medium transition-colors"
+                className="inline-flex items-center space-x-1.5 text-xs text-slate-400 hover:text-slate-700 font-medium transition-colors disabled:opacity-40 cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reset</span>

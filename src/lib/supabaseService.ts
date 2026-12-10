@@ -42,8 +42,8 @@ export async function uploadPdfToSupabase(
  * Helper to fetch Notes or PYQs from their dedicated Supabase table (`notes` or `pyqs`).
  */
 async function fetchFromDedicatedTable(
-  tableName: 'notes' | 'pyqs',
-  docType: 'Notes' | 'PYQ',
+  tableName: 'notes' | 'pyqs' | 'lab_manuals',
+  docType: 'Notes' | 'PYQ' | 'Lab Manual',
   year?: YearOption | string,
   branch?: BranchOption | string,
   semester?: SemesterOption | string,
@@ -84,7 +84,7 @@ async function fetchFromDedicatedTable(
     id: row.id,
     title: row.title,
     subject: row.subject,
-    code: row.code || (docType === 'PYQ' ? 'PYQ101' : 'DOC101'),
+    code: row.code || (docType === 'PYQ' ? 'PYQ101' : docType === 'Lab Manual' ? 'LAB101' : 'DOC101'),
     year: row.year,
     branch: row.branch,
     semester: row.semester,
@@ -94,8 +94,9 @@ async function fetchFromDedicatedTable(
     owner: row.owner || 'Department Faculty',
     file_url: row.file_url || undefined,
     file_path: row.file_path || undefined,
+    created_at: row.created_at || undefined,
     preview: row.preview || [
-      `Verified academic ${docType === 'PYQ' ? 'question paper' : 'notes'} for ${row.subject}`,
+      `Verified academic ${docType === 'PYQ' ? 'question paper' : docType === 'Lab Manual' ? 'lab manual' : 'notes'} for ${row.subject}`,
       `Uploaded by: ${row.owner || 'Department Faculty'}`
     ]
   }));
@@ -126,14 +127,26 @@ export async function fetchPyqsFromSupabase(
 }
 
 /**
- * Fetches documents from dedicated `notes` and `pyqs` tables in Supabase.
- * Supports filtering by Year, Branch, Semester, and optional Type ('Notes' | 'PYQ').
+ * Fetches Lab Manuals strictly from Supabase `lab_manuals` table.
+ */
+export async function fetchLabManualsFromSupabase(
+  year?: YearOption | string,
+  branch?: BranchOption | string,
+  semester?: SemesterOption | string,
+  subject?: string
+): Promise<NoteDocument[]> {
+  return fetchFromDedicatedTable('lab_manuals', 'Lab Manual', year, branch, semester, subject);
+}
+
+/**
+ * Fetches documents from dedicated `notes`, `pyqs`, and `lab_manuals` tables in Supabase.
+ * Supports filtering by Year, Branch, Semester, and optional Type ('Notes' | 'PYQ' | 'Lab Manual').
  */
 export async function fetchDocumentsFromSupabase(
   year?: YearOption | string,
   branch?: BranchOption | string,
   semester?: SemesterOption | string,
-  type?: 'Notes' | 'PYQ',
+  type?: 'Notes' | 'PYQ' | 'Lab Manual',
   subject?: string
 ): Promise<NoteDocument[]> {
   if (type === 'Notes') {
@@ -142,13 +155,23 @@ export async function fetchDocumentsFromSupabase(
   if (type === 'PYQ') {
     return fetchPyqsFromSupabase(year, branch, semester, subject);
   }
+  if (type === 'Lab Manual') {
+    return fetchLabManualsFromSupabase(year, branch, semester, subject);
+  }
 
-  const [notesList, pyqsList] = await Promise.all([
+  const [notesList, pyqsList, labManualsList] = await Promise.all([
     fetchNotesFromSupabase(year, branch, semester, subject),
-    fetchPyqsFromSupabase(year, branch, semester, subject)
+    fetchPyqsFromSupabase(year, branch, semester, subject),
+    fetchLabManualsFromSupabase(year, branch, semester, subject).catch((err) => {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('lab_manuals') || msg.includes('does not exist') || msg.includes('could not find')) {
+        return [] as NoteDocument[];
+      }
+      throw err;
+    }),
   ]);
 
-  return [...notesList, ...pyqsList];
+  return [...notesList, ...pyqsList, ...labManualsList];
 }
 
 /**
@@ -180,15 +203,33 @@ export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boole
   if (!client) return false;
 
   const isPyq = doc.type === 'PYQ' || (doc.type as string) === 'PYQs';
-  const targetTable = isPyq ? 'pyqs' : 'notes';
+  const isLabManual = doc.type === 'Lab Manual';
+  const targetTable = isPyq ? 'pyqs' : isLabManual ? 'lab_manuals' : 'notes';
 
   try {
-    const { data: existingDoc } = await client
-      .from(targetTable)
-      .select('id, year')
-      .eq('id', doc.id)
-      .limit(1)
-      .maybeSingle();
+    const otherTables = (['notes', 'pyqs', 'lab_manuals'] as const).filter((t) => t !== targetTable);
+    const [existingRes, ...otherChecks] = await Promise.all([
+      client.from(targetTable).select('id, year, created_at').eq('id', doc.id).limit(1).maybeSingle(),
+      ...otherTables.map((t) =>
+        client
+          .from(t)
+          .select('id')
+          .eq('id', doc.id)
+          .limit(1)
+          .maybeSingle()
+          .then((res) => ({ table: t, ...res }))
+      ),
+    ]);
+    if (existingRes.error) {
+      console.error(`Error checking ${targetTable}:`, existingRes.error.message);
+      return false;
+    }
+    const crossTableCollision = otherChecks.some((res) => !res.error && Boolean(res.data));
+    if (crossTableCollision) {
+      console.error(`Document ID "${doc.id}" already exists in another table.`);
+      return false;
+    }
+    const existingDoc = existingRes.data;
 
     const { error } = await client.from(targetTable).upsert({
       id: doc.id,
@@ -197,13 +238,13 @@ export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boole
       branch: doc.branch,
       semester: doc.semester,
       subject: doc.subject,
-      code: doc.code,
-      pages: doc.pages,
-      size: doc.size,
-      owner: doc.owner,
+      code: doc.code || (isPyq ? 'PYQ101' : isLabManual ? 'LAB101' : 'DOC101'),
+      pages: typeof doc.pages === 'number' && doc.pages > 0 ? doc.pages : 0,
+      size: typeof doc.size === 'string' ? doc.size : '',
+      owner: doc.owner || 'Department Faculty',
       file_url: doc.file_url,
       file_path: doc.file_path,
-      created_at: new Date().toISOString(),
+      created_at: existingDoc?.created_at || doc.created_at || new Date().toISOString(),
     });
 
     if (error) {
@@ -216,6 +257,7 @@ export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boole
       await adjustMaterialCounts(client, {
         notes: targetTable === 'notes' ? 1 : 0,
         pyqs: targetTable === 'pyqs' ? 1 : 0,
+        labManuals: targetTable === 'lab_manuals' ? 1 : 0,
         year: doc.year,
         yearDelta: 1,
       });
@@ -240,7 +282,7 @@ export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boole
 export async function deleteDocumentFromSupabase(
   id: string,
   _filePath?: string,
-  docType?: 'Notes' | 'PYQ'
+  docType?: 'Notes' | 'PYQ' | 'Lab Manual'
 ): Promise<boolean> {
   if (typeof window !== 'undefined') {
     try {
@@ -263,6 +305,7 @@ export async function deleteDocumentFromSupabase(
   try {
     let deletedNotesRows: Array<{ id: string; year?: string | null }> = [];
     let deletedPyqsRows: Array<{ id: string; year?: string | null }> = [];
+    let deletedLabRows: Array<{ id: string; year?: string | null }> = [];
 
     if (docType === 'Notes') {
       const { data, error } = await client.from('notes').delete().eq('id', id).select('id, year');
@@ -272,24 +315,37 @@ export async function deleteDocumentFromSupabase(
       const { data, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
       if (error) return false;
       deletedPyqsRows = data || [];
+    } else if (docType === 'Lab Manual') {
+      const { data, error } = await client.from('lab_manuals').delete().eq('id', id).select('id, year');
+      if (error) return false;
+      deletedLabRows = data || [];
     } else {
-      const [resNotes, resPyqs] = await Promise.all([
+      const [resNotes, resPyqs, resLab] = await Promise.all([
         client.from('notes').delete().eq('id', id).select('id, year'),
         client.from('pyqs').delete().eq('id', id).select('id, year'),
+        client.from('lab_manuals').delete().eq('id', id).select('id, year'),
       ]);
-      if (resNotes.error || resPyqs.error) return false;
+      const isMissingLabTable =
+        resLab.error &&
+        (String(resLab.error.code || '').toUpperCase() === '42P01' ||
+          String(resLab.error.code || '').toUpperCase() === 'PGRST205' ||
+          String(resLab.error.message || '').toLowerCase().includes('lab_manuals'));
+      if (resNotes.error || resPyqs.error || (resLab.error && !isMissingLabTable)) return false;
       deletedNotesRows = resNotes.data || [];
       deletedPyqsRows = resPyqs.data || [];
+      deletedLabRows = resLab.error ? [] : (resLab.data || []);
     }
 
-    if (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0) {
+    if (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || deletedLabRows.length > 0) {
       const { adjustMaterialCounts } = await import('./serverCounters');
       await adjustMaterialCounts(client, {
         notes: -deletedNotesRows.length,
         pyqs: -deletedPyqsRows.length,
+        labManuals: -deletedLabRows.length,
         yearAdjustments: [
           ...deletedNotesRows.map((r) => ({ year: r.year || null, delta: -1 })),
           ...deletedPyqsRows.map((r) => ({ year: r.year || null, delta: -1 })),
+          ...deletedLabRows.map((r) => ({ year: r.year || null, delta: -1 })),
         ],
       });
     }
@@ -321,6 +377,7 @@ export async function fetchSubjectsFromSupabase(
       return json.subjects.map((row: any) => ({
         title: row.title,
         code: row.code,
+        category: row.category === 'Lab' ? 'Lab' : 'Subject',
         unitSnippets: row.unit_snippets || [
           `${row.title} Unit 1 fundamental concepts.`,
           `${row.title} Unit 2 problem solving.`,
@@ -350,6 +407,7 @@ export async function fetchSubjectsFromSupabase(
     return ((data || []) as any[]).map((row) => ({
       title: row.title,
       code: row.code,
+      category: row.category === 'Lab' ? 'Lab' : 'Subject',
       unitSnippets: row.unit_snippets || [],
       pyqSnippets: row.pyq_snippets || [],
     }));
@@ -378,6 +436,7 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
         subject: {
           title: row.title,
           code: row.code,
+          category: row.category === 'Lab' ? 'Lab' : 'Subject',
           unitSnippets: row.unit_snippets || [],
           pyqSnippets: row.pyq_snippets || [],
         },
@@ -400,6 +459,7 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
       subject: {
         title: row.title,
         code: row.code,
+        category: row.category === 'Lab' ? 'Lab' : 'Subject',
         unitSnippets: row.unit_snippets || [],
         pyqSnippets: row.pyq_snippets || [],
       },
@@ -408,6 +468,8 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
     return null;
   }
 }
+
+export let lastSubjectServiceError = '';
 
 /**
  * Inserts a new subject via authenticated server /api/subjects route.
@@ -418,6 +480,11 @@ export async function insertSubjectToSupabase(
   semester: SemesterOption,
   subj: SubjectMeta
 ): Promise<boolean> {
+  lastSubjectServiceError = '';
+  if (typeof window === 'undefined') {
+    lastSubjectServiceError = 'Client environment required.';
+    return false;
+  }
   try {
     const res = await fetch('/api/subjects', {
       method: 'POST',
@@ -428,13 +495,19 @@ export async function insertSubjectToSupabase(
         semester,
         title: subj.title,
         code: subj.code,
+        category: subj.category === 'Lab' ? 'Lab' : 'Subject',
         unitSnippets: subj.unitSnippets,
         pyqSnippets: subj.pyqSnippets,
       }),
     });
-    const data = await res.json();
-    return Boolean(res.ok && data?.success);
-  } catch {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      lastSubjectServiceError = data?.error || `Failed to save subject (HTTP ${res.status}).`;
+      return false;
+    }
+    return true;
+  } catch (err: any) {
+    lastSubjectServiceError = err?.message || 'Network error while saving subject.';
     return false;
   }
 }
@@ -448,18 +521,37 @@ export async function updateSubjectInSupabase(
   semester: SemesterOption,
   oldTitle: string,
   newTitle: string,
-  newCode: string
+  newCode: string,
+  newCategory?: 'Subject' | 'Lab'
 ): Promise<boolean> {
+  lastSubjectServiceError = '';
+  if (typeof window === 'undefined') {
+    lastSubjectServiceError = 'Client environment required.';
+    return false;
+  }
   try {
     const res = await fetch('/api/subjects', {
       method: 'PATCH',
       headers: getClientApiHeaders(true),
-      body: JSON.stringify({ year, branch, semester, oldTitle, newTitle, newCode }),
+      body: JSON.stringify({
+        year,
+        branch,
+        semester,
+        oldTitle,
+        newTitle,
+        newCode,
+        ...(newCategory ? { newCategory } : {}),
+      }),
     });
-    const data = await res.json();
-    return Boolean(res.ok && data?.success);
-  } catch (err) {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      lastSubjectServiceError = data?.error || `Failed to update subject (HTTP ${res.status}).`;
+      return false;
+    }
+    return true;
+  } catch (err: any) {
     console.error('Failed to update subject:', err);
+    lastSubjectServiceError = err?.message || 'Network error while updating subject.';
     return false;
   }
 }
@@ -473,15 +565,25 @@ export async function deleteSubjectFromSupabase(
   semester: SemesterOption,
   title: string
 ): Promise<boolean> {
+  lastSubjectServiceError = '';
+  if (typeof window === 'undefined') {
+    lastSubjectServiceError = 'Client environment required.';
+    return false;
+  }
   try {
     const q = new URLSearchParams({ year, branch, semester, title });
     const res = await fetch(`/api/subjects?${q.toString()}`, {
       method: 'DELETE',
       headers: getClientApiHeaders(),
     });
-    const data = await res.json();
-    return Boolean(res.ok && data?.success);
-  } catch {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      lastSubjectServiceError = data?.error || `Failed to delete subject (HTTP ${res.status}).`;
+      return false;
+    }
+    return true;
+  } catch (err: any) {
+    lastSubjectServiceError = err?.message || 'Network error while deleting subject.';
     return false;
   }
 }

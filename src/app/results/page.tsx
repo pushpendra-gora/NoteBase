@@ -10,6 +10,7 @@ import {
   Check, 
   ShieldCheck, 
   FileText, 
+  FlaskConical,
   HelpCircle, 
   X, 
   Calendar, 
@@ -66,14 +67,24 @@ function ResultsContent() {
   const year = searchParams.get('year') as YearOption | null;
   const branch = searchParams.get('branch') as BranchOption | null;
   const semester = searchParams.get('semester') as SemesterOption | null;
-  const type = searchParams.get('type') as 'Notes' | 'PYQ' | 'Lectures' | null;
+  const rawType = searchParams.get('type');
+  const isValidType =
+    rawType === 'Notes' ||
+    rawType === 'PYQ' ||
+    rawType === 'Lectures' ||
+    rawType === 'Lab Manual';
+  const type = (isValidType ? rawType : null) as 'Notes' | 'PYQ' | 'Lectures' | 'Lab Manual' | null;
   const isLectures = type === 'Lectures';
+  const isLabManual = type === 'Lab Manual';
+  const docTargetType: 'Notes' | 'PYQ' | 'Lab Manual' =
+    type === 'PYQ' ? 'PYQ' : type === 'Lab Manual' ? 'Lab Manual' : 'Notes';
 
   // Active document modal state (Only loaded on-demand when student clicks a PDF)
   const [activeDoc, setActiveDoc] = useState<NoteDocument | null>(null);
   const [activeLecture, setActiveLecture] = useState<LectureItem | null>(null);
   const activeDocRef = useRef<NoteDocument | null>(null);
   const activeLectureRef = useRef<LectureItem | null>(null);
+  const modalHistoryPushedRef = useRef(false);
   const isPseudoFullscreenRef = useRef(false);
   const ignoreNextPopStateRef = useRef(0);
   const downloadSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -102,8 +113,15 @@ function ResultsContent() {
     const handlePopState = () => {
       if (ignoreNextPopStateRef.current > 0) {
         ignoreNextPopStateRef.current -= 1;
+        // If user rapidly opened another modal while a close back() was in-flight, restore a modal entry for it
+        if ((activeDocRef.current || activeLectureRef.current) && !window.history.state?.modal) {
+          const modalKind = activeDocRef.current ? 'pdf' : 'video';
+          window.history.pushState({ modal: modalKind }, '');
+          modalHistoryPushedRef.current = true;
+        }
         return;
       }
+      modalHistoryPushedRef.current = false;
       try {
         const docFs = document as any;
         if (document.fullscreenElement && document.exitFullscreen) {
@@ -136,11 +154,12 @@ function ResultsContent() {
 
   const openDocModal = (doc: NoteDocument) => {
     if (typeof window !== 'undefined') {
-      if (!window.history.state?.modal) {
+      if (!window.history.state?.modal && !modalHistoryPushedRef.current) {
         window.history.pushState({ modal: 'pdf' }, '');
       } else {
         window.history.replaceState({ modal: 'pdf' }, '');
       }
+      modalHistoryPushedRef.current = true;
 
       // Save previously opened file metadata strictly inside the Android Student App (never in normal browsers)
       if (isAndroidStudentApp() && (doc.file_url || doc.file_path)) {
@@ -166,9 +185,12 @@ function ResultsContent() {
       } catch {}
     }
     setActiveDoc(null);
-    if (typeof window !== 'undefined' && window.history.state?.modal) {
+    if (typeof window !== 'undefined' && modalHistoryPushedRef.current && window.history.state?.modal) {
+      modalHistoryPushedRef.current = false;
       ignoreNextPopStateRef.current += 1;
       window.history.back();
+    } else {
+      modalHistoryPushedRef.current = false;
     }
   };
 
@@ -206,11 +228,12 @@ function ResultsContent() {
 
   const openLectureModal = (lec: LectureItem) => {
     if (typeof window !== 'undefined') {
-      if (!window.history.state?.modal) {
+      if (!window.history.state?.modal && !modalHistoryPushedRef.current) {
         window.history.pushState({ modal: 'video' }, '');
       } else {
         window.history.replaceState({ modal: 'video' }, '');
       }
+      modalHistoryPushedRef.current = true;
     }
     activeLectureRef.current = lec;
     setActiveLecture(lec);
@@ -236,9 +259,12 @@ function ResultsContent() {
       }
     } catch {}
     setActiveLecture(null);
-    if (typeof window !== 'undefined' && window.history.state?.modal) {
+    if (typeof window !== 'undefined' && modalHistoryPushedRef.current && window.history.state?.modal) {
+      modalHistoryPushedRef.current = false;
       ignoreNextPopStateRef.current += 1;
       window.history.back();
+    } else {
+      modalHistoryPushedRef.current = false;
     }
   };
 
@@ -483,11 +509,18 @@ function ResultsContent() {
 
   // Supabase cloud subjects
   const [cloudSubjects, setCloudSubjects] = useState<SubjectMeta[]>([]);
+  const [cloudSubjectsLoaded, setCloudSubjectsLoaded] = useState<boolean>(false);
   const [isLoadingSubjects, setIsLoadingSubjects] = useState<boolean>(true);
+  const [docsFetchError, setDocsFetchError] = useState<string | null>(null);
+  const [lecturesFetchError, setLecturesFetchError] = useState<string | null>(null);
+  const [retryFetchNonce, setRetryFetchNonce] = useState<number>(0);
 
   // Restore localStorage caches on client mount/scope change to prevent SSR/hydration mismatch
   useEffect(() => {
     if (!year || !branch || !semester || !type) return;
+    setCloudSubjectsLoaded(false);
+    setDocsFetchError(null);
+    setLecturesFetchError(null);
     const restoredScope = `${year}___${branch}___${semester}___${type}`;
     try {
       const savedSubjs = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
@@ -497,7 +530,7 @@ function ResultsContent() {
       } else {
         setCloudSubjects([]);
       }
-      const savedActive = localStorage.getItem(`notebase_active_subj_${year}_${branch}_${semester}`);
+      const savedActive = localStorage.getItem(`notebase_active_subj_${year}_${branch}_${semester}_${type}`);
       setSelectedSubject(savedActive || '');
 
       if (type === 'Lectures') {
@@ -531,8 +564,7 @@ function ResultsContent() {
         if (savedDocs) {
           Object.assign(initial, JSON.parse(savedDocs));
         }
-        const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
-        const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === targetType);
+        const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === docTargetType);
         for (const doc of localDocs) {
           if (doc.subject) {
             const existing = initial[doc.subject] || [];
@@ -550,19 +582,26 @@ function ResultsContent() {
   // Fetch subjects from Supabase cloud on mount and recover cleanly when returning online
   useEffect(() => {
     let isMounted = true;
-    if (!year || !branch || !semester) {
+    if (!year || !branch || !semester || !type || !isValidType) {
       setIsLoadingSubjects(false);
       return;
     }
 
+    const matchesViewCategory = (list: SubjectMeta[]) =>
+      list.some((s) => (isLabManual ? s.category === 'Lab' : s.category !== 'Lab'));
+
     const local = getSubjectsFor(year, branch, semester);
-    let hasCached = Boolean(local && local.length > 0);
+    let hasCached = Array.isArray(local) && matchesViewCategory(local);
     if (!hasCached && typeof window !== 'undefined') {
       try {
-        hasCached = Boolean(localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`));
+        const raw = localStorage.getItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          hasCached = Array.isArray(parsed) && matchesViewCategory(parsed);
+        }
       } catch {}
     }
-    if (!hasCached) {
+    if (!hasCached && !isOffline) {
       setIsLoadingSubjects(true);
     } else {
       setIsLoadingSubjects(false);
@@ -579,6 +618,7 @@ function ResultsContent() {
       if (isMounted) {
         if (Array.isArray(cloudSubjs)) {
           setCloudSubjects(cloudSubjs);
+          setCloudSubjectsLoaded(true);
           try {
             localStorage.setItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`, JSON.stringify(cloudSubjs));
           } catch {}
@@ -593,32 +633,48 @@ function ResultsContent() {
     return () => {
       isMounted = false;
     };
-  }, [year, branch, semester, isOffline]);
+  }, [year, branch, semester, type, isLabManual, isOffline]);
 
-  // Retrieve subjects belonging to this Year, Branch, and Semester (plus offline previously-opened subjects)
+  // Retrieve subjects (or Labs when type === 'Lab Manual') belonging to this Year, Branch, and Semester
   const subjectsList = useMemo(() => {
-    if (!hasMounted || !year || !branch || !semester) return [];
-    const local = getSubjectsFor(year, branch, semester);
-    const localTitles = new Set(local.map((s) => s.title.toLowerCase()));
-    const extra = cloudSubjects.filter((s) => !localTitles.has(s.title.toLowerCase()));
-    const merged = [...local, ...extra];
+    if (!hasMounted || !year || !branch || !semester || !type) return [];
+    const mergedMap = new Map<string, SubjectMeta>();
+    if (cloudSubjectsLoaded) {
+      for (const c of cloudSubjects) {
+        mergedMap.set(c.title.toLowerCase(), c);
+      }
+    } else {
+      const local = getSubjectsFor(year, branch, semester);
+      for (const s of local) {
+        mergedMap.set(s.title.toLowerCase(), s);
+      }
+      for (const c of cloudSubjects) {
+        const key = c.title.toLowerCase();
+        const existing = mergedMap.get(key);
+        mergedMap.set(key, existing ? { ...existing, ...c, category: c.category || existing.category } : c);
+      }
+    }
+
+    const filtered = Array.from(mergedMap.values()).filter((s) =>
+      isLabManual ? s.category === 'Lab' : s.category !== 'Lab'
+    );
 
     if (isOffline && isAndroidApp && type !== 'Lectures') {
-      const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
-      const seenTitles = new Set(merged.map((s) => s.title.toLowerCase()));
+      const seenTitles = new Set(Array.from(mergedMap.keys()));
       for (const doc of allSavedOfflineDocs) {
         if (
           doc.year === year &&
           doc.branch === branch &&
           doc.semester === semester &&
-          doc.type === targetType &&
+          doc.type === docTargetType &&
           doc.subject &&
           !seenTitles.has(doc.subject.toLowerCase())
         ) {
           seenTitles.add(doc.subject.toLowerCase());
-          merged.push({
+          filtered.push({
             title: doc.subject,
             code: doc.code || 'OFF',
+            category: isLabManual ? 'Lab' : 'Subject',
             unitSnippets: [],
             pyqSnippets: [],
           });
@@ -626,8 +682,8 @@ function ResultsContent() {
       }
     }
 
-    return merged;
-  }, [hasMounted, year, branch, semester, type, isOffline, subjectsVersion, cloudSubjects, allSavedOfflineDocs]);
+    return filtered;
+  }, [hasMounted, year, branch, semester, type, isLabManual, docTargetType, isOffline, isAndroidApp, subjectsVersion, cloudSubjects, cloudSubjectsLoaded, allSavedOfflineDocs]);
 
   const subjectStripRef = useRef<HTMLDivElement>(null);
   const [subjectScrollBar, setSubjectScrollBar] = useState({
@@ -669,9 +725,12 @@ function ResultsContent() {
     };
   }, [subjectsList]);
 
-  const renderSubjectIcon = (title: string, isSelected: boolean) => {
+  const renderSubjectIcon = (title: string, isSelected: boolean, isLab?: boolean) => {
     const t = title.toLowerCase();
     const cls = `w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-white' : 'text-slate-700'}`;
+    if (isLab) {
+      return <FlaskConical className={cls} />;
+    }
     if (/\b(dsa|data structure|algorithm|code|programming|c\+\+|java|python|software|compiler|oop)\b/.test(t)) {
       return <Code2 className={cls} />;
     }
@@ -700,13 +759,15 @@ function ResultsContent() {
   const [selectedSubject, setSelectedSubject] = useState<string>('');
 
   const handleSelectSubject = (subjTitle: string) => {
+    setDocsFetchError(null);
+    setLecturesFetchError(null);
     if (!subjTitle) {
       setSelectedSubject('');
       setIsLoadingLectures(false);
       setIsLoadingSubjectDocs(false);
-      if (year && branch && semester) {
+      if (year && branch && semester && type) {
         try {
-          localStorage.removeItem(`notebase_active_subj_${year}_${branch}_${semester}`);
+          localStorage.removeItem(`notebase_active_subj_${year}_${branch}_${semester}_${type}`);
         } catch {}
       }
       return;
@@ -720,17 +781,16 @@ function ResultsContent() {
           fetchedLecturesRef.current.has(lecKey) || subjTitle in subjectLecturesCacheRef.current;
         setIsLoadingLectures(!hasCachedLectures);
       } else {
-        const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
-        const docKey = `${year}___${branch}___${semester}___${targetType}___${subjTitle}`;
+        const docKey = `${year}___${branch}___${semester}___${docTargetType}___${subjTitle}`;
         const hasLocalDocs = getDocumentsFor(year, branch, semester).some(
-          (d) => d.type === targetType && d.subject === subjTitle
+          (d) => d.type === docTargetType && d.subject === subjTitle
         );
         const hasCachedDocs =
           fetchedSubjectsRef.current.has(docKey) || subjTitle in subjectDocsCacheRef.current || hasLocalDocs;
         setIsLoadingSubjectDocs(!hasCachedDocs);
       }
       try {
-        localStorage.setItem(`notebase_active_subj_${year}_${branch}_${semester}`, subjTitle);
+        localStorage.setItem(`notebase_active_subj_${year}_${branch}_${semester}_${type}`, subjTitle);
       } catch {}
     }
   };
@@ -799,7 +859,6 @@ function ResultsContent() {
   // Shared helper to reconcile server docs with localStorage + Android disk & IndexedDB cache
   const reconcileServerDocsWithLocal = async (fetchedDocs: NoteDocument[], scopedSubject?: string) => {
     if (!year || !branch || !semester || !type) return;
-    const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
     const fetchedIds = new Set(fetchedDocs.map((d) => d.id));
     const deletedIds = new Set<string>();
     const bridge = getAndroidBridge();
@@ -832,7 +891,7 @@ function ResultsContent() {
             doc.year === year &&
             doc.branch === branch &&
             doc.semester === semester &&
-            doc.type === targetType &&
+            doc.type === docTargetType &&
             !fetchedIds.has(id)
           ) {
             deletedIds.add(id);
@@ -907,11 +966,32 @@ function ResultsContent() {
         for (const id of Array.from(detectedDiskOrIdbIds)) {
           next.add(id);
         }
-        try {
-          localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
-        } catch {}
+        if (isAndroidStudentApp()) {
+          try {
+            localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+          } catch {}
+        }
         return next;
       });
+
+      if (isAndroidStudentApp() && absentDiskOrIdbIds.size > 0) {
+        try {
+          const cachedDocsRaw = localStorage.getItem('notebase_cached_pdf_docs');
+          if (cachedDocsRaw) {
+            const cachedDocsMap: Record<string, NoteDocument> = JSON.parse(cachedDocsRaw);
+            let docsPruned = false;
+            for (const evictedId of Array.from(absentDiskOrIdbIds)) {
+              if (evictedId in cachedDocsMap) {
+                delete cachedDocsMap[evictedId];
+                docsPruned = true;
+              }
+            }
+            if (docsPruned) {
+              localStorage.setItem('notebase_cached_pdf_docs', JSON.stringify(cachedDocsMap));
+            }
+          }
+        } catch {}
+      }
 
       for (const meta of pendingMetaUpdates) {
         saveRealPdfMeta(meta.docId, meta.pages, meta.sizeBytes);
@@ -968,6 +1048,9 @@ function ResultsContent() {
     }
 
     const loadSubjectLectures = async () => {
+      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+        setLecturesFetchError(null);
+      }
       try {
         const cloudData = await fetchLecturesFromSupabase(year, branch, semester, subjToFetch);
         if (unmountedRef.current || scopeSeqRef.current !== capturedSeq) {
@@ -1005,9 +1088,13 @@ function ResultsContent() {
             );
             localStorage.setItem('notehub_custom_lectures', JSON.stringify([...cloudData, ...others]));
           } catch {}
+        } else {
+          setLecturesFetchError('Unable to load video lectures right now.');
         }
-      } catch {
-        // Offline / transient failure: keep cached entries intact
+      } catch (err: any) {
+        if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+          setLecturesFetchError(err?.message || 'Unable to load video lectures right now.');
+        }
       } finally {
         inFlightLecturesRef.current.delete(fetchKey);
         if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
@@ -1017,19 +1104,18 @@ function ResultsContent() {
     };
 
     loadSubjectLectures();
-  }, [year, branch, semester, type, activeSubject, activeScope, isOffline]);
+  }, [year, branch, semester, type, activeSubject, activeScope, isOffline, retryFetchNonce]);
 
-  // Lazy per-subject Notes/PYQ fetch: fetches ONLY the active subject once; switching back uses in-memory cache with zero refetch
+  // Lazy per-subject Notes/PYQ/Lab Manual fetch: fetches ONLY the active subject once; switching back uses in-memory cache with zero refetch
   useEffect(() => {
     if (!year || !branch || !semester || !activeSubject || type === 'Lectures') {
       return;
     }
 
-    const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
     const subjToFetch = activeSubject;
     const capturedScope = activeScope;
     const capturedSeq = scopeSeqRef.current;
-    const fetchKey = `${year}___${branch}___${semester}___${targetType}___${subjToFetch}`;
+    const fetchKey = `${year}___${branch}___${semester}___${docTargetType}___${subjToFetch}`;
 
     if (fetchedSubjectsRef.current.has(fetchKey)) {
       setIsLoadingSubjectDocs(false);
@@ -1038,7 +1124,7 @@ function ResultsContent() {
 
     if (inFlightSubjectsRef.current.has(fetchKey)) {
       const hasLocalDocs = getDocumentsFor(year, branch, semester).some(
-        (d) => d.type === targetType && d.subject === subjToFetch
+        (d) => d.type === docTargetType && d.subject === subjToFetch
       );
       setIsLoadingSubjectDocs(!(subjToFetch in subjectDocsCacheRef.current) && !hasLocalDocs);
       return;
@@ -1046,7 +1132,7 @@ function ResultsContent() {
 
     // Seed local verified documents immediately if not yet in cache so student never waits
     const localDocs = getDocumentsFor(year, branch, semester).filter(
-      (d) => d.type === targetType && d.subject === subjToFetch
+      (d) => d.type === docTargetType && d.subject === subjToFetch
     );
     if (localDocs.length > 0 && (!subjectDocsCacheRef.current[subjToFetch] || subjectDocsCacheRef.current[subjToFetch].length === 0)) {
       setScopedDocsState((prev) => ({
@@ -1072,24 +1158,40 @@ function ResultsContent() {
     const loadSubjectMetadata = async () => {
       let fetchedDocs: NoteDocument[] = [];
       let fetchSucceeded = false;
+      let errMsg: string | null = null;
+      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+        setDocsFetchError(null);
+      }
       try {
         const res = await fetch(
-          `/api/documents?year=${encodeURIComponent(year)}&branch=${encodeURIComponent(branch)}&semester=${encodeURIComponent(semester)}&type=${encodeURIComponent(targetType)}&subject=${encodeURIComponent(subjToFetch)}`
+          `/api/documents?year=${encodeURIComponent(year)}&branch=${encodeURIComponent(branch)}&semester=${encodeURIComponent(semester)}&type=${encodeURIComponent(docTargetType)}&subject=${encodeURIComponent(subjToFetch)}`
         );
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && Array.isArray(data.documents)) {
           fetchedDocs = data.documents;
           fetchSucceeded = true;
-        } else if (isSupabaseConfigured()) {
-          fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, targetType, subjToFetch);
-          fetchSucceeded = true;
+        } else {
+          errMsg = data?.error || `Server error (${res.status})`;
+          if (isSupabaseConfigured()) {
+            try {
+              fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, docTargetType, subjToFetch);
+              fetchSucceeded = true;
+              errMsg = null;
+            } catch (supaErr: any) {
+              errMsg = supaErr?.message || errMsg;
+            }
+          }
         }
-      } catch {
+      } catch (netErr: any) {
+        errMsg = netErr?.message || 'Unable to connect to server.';
         if (isSupabaseConfigured()) {
           try {
-            fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, targetType, subjToFetch);
+            fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, docTargetType, subjToFetch);
             fetchSucceeded = true;
-          } catch {}
+            errMsg = null;
+          } catch (supaErr: any) {
+            errMsg = supaErr?.message || errMsg;
+          }
         }
       } finally {
         inFlightSubjectsRef.current.delete(fetchKey);
@@ -1101,6 +1203,7 @@ function ResultsContent() {
 
       if (fetchSucceeded) {
         fetchedSubjectsRef.current.add(fetchKey);
+        setDocsFetchError(null);
         await reconcileServerDocsWithLocal(fetchedDocs, subjToFetch);
 
         if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
@@ -1112,6 +1215,8 @@ function ResultsContent() {
             },
           }));
         }
+      } else {
+        setDocsFetchError(errMsg || 'Failed to load documents. Please try again.');
       }
 
       if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
@@ -1120,7 +1225,7 @@ function ResultsContent() {
     };
 
     loadSubjectMetadata();
-  }, [year, branch, semester, type, activeSubject, activeScope, isOffline]);
+  }, [year, branch, semester, type, docTargetType, activeSubject, activeScope, isOffline, retryFetchNonce]);
 
   // Filtered lectures strictly for current activeSubject from per-subject cache
   const displayedLectures = useMemo(() => {
@@ -1134,13 +1239,12 @@ function ResultsContent() {
     const subjectDocs = subjectDocsCache[activeSubject] || [];
     if (!isOffline || !isAndroidApp) return subjectDocs;
 
-    const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
     const matchingSaved = allSavedOfflineDocs.filter(
       (d) =>
         d.year === year &&
         d.branch === branch &&
         d.semester === semester &&
-        d.type === targetType &&
+        d.type === docTargetType &&
         d.subject?.toLowerCase() === activeSubject.toLowerCase()
     );
 
@@ -1166,7 +1270,7 @@ function ResultsContent() {
     year,
     branch,
     semester,
-    type,
+    docTargetType,
     cachedPdfIds,
     bridgeReadyTick,
   ]);
@@ -1177,11 +1281,10 @@ function ResultsContent() {
     if (displayedDocuments.length > 0) return false;
     if (isLoadingSubjects && subjectsList.length === 0) return true;
     if (!activeSubject || !year || !branch || !semester) return false;
-    const targetType = type === 'PYQ' ? 'PYQ' : 'Notes';
-    const fetchKey = `${year}___${branch}___${semester}___${targetType}___${activeSubject}`;
+    const fetchKey = `${year}___${branch}___${semester}___${docTargetType}___${activeSubject}`;
     if (fetchedSubjectsRef.current.has(fetchKey)) return false;
     return isLoadingSubjectDocs && !(activeSubject in subjectDocsCache);
-  }, [type, displayedDocuments.length, isLoadingSubjects, subjectsList.length, activeSubject, year, branch, semester, isLoadingSubjectDocs, subjectDocsCache]);
+  }, [type, docTargetType, displayedDocuments.length, isLoadingSubjects, subjectsList.length, activeSubject, year, branch, semester, isLoadingSubjectDocs, subjectDocsCache]);
 
   const extractYouTubeVideoId = (url?: string): string => {
     if (!url) return '';
@@ -1318,6 +1421,11 @@ function ResultsContent() {
 
       if (!safeDownloadUrl) {
         setDownloadSuccess(false);
+        if (cachedOnAndroidDisk) {
+          alert('This document is cached for viewing inside the app; direct download link is unavailable.');
+        } else {
+          alert('Download link is unavailable for this document.');
+        }
         return;
       }
 
@@ -1349,7 +1457,7 @@ function ResultsContent() {
     alert(`The actual PDF for "${doc.title}" has not been uploaded to Google Drive yet. Please contact your Branch Coordinator.`);
   };
 
-  if (!year || !branch || !semester || !type) {
+  if (!year || !branch || !semester || !type || !isValidType) {
     return (
       <div className="h-[100dvh] max-h-[100dvh] w-full bg-[#f3effb] flex flex-col items-center justify-center p-6 text-center overflow-y-auto">
         <div className="bg-white rounded-3xl p-8 max-w-md w-full shadow-lg border border-slate-100 space-y-4">
@@ -1399,6 +1507,8 @@ function ResultsContent() {
                   ? 'bg-purple-50 text-purple-700 border-purple-200/80'
                   : type === 'PYQ'
                   ? 'bg-amber-50 text-amber-700 border-amber-200/80'
+                  : type === 'Lab Manual'
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200/80'
                   : 'bg-indigo-50 text-indigo-700 border-indigo-200/80'
               }`}
             >
@@ -1419,7 +1529,7 @@ function ResultsContent() {
         {/* Sidebar Subjects Heading */}
         <div className="px-5 pt-4 pb-2 flex items-center justify-between shrink-0">
           <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
-            Subjects
+            {isLabManual ? 'Labs' : 'Subjects'}
           </span>
           {subjectsList.length > 0 && (
             <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
@@ -1433,7 +1543,9 @@ function ResultsContent() {
           {isLoadingSubjects && subjectsList.length === 0 ? (
             <div className="py-8 px-3 text-center rounded-2xl bg-slate-50/80 border border-slate-100 flex flex-col items-center justify-center space-y-2">
               <Loader2 className="w-5 h-5 text-slate-700 animate-spin" />
-              <p className="text-xs font-semibold text-slate-500">Loading subjects...</p>
+              <p className="text-xs font-semibold text-slate-500">
+                Loading {isLabManual ? 'labs' : 'subjects'}...
+              </p>
             </div>
           ) : subjectsList.length > 0 ? (
             <>
@@ -1464,7 +1576,7 @@ function ResultsContent() {
                         : 'bg-white hover:bg-slate-50 text-slate-700 border-transparent hover:border-slate-200/80'
                     }`}
                   >
-                    {renderSubjectIcon(subj.title, isSelected)}
+                    {renderSubjectIcon(subj.title, isSelected, subj.category === 'Lab')}
                     <span className="leading-snug line-clamp-2 flex-1">{subj.title}</span>
                   </button>
                 );
@@ -1473,8 +1585,12 @@ function ResultsContent() {
           ) : (
             <div className="py-8 px-3 text-center rounded-2xl bg-slate-50 border border-slate-100 space-y-1.5">
               <BookOpen className="w-6 h-6 text-slate-400 mx-auto" />
-              <p className="text-xs font-bold text-slate-700">No Subjects Added</p>
-              <p className="text-[11px] text-slate-400">No curriculum subjects found for {semester}.</p>
+              <p className="text-xs font-bold text-slate-700">
+                {isLabManual ? 'No Labs Added' : 'No Subjects Added'}
+              </p>
+              <p className="text-[11px] text-slate-400">
+                No {isLabManual ? 'labs' : 'curriculum subjects'} found for {semester}.
+              </p>
             </div>
           )}
         </div>
@@ -1512,7 +1628,16 @@ function ResultsContent() {
           <div className="hidden lg:flex items-center justify-between gap-4 pb-1">
             <div className="min-w-0">
               <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight truncate">
-                {activeSubject || `${type === 'Lectures' ? 'Video Lectures' : type === 'PYQ' ? 'Previous Year Papers' : 'Study Notes'}`}
+                {activeSubject ||
+                  `${
+                    type === 'Lectures'
+                      ? 'Video Lectures'
+                      : type === 'PYQ'
+                      ? 'Previous Year Papers'
+                      : type === 'Lab Manual'
+                      ? 'Lab Manuals'
+                      : 'Study Notes'
+                  }`}
               </h1>
               <p className="text-sm text-slate-500 font-medium truncate">
                 {year} • {branch} • {semester} • {type}
@@ -1547,7 +1672,9 @@ function ResultsContent() {
           {isLoadingSubjects && subjectsList.length === 0 ? (
             <div className="py-6 px-4 text-center rounded-2xl bg-white/70 border border-white flex flex-col items-center justify-center space-y-2 shadow-xs">
               <Loader2 className="w-5 h-5 text-slate-800 animate-spin" />
-              <p className="text-xs font-semibold text-slate-600">Loading curriculum subjects for {branch}...</p>
+              <p className="text-xs font-semibold text-slate-600">
+                Loading {isLabManual ? 'labs' : 'curriculum subjects'} for {branch}...
+              </p>
             </div>
           ) : subjectsList.length > 0 ? (
             <div className="space-y-2.5">
@@ -1584,7 +1711,7 @@ function ResultsContent() {
                           : 'bg-white/95 hover:bg-white text-slate-800 border-white hover:border-slate-200 shadow-[0_2px_10px_rgba(15,23,42,0.05)]'
                       }`}
                     >
-                      {renderSubjectIcon(subj.title, isSelected)}
+                      {renderSubjectIcon(subj.title, isSelected, subj.category === 'Lab')}
                       <span>{subj.title}</span>
                     </button>
                   );
@@ -1606,9 +1733,12 @@ function ResultsContent() {
           ) : (
             <div className="py-10 px-4 text-center rounded-3xl bg-white/80 border border-white shadow-xs space-y-2">
               <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
-              <p className="text-sm font-bold text-slate-800">No Subjects Added Yet</p>
+              <p className="text-sm font-bold text-slate-800">
+                {isLabManual ? 'No Labs Added Yet' : 'No Subjects Added Yet'}
+              </p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                No subjects have been added by the coordinator for {branch} ({semester}). Subjects will appear here once the branch coordinator adds them.
+                No {isLabManual ? 'labs' : 'subjects'} have been added by the coordinator for {branch} ({semester}).{' '}
+                {isLabManual ? 'Labs' : 'Subjects'} will appear here once the branch coordinator adds them.
               </p>
             </div>
           )}
@@ -1635,10 +1765,12 @@ function ResultsContent() {
               <BookOpen className="w-6 h-6" />
             </div>
             <h4 className="text-base font-bold text-slate-800">
-              No Materials Available
+              {isLabManual ? 'No Lab Manuals Available' : 'No Materials Available'}
             </h4>
             <p className="text-xs text-slate-500 max-w-sm mx-auto">
-              Materials will appear here as soon as the coordinator adds subjects and uploads verified lecture notes, PYQs, or videos.
+              {isLabManual
+                ? 'Lab manuals will appear here as soon as the coordinator adds labs and uploads verified manuals.'
+                : 'Materials will appear here as soon as the coordinator adds subjects and uploads verified lecture notes, PYQs, or videos.'}
             </p>
           </div>
         ) : !activeSubject ? (
@@ -1647,13 +1779,20 @@ function ResultsContent() {
               <BookOpen className="w-6 h-6 stroke-[2]" />
             </div>
             <h4 className="text-base sm:text-lg font-extrabold text-slate-900">
-              <span className="lg:hidden">Select a subject above</span>
-              <span className="hidden lg:inline">Select a subject from the sidebar</span>
+              <span className="lg:hidden">Select a {isLabManual ? 'lab' : 'subject'} above</span>
+              <span className="hidden lg:inline">Select a {isLabManual ? 'lab' : 'subject'} from the sidebar</span>
             </h4>
             <p className="text-xs sm:text-sm text-slate-500 max-w-sm mx-auto">
-              <span className="lg:hidden">Tap any subject above to load its </span>
-              <span className="hidden lg:inline">Click any subject in the left sidebar to load its </span>
-              {type === 'Lectures' ? 'video lectures' : type === 'PYQ' ? 'PYQ papers' : 'study notes & PDFs'}.
+              <span className="lg:hidden">Tap any {isLabManual ? 'lab' : 'subject'} above to load its </span>
+              <span className="hidden lg:inline">Click any {isLabManual ? 'lab' : 'subject'} in the left sidebar to load its </span>
+              {type === 'Lectures'
+                ? 'video lectures'
+                : type === 'PYQ'
+                ? 'PYQ papers'
+                : type === 'Lab Manual'
+                ? 'lab manuals & PDFs'
+                : 'study notes & PDFs'}
+              .
             </p>
           </div>
         ) : isLectures ? (
@@ -1728,6 +1867,22 @@ function ResultsContent() {
                     </div>
                   </div>
                 ))
+              ) : lecturesFetchError && !isOffline ? (
+                <div className="bg-white rounded-3xl border border-rose-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
+                  <p className="text-base font-bold text-slate-800">
+                    Unable to Load Video Lectures
+                  </p>
+                  <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                    {lecturesFetchError}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setRetryFetchNonce((n) => n + 1)}
+                    className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-[#3b49df] text-white text-xs font-semibold hover:bg-[#323fc0] transition-colors cursor-pointer"
+                  >
+                    <span>Retry</span>
+                  </button>
+                </div>
               ) : (
                 <div className="bg-white rounded-3xl border border-slate-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
                   <div className="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center mx-auto">
@@ -1737,7 +1892,7 @@ function ResultsContent() {
                     No Video Lectures Uploaded Yet for {activeSubject}
                   </h4>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                    Please check back soon or browse notes & PYQs for this subject.
+                    Please check back soon or browse notes &amp; PYQs for this subject.
                   </p>
                 </div>
               )}
@@ -1750,7 +1905,7 @@ function ResultsContent() {
               <div className="flex items-center space-x-2 min-w-0">
                 <span className="w-2.5 h-2.5 rounded-full bg-indigo-600 shrink-0" />
                 <h3 className="text-sm sm:text-base font-bold text-slate-900 truncate">
-                  {activeSubject} - {type === 'Notes' ? 'Study Notes' : 'PYQ'} PDFs ({displayedDocuments.length})
+                  {activeSubject} - {type === 'Notes' ? 'Study Notes' : type === 'Lab Manual' ? 'Lab Manual' : 'PYQ'} PDFs ({displayedDocuments.length})
                 </h3>
               </div>
               <span className="text-[11px] sm:text-xs text-slate-500 pl-4 sm:pl-0">
@@ -1769,7 +1924,7 @@ function ResultsContent() {
                     Loading {activeSubject} PDFs...
                   </h4>
                   <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                    Fetching study notes and PYQs for {activeSubject}...
+                    Fetching {isLabManual ? 'lab manuals' : 'study notes and PYQs'} for {activeSubject}...
                   </p>
                 </div>
               ) : displayedDocuments.length > 0 ? (
@@ -1864,20 +2019,36 @@ function ResultsContent() {
                   </div>
                   );
                 })
+              ) : docsFetchError && !isOffline ? (
+                <div className="bg-white rounded-3xl border border-rose-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
+                  <p className="text-base font-bold text-slate-800">
+                    Unable to Load {isLabManual ? 'Lab Manuals' : 'Documents'}
+                  </p>
+                  <p className="text-xs text-slate-500 max-w-sm mx-auto">
+                    {docsFetchError}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setRetryFetchNonce((n) => n + 1)}
+                    className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-[#3b49df] text-white text-xs font-semibold hover:bg-[#323fc0] transition-colors cursor-pointer"
+                  >
+                    <span>Retry</span>
+                  </button>
+                </div>
               ) : (
                 <div className="bg-white rounded-3xl border border-slate-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
                   <p className="text-base font-bold text-slate-800">
                     {isOffline && isAndroidApp
                       ? `No locally saved offline files in ${activeSubject}`
-                      : 'No documents found for this subject'}
+                      : `No documents found for this ${isLabManual ? 'lab' : 'subject'}`}
                   </p>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
                     {isOffline && isAndroidApp ? (
                       'Only files that were opened earlier in the app while online are available without internet.'
                     ) : (
                       <>
-                        <span className="lg:hidden">Please select another subject from above.</span>
-                        <span className="hidden lg:inline">Please select another subject from the sidebar.</span>
+                        <span className="lg:hidden">Please select another {isLabManual ? 'lab' : 'subject'} from above.</span>
+                        <span className="hidden lg:inline">Please select another {isLabManual ? 'lab' : 'subject'} from the sidebar.</span>
                       </>
                     )}
                   </p>
