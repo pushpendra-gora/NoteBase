@@ -268,10 +268,10 @@ export default function NoteBaseHome() {
       </div>
 
       {/* Main Container */}
-      <div className="w-full max-w-xl mx-auto my-auto flex flex-col items-center relative z-10 py-4 sm:py-8">
+      <div className="w-full max-w-xl lg:max-w-3xl mx-auto my-auto flex flex-col items-center relative z-10 py-4 sm:py-8">
         
-        {/* The Exact White Card from the Reference Image */}
-        <div className="relative w-full bg-white rounded-[28px] sm:rounded-[36px] shadow-[0_20px_50px_rgba(79,70,229,0.06),0_4px_16px_rgba(0,0,0,0.03)] border border-slate-100/90 p-5 sm:p-12 transition-all">
+        {/* The Exact White Card from the Reference Image on Mobile, Balanced 2-Column Finder on Laptop/PC */}
+        <div className="relative w-full bg-white rounded-[28px] sm:rounded-[36px] shadow-[0_20px_50px_rgba(79,70,229,0.06),0_4px_16px_rgba(0,0,0,0.03)] border border-slate-100/90 p-5 sm:p-12 lg:p-10 transition-all">
           
           {/* Top-Right 3-Dot Menu */}
           <PortalAboutMenu
@@ -285,9 +285,9 @@ export default function NoteBaseHome() {
           />
 
           {/* Logo Section */}
-          <div className="flex flex-col items-center text-center mb-8">
+          <div className="flex flex-col items-center text-center mb-8 lg:mb-7">
             {/* NoteBase 3D App Icon */}
-            <div className="w-20 h-20 sm:w-24 sm:h-24 flex items-center justify-center mb-2 transition-transform hover:scale-105 duration-200">
+            <div className="w-20 h-20 sm:w-24 sm:h-24 lg:w-20 lg:h-20 flex items-center justify-center mb-2 transition-transform hover:scale-105 duration-200">
               <img 
                 src="/logo.png?v=4" 
                 alt="NoteBase Logo" 
@@ -303,10 +303,13 @@ export default function NoteBaseHome() {
               {/* Bottom decorative curved swoosh */}
               <div className="w-20 h-1.5 mx-auto mt-1 rounded-full bg-[#111827]" />
             </div>
+            <p className="hidden lg:block text-sm text-slate-500 font-medium mt-3">
+              Select your Year, Branch, Semester, and Material Type to browse notes, PYQs &amp; lectures
+            </p>
           </div>
 
-          {/* 4 Cascading Dropdown Filters: Year -> Branch -> Semester -> Type */}
-          <div className="space-y-4">
+          {/* 4 Cascading Dropdown Filters: Year -> Branch -> Semester -> Type (1-col on mobile/app, 2x2 grid on laptop/PC) */}
+          <div className="flex flex-col gap-4 lg:grid lg:grid-cols-2 lg:gap-4">
             
             {/* Step 1. Year Dropdown */}
             <div className="relative" ref={yearRef}>

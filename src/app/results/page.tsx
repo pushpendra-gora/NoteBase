@@ -1373,18 +1373,131 @@ function ResultsContent() {
   }
 
   return (
-    <div className="h-[100dvh] max-h-[100dvh] w-full max-w-[100vw] bg-[#f3effb] relative flex flex-col items-center overflow-x-hidden overflow-y-auto overscroll-none overscroll-y-none select-none selection:bg-purple-200">
+    <div className="h-[100dvh] max-h-[100dvh] w-full max-w-[100vw] bg-[#f3effb] relative flex flex-col items-center lg:flex-row lg:items-stretch overflow-x-hidden overflow-y-auto lg:overflow-hidden overscroll-none overscroll-y-none select-none selection:bg-purple-200">
       
       {/* Background Soft Blobs */}
       <div className="absolute top-[-80px] left-[-80px] w-96 h-96 bg-[#e8dcfa]/60 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-[-100px] right-[-100px] w-[450px] h-[450px] bg-[#dfd4f6]/50 rounded-full blur-3xl pointer-events-none" />
 
-      {/* Main Container */}
-      <div className="w-full max-w-4xl mx-auto space-y-3.5 sm:space-y-5 relative z-10 pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),2rem)] px-3.5 sm:px-8">
-        
-        {/* Top NoteBase Branding */}
-        <div className="space-y-2.5 pt-1 px-0.5">
+      {/* DESKTOP / LAPTOP LEFT SIDEBAR (Subjects Navigation Sidebar; untouched/hidden on mobile & Android app) */}
+      <aside className="hidden lg:flex lg:flex-col w-72 xl:w-80 shrink-0 h-full bg-white/95 backdrop-blur-md border-r border-slate-200/80 shadow-[4px_0_24px_rgba(15,23,42,0.03)] relative z-20">
+        {/* Sidebar Header: Brand + Current Filter Summary */}
+        <div className="p-5 pb-4 border-b border-slate-100 space-y-4 shrink-0">
           <div className="flex items-center justify-between">
+            <Link
+              href="/"
+              className="inline-flex items-center space-x-2.5 group cursor-pointer"
+            >
+              <img src="/logo.png?v=4" alt="NoteBase" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
+              <span className="text-xl font-black text-[#111827] tracking-tight">
+                Note<span className="text-[#111827]">Base</span>
+              </span>
+            </Link>
+            <span
+              className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
+                type === 'Lectures'
+                  ? 'bg-purple-50 text-purple-700 border-purple-200/80'
+                  : type === 'PYQ'
+                  ? 'bg-amber-50 text-amber-700 border-amber-200/80'
+                  : 'bg-indigo-50 text-indigo-700 border-indigo-200/80'
+              }`}
+            >
+              {type}
+            </span>
+          </div>
+
+          <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 px-3.5 py-2.5 space-y-1">
+            <p className="text-xs font-bold text-slate-800 leading-snug break-words" title={branch}>
+              {branch}
+            </p>
+            <p className="text-[11px] font-medium text-slate-500">
+              {year} • {semester}
+            </p>
+          </div>
+        </div>
+
+        {/* Sidebar Subjects Heading */}
+        <div className="px-5 pt-4 pb-2 flex items-center justify-between shrink-0">
+          <span className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
+            Subjects
+          </span>
+          {subjectsList.length > 0 && (
+            <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+              {subjectsList.length}
+            </span>
+          )}
+        </div>
+
+        {/* Scrollable Vertical Subject Selector */}
+        <div className="flex-1 overflow-y-auto px-3.5 pb-4 space-y-1.5">
+          {isLoadingSubjects && subjectsList.length === 0 ? (
+            <div className="py-8 px-3 text-center rounded-2xl bg-slate-50/80 border border-slate-100 flex flex-col items-center justify-center space-y-2">
+              <Loader2 className="w-5 h-5 text-slate-700 animate-spin" />
+              <p className="text-xs font-semibold text-slate-500">Loading subjects...</p>
+            </div>
+          ) : subjectsList.length > 0 ? (
+            <>
+              <button
+                type="button"
+                onClick={() => handleSelectSubject('')}
+                className={`w-full px-3.5 py-2.5 rounded-2xl text-[13px] font-semibold transition-all border flex items-center space-x-2.5 cursor-pointer ${
+                  !activeSubject
+                    ? 'bg-[#0B0D12] text-white border-[#0B0D12] shadow-[0_6px_16px_rgba(11,13,18,0.18)]'
+                    : 'bg-white hover:bg-slate-50 text-slate-700 border-transparent hover:border-slate-200/80'
+                }`}
+              >
+                <LayoutGrid className={`w-4 h-4 shrink-0 ${!activeSubject ? 'text-white' : 'text-slate-600'}`} />
+                <span className="truncate">None</span>
+              </button>
+
+              {subjectsList.map((subj) => {
+                const isSelected = activeSubject === subj.title;
+
+                return (
+                  <button
+                    key={`sidebar-${subj.code}-${subj.title}`}
+                    type="button"
+                    onClick={() => handleSelectSubject(subj.title)}
+                    className={`w-full px-3.5 py-2.5 rounded-2xl text-[13px] font-semibold transition-all border flex items-center space-x-2.5 text-left cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#0B0D12] text-white border-[#0B0D12] shadow-[0_6px_16px_rgba(11,13,18,0.18)]'
+                        : 'bg-white hover:bg-slate-50 text-slate-700 border-transparent hover:border-slate-200/80'
+                    }`}
+                  >
+                    {renderSubjectIcon(subj.title, isSelected)}
+                    <span className="leading-snug line-clamp-2 flex-1">{subj.title}</span>
+                  </button>
+                );
+              })}
+            </>
+          ) : (
+            <div className="py-8 px-3 text-center rounded-2xl bg-slate-50 border border-slate-100 space-y-1.5">
+              <BookOpen className="w-6 h-6 text-slate-400 mx-auto" />
+              <p className="text-xs font-bold text-slate-700">No Subjects Added</p>
+              <p className="text-[11px] text-slate-400">No curriculum subjects found for {semester}.</p>
+            </div>
+          )}
+        </div>
+
+        {/* Sidebar Bottom Action: Change Filters */}
+        <div className="p-4 border-t border-slate-100 bg-slate-50/60 shrink-0">
+          <Link
+            href="/"
+            className="w-full h-10 rounded-xl bg-white hover:bg-slate-100 border border-slate-200/80 text-slate-700 hover:text-slate-900 text-xs font-bold flex items-center justify-center space-x-2 transition-colors shadow-xs"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Change Search Filters</span>
+          </Link>
+        </div>
+      </aside>
+
+      {/* Main Container (Full scroll container on mobile/app; independent right pane on laptop/PC) */}
+      <div className="w-full lg:flex-1 lg:h-full lg:overflow-y-auto lg:min-w-0 relative z-10">
+      <div className="w-full max-w-4xl lg:max-w-5xl mx-auto space-y-3.5 sm:space-y-5 lg:space-y-6 pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),2rem)] px-3.5 sm:px-8 lg:py-8 lg:px-10">
+        
+        {/* Top NoteBase Branding (Mobile/App) & Desktop Context Header */}
+        <div className="space-y-2.5 pt-1 px-0.5 lg:pt-0 lg:px-0">
+          <div className="flex items-center justify-between lg:hidden">
             <Link
               href="/"
               className="inline-flex items-center space-x-2 group cursor-pointer"
@@ -1393,6 +1506,24 @@ function ResultsContent() {
               <span className="text-xl sm:text-2xl font-black text-[#111827] tracking-tight">
                 Note<span className="text-[#111827]">Base</span>
               </span>
+            </Link>
+          </div>
+
+          <div className="hidden lg:flex items-center justify-between gap-4 pb-1">
+            <div className="min-w-0">
+              <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight truncate">
+                {activeSubject || `${type === 'Lectures' ? 'Video Lectures' : type === 'PYQ' ? 'Previous Year Papers' : 'Study Notes'}`}
+              </h1>
+              <p className="text-sm text-slate-500 font-medium truncate">
+                {year} • {branch} • {semester} • {type}
+              </p>
+            </div>
+            <Link
+              href="/"
+              className="shrink-0 inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-white/90 hover:bg-white border border-slate-200/80 text-slate-700 hover:text-slate-900 text-xs font-bold shadow-xs transition-all"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Change Filters</span>
             </Link>
           </div>
 
@@ -1411,8 +1542,8 @@ function ResultsContent() {
           )}
         </div>
 
-        {/* 1. SUBJECTS PILL STRIP (Clean Full-Width App-Style Selector) */}
-        <div className="py-0.5">
+        {/* 1. SUBJECTS PILL STRIP (Clean Full-Width App-Style Selector — Mobile/App only, replaced by Sidebar on Laptop/PC) */}
+        <div className="py-0.5 lg:hidden">
           {isLoadingSubjects && subjectsList.length === 0 ? (
             <div className="py-6 px-4 text-center rounded-2xl bg-white/70 border border-white flex flex-col items-center justify-center space-y-2 shadow-xs">
               <Loader2 className="w-5 h-5 text-slate-800 animate-spin" />
@@ -1516,10 +1647,12 @@ function ResultsContent() {
               <BookOpen className="w-6 h-6 stroke-[2]" />
             </div>
             <h4 className="text-base sm:text-lg font-extrabold text-slate-900">
-              Select a subject above
+              <span className="lg:hidden">Select a subject above</span>
+              <span className="hidden lg:inline">Select a subject from the sidebar</span>
             </h4>
             <p className="text-xs sm:text-sm text-slate-500 max-w-sm mx-auto">
-              Tap any subject above to load its{' '}
+              <span className="lg:hidden">Tap any subject above to load its </span>
+              <span className="hidden lg:inline">Click any subject in the left sidebar to load its </span>
               {type === 'Lectures' ? 'video lectures' : type === 'PYQ' ? 'PYQ papers' : 'study notes & PDFs'}.
             </p>
           </div>
@@ -1739,9 +1872,14 @@ function ResultsContent() {
                       : 'No documents found for this subject'}
                   </p>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                    {isOffline && isAndroidApp
-                      ? 'Only files that were opened earlier in the app while online are available without internet.'
-                      : 'Please select another subject from above.'}
+                    {isOffline && isAndroidApp ? (
+                      'Only files that were opened earlier in the app while online are available without internet.'
+                    ) : (
+                      <>
+                        <span className="lg:hidden">Please select another subject from above.</span>
+                        <span className="hidden lg:inline">Please select another subject from the sidebar.</span>
+                      </>
+                    )}
                   </p>
                 </div>
               )}
@@ -1750,6 +1888,7 @@ function ResultsContent() {
           </div>
         )}
 
+      </div>
       </div>
 
       {/* 3. FULL REAL PDF VIEWER MODAL (Shared Student/Coordinator/Admin Viewer) */}
