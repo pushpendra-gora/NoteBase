@@ -205,8 +205,7 @@ export async function checkPersistentRateLimit(
     }
 
     if (!data) {
-      loginAttempts.delete(key);
-      return { allowed: true, retryAfterSec: 0 };
+      return isLoginRateLimited(key, maxAttempts);
     }
 
     const now = Date.now();
@@ -236,37 +235,81 @@ export async function recordPersistentFailedAttempt(
   if (!client) return local;
 
   try {
-    const now = Date.now();
-    const { data, error } = await client
-      .from('auth_rate_limits')
-      .select('attempts, locked_until, updated_at')
-      .eq('key', key)
-      .limit(1)
-      .maybeSingle();
+    const MAX_CAS_ATTEMPTS = 3;
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const now = Date.now();
+      const { data, error } = await client
+        .from('auth_rate_limits')
+        .select('attempts, locked_until, updated_at')
+        .eq('key', key)
+        .limit(1)
+        .maybeSingle();
 
-    if (error) return local;
+      if (error) return local;
 
-    const existingLockedUntil = data?.locked_until ? new Date(data.locked_until).getTime() : 0;
-    const isWindowActive = existingLockedUntil > now;
-    const prevAttempts = isWindowActive ? Number(data?.attempts || 0) : 0;
-    const nextAttempts = Math.max(local.locked ? maxAttempts : 1, prevAttempts + 1);
-    const nextResetAt = isWindowActive ? existingLockedUntil : now + lockoutMs;
-    const locked = nextAttempts >= maxAttempts;
+      if (!data) {
+        const nextAttempts = Math.max(local.locked ? maxAttempts : 1, 1);
+        const nextResetAt = now + lockoutMs;
+        const locked = nextAttempts >= maxAttempts;
 
-    loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
+        const { error: insertErr } = await client.from('auth_rate_limits').insert({
+          key,
+          attempts: nextAttempts,
+          locked_until: new Date(nextResetAt).toISOString(),
+          updated_at: new Date(now).toISOString(),
+        });
 
-    await client.from('auth_rate_limits').upsert({
-      key,
-      attempts: nextAttempts,
-      locked_until: new Date(locked ? now + lockoutMs : nextResetAt).toISOString(),
-      updated_at: new Date(now).toISOString(),
-    });
+        if (!insertErr) {
+          loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
+          return {
+            locked,
+            attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
+            retryAfterSec: locked ? Math.ceil(lockoutMs / 1000) : 0,
+          };
+        }
 
-    return {
-      locked,
-      attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
-      retryAfterSec: locked ? Math.ceil(lockoutMs / 1000) : 0,
-    };
+        if (insertErr.code === '23505') {
+          continue;
+        }
+        return local;
+      }
+
+      const existingLockedUntil = data.locked_until ? new Date(data.locked_until).getTime() : 0;
+      const isWindowActive = existingLockedUntil > now;
+      const prevAttempts = isWindowActive ? Number(data.attempts || 0) : 0;
+      const nextAttempts = isWindowActive
+        ? Math.max(local.locked ? maxAttempts : 1, prevAttempts + 1)
+        : 1;
+      const locked = nextAttempts >= maxAttempts;
+      const nextResetAt =
+        isWindowActive && !(locked && prevAttempts < maxAttempts)
+          ? existingLockedUntil
+          : now + lockoutMs;
+
+      const { data: casRows, error: casErr } = await client
+        .from('auth_rate_limits')
+        .update({
+          attempts: nextAttempts,
+          locked_until: new Date(nextResetAt).toISOString(),
+          updated_at: new Date(now).toISOString(),
+        })
+        .eq('key', key)
+        .eq('attempts', data.attempts)
+        .select('key');
+
+      if (casErr) return local;
+
+      if (Array.isArray(casRows) && casRows.length > 0) {
+        loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
+        return {
+          locked,
+          attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
+          retryAfterSec: locked ? Math.max(1, Math.ceil((nextResetAt - now) / 1000)) : 0,
+        };
+      }
+    }
+
+    return local;
   } catch {
     return local;
   }
@@ -334,6 +377,13 @@ export async function consumeSingleUseTokenPersistent(
 
   const key = `upload_jti:${jti}`;
   try {
+    // Best-effort prune of expired single-use JTI rows so auth_rate_limits stays compact
+    await client
+      .from('auth_rate_limits')
+      .delete()
+      .like('key', 'upload_jti:%')
+      .lt('locked_until', new Date().toISOString());
+
     const { error } = await client.from('auth_rate_limits').insert({
       key,
       attempts: 1,
@@ -686,7 +736,7 @@ export async function verifyActiveAdminSession(req: NextRequest): Promise<Sessio
   try {
     const { data, error } = await client
       .from('admin_credentials')
-      .select('id, updated_at, active_session_id')
+      .select('id, active_session_id')
       .eq('id', payload.id)
       .limit(1)
       .maybeSingle();

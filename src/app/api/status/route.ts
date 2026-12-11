@@ -6,7 +6,8 @@ import { loadMultiDriveState } from '@/lib/serverDrive';
 export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  const isAdmin = Boolean(await verifyActiveAdminSession(req));
+  const adminSession = await verifyActiveAdminSession(req);
+  const isAdmin = Boolean(adminSession);
 
   const creds = getSupabaseCredentials();
   const envMultiDrive = await loadMultiDriveState(null);
@@ -71,8 +72,11 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  const multiState = await loadMultiDriveState(client);
-  const hasAnyTableError = Object.values(tablesStatus).some((t) => !t.exists);
+  const multiState = await loadMultiDriveState(client, adminSession?.id);
+  const optionalTables = new Set<string>(['lab_manuals']);
+  const hasAnyTableError = Object.entries(tablesStatus).some(
+    ([tbl, info]) => !optionalTables.has(tbl) && !info.exists
+  );
 
   return NextResponse.json({
     success: !hasAnyTableError,

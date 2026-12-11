@@ -30,7 +30,7 @@ export function extractGoogleDriveFileId(rawUrl?: string | null): string | null 
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
   const trimmed = rawUrl.trim();
 
-  const gdriveMatch = trimmed.match(/^gdrive:\/\/([a-zA-Z0-9_-]+)/);
+  const gdriveMatch = trimmed.match(/^gdrive:\/\/([a-zA-Z0-9_-]{10,})/);
   if (gdriveMatch?.[1]) return gdriveMatch[1];
 
   try {
@@ -43,11 +43,11 @@ export function extractGoogleDriveFileId(rawUrl?: string | null): string | null 
       host === 'lh3.googleusercontent.com';
     if (!isDriveHost) return null;
 
-    const fileDMatch = parsed.pathname.match(/(?:\/file)?\/d\/([a-zA-Z0-9_-]+)/);
+    const fileDMatch = parsed.pathname.match(/(?:\/file)?\/d\/([a-zA-Z0-9_-]{10,})/);
     if (fileDMatch?.[1]) return fileDMatch[1];
 
     const idParam = parsed.searchParams.get('id');
-    if (idParam && /^[a-zA-Z0-9_-]+$/.test(idParam)) return idParam;
+    if (idParam && /^[a-zA-Z0-9_-]{10,}$/.test(idParam)) return idParam;
   } catch {
     return null;
   }
@@ -141,7 +141,7 @@ async function queryAdminDriveRow(
   }
 
   // Fallback when admin_credentials row uses a custom ID
-  return client.from('admin_credentials').select(columns).limit(1).maybeSingle();
+  return client.from('admin_credentials').select(columns).order('id', { ascending: true }).limit(1).maybeSingle();
 }
 
 /**

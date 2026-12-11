@@ -47,6 +47,7 @@ async function resolveTargetAdminRow(
   const fallback = await client
     .from('admin_credentials')
     .select('id, material_counts')
+    .order('id', { ascending: true })
     .limit(1)
     .maybeSingle();
 
@@ -187,6 +188,7 @@ export async function recomputeAndSaveMaterialCounts(
 
   let columnMissing = false;
   let savedToColumn = false;
+  let saveErrorMsg: string | undefined;
   try {
     const { data: updateRows, error: saveErr } = await client
       .from('admin_credentials')
@@ -197,18 +199,23 @@ export async function recomputeAndSaveMaterialCounts(
       const msg = String(saveErr.message || '').toLowerCase();
       if (msg.includes('material_counts') || saveErr.code === '42703' || saveErr.code === 'PGRST204') {
         columnMissing = true;
+      } else {
+        saveErrorMsg = saveErr.message;
+        console.error('[serverCounters] Failed to persist material_counts:', saveErr.message);
       }
     } else if (Array.isArray(updateRows) && updateRows.length > 0) {
       savedToColumn = true;
     }
-  } catch {
+  } catch (err) {
     columnMissing = true;
+    console.warn('[serverCounters] material_counts column unavailable:', err);
   }
 
   return {
     snapshot,
     columnMissing,
     savedToColumn,
+    ...(saveErrorMsg ? { error: saveErrorMsg } : {}),
   };
 }
 

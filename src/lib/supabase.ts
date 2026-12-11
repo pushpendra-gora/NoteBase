@@ -169,3 +169,46 @@ export async function fetchAllRowsPaginated<T = any>(
 
   return { data: results, error: null };
 }
+
+/**
+ * Escapes SQL LIKE/ILIKE wildcards (`\`, `%`, `_`) so user or Drive ID inputs
+ * are matched literally rather than acting as pattern wildcards.
+ */
+export function escapeIlikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (char) => `\\${char}`);
+}
+
+/**
+ * Updates rows matching a potentially large list of IDs in fixed-size chunks
+ * to avoid PostgREST URL length limits (414 URI Too Long) on `.in('id', ids)`.
+ */
+export async function updateRowsByIdsChunked<T = Record<string, unknown>>(
+  client: any,
+  table: string,
+  ids: string[],
+  payload: Record<string, unknown>,
+  chunkSize = 150
+): Promise<{ updatedCount: number; error: any }> {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return { updatedCount: 0, error: null };
+  }
+
+  const safeChunkSize = Math.max(1, Math.min(500, Math.floor(chunkSize)));
+  let updatedCount = 0;
+
+  for (let i = 0; i < ids.length; i += safeChunkSize) {
+    const chunk = ids.slice(i, i + safeChunkSize);
+    const { data, error } = await client
+      .from(table)
+      .update(payload)
+      .in('id', chunk)
+      .select('id');
+
+    if (error) {
+      return { updatedCount, error };
+    }
+    updatedCount += Array.isArray(data) ? data.length : chunk.length;
+  }
+
+  return { updatedCount, error: null };
+}

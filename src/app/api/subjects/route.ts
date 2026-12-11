@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
+import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient, updateRowsByIdsChunked } from '@/lib/supabase';
 import {
   safeReadJsonBody,
   verifyActiveAdminSession,
@@ -28,9 +28,8 @@ function isMissingColumnError(err: any, columnName: string): boolean {
   const code = String(err.code || '').toUpperCase();
   const msg = String(err.message || err.details || err.hint || '').toLowerCase();
   return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    (msg.includes(columnName.toLowerCase()) && (msg.includes('column') || msg.includes('schema cache')))
+    msg.includes(columnName.toLowerCase()) &&
+    (code === '42703' || code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache'))
   );
 }
 
@@ -87,7 +86,8 @@ export async function GET(req: NextRequest) {
             ? 'id, title, code, year, branch, semester, category, unit_snippets, pyq_snippets, created_at'
             : 'id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at'
         )
-        .order('created_at', { ascending: true });
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true });
 
       if (year && year !== 'All') query = query.eq('year', year);
       if (branch && branch !== 'All') {
@@ -395,20 +395,56 @@ export async function PATCH(req: NextRequest) {
     let prevLectureIds: string[] = [];
     if (oldTitle !== newTitle) {
       const [nSnap, pSnap, lmSnap, lSnap] = await Promise.all([
-        client.from('notes').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
-        client.from('pyqs').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
-        client.from('lab_manuals').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
-        client.from('lectures').select('id').eq('year', year).in('branch', branchAliases).eq('semester', semester).eq('subject', oldTitle),
+        fetchAllRowsPaginated<{ id: string }>(() =>
+          client
+            .from('notes')
+            .select('id')
+            .eq('year', year)
+            .in('branch', branchAliases)
+            .eq('semester', semester)
+            .eq('subject', oldTitle)
+            .order('id', { ascending: true })
+        ),
+        fetchAllRowsPaginated<{ id: string }>(() =>
+          client
+            .from('pyqs')
+            .select('id')
+            .eq('year', year)
+            .in('branch', branchAliases)
+            .eq('semester', semester)
+            .eq('subject', oldTitle)
+            .order('id', { ascending: true })
+        ),
+        fetchAllRowsPaginated<{ id: string }>(() =>
+          client
+            .from('lab_manuals')
+            .select('id')
+            .eq('year', year)
+            .in('branch', branchAliases)
+            .eq('semester', semester)
+            .eq('subject', oldTitle)
+            .order('id', { ascending: true })
+        ),
+        fetchAllRowsPaginated<{ id: string }>(() =>
+          client
+            .from('lectures')
+            .select('id')
+            .eq('year', year)
+            .in('branch', branchAliases)
+            .eq('semester', semester)
+            .eq('subject', oldTitle)
+            .order('id', { ascending: true })
+        ),
       ]);
       const lmFatalErr = lmSnap.error && !isMissingOptionalTable(lmSnap.error) ? lmSnap.error : null;
       if (nSnap.error || pSnap.error || lmFatalErr || lSnap.error) {
         console.error('Subjects PATCH snapshot error:', nSnap.error || pSnap.error || lmFatalErr || lSnap.error);
         return NextResponse.json({ success: false, error: 'Failed to verify linked materials before rename.' }, { status: 500 });
       }
-      prevNoteIds = (nSnap.data || []).map((r: any) => r.id).filter(Boolean);
-      prevPyqIds = (pSnap.data || []).map((r: any) => r.id).filter(Boolean);
-      prevLabManualIds = lmSnap.error ? [] : (lmSnap.data || []).map((r: any) => r.id).filter(Boolean);
-      prevLectureIds = (lSnap.data || []).map((r: any) => r.id).filter(Boolean);
+      prevNoteIds = (nSnap.data || []).map((r) => r.id).filter(Boolean);
+      prevPyqIds = (pSnap.data || []).map((r) => r.id).filter(Boolean);
+      prevLabManualIds = lmSnap.error ? [] : (lmSnap.data || []).map((r) => r.id).filter(Boolean);
+      prevLectureIds = (lSnap.data || []).map((r) => r.id).filter(Boolean);
     }
 
     const updatePayload: { title: string; code: string; category?: 'Subject' | 'Lab' } = {
@@ -454,22 +490,22 @@ export async function PATCH(req: NextRequest) {
     if (oldTitle !== newTitle) {
       const [nUpd, pUpd, lmUpd, lUpd] = await Promise.all([
         prevNoteIds.length > 0
-          ? client.from('notes').update({ subject: newTitle }).in('id', prevNoteIds)
-          : Promise.resolve({ error: null }),
+          ? updateRowsByIdsChunked(client, 'notes', prevNoteIds, { subject: newTitle })
+          : Promise.resolve({ updatedCount: 0, error: null }),
         prevPyqIds.length > 0
-          ? client.from('pyqs').update({ subject: newTitle }).in('id', prevPyqIds)
-          : Promise.resolve({ error: null }),
+          ? updateRowsByIdsChunked(client, 'pyqs', prevPyqIds, { subject: newTitle })
+          : Promise.resolve({ updatedCount: 0, error: null }),
         prevLabManualIds.length > 0
-          ? client.from('lab_manuals').update({ subject: newTitle }).in('id', prevLabManualIds)
-          : Promise.resolve({ error: null }),
+          ? updateRowsByIdsChunked(client, 'lab_manuals', prevLabManualIds, { subject: newTitle })
+          : Promise.resolve({ updatedCount: 0, error: null }),
         prevLectureIds.length > 0
-          ? client.from('lectures').update({ subject: newTitle }).in('id', prevLectureIds)
-          : Promise.resolve({ error: null }),
+          ? updateRowsByIdsChunked(client, 'lectures', prevLectureIds, { subject: newTitle })
+          : Promise.resolve({ updatedCount: 0, error: null }),
       ]);
       const cascadeErr = nUpd.error || pUpd.error || lmUpd.error || lUpd.error;
       if (cascadeErr) {
         console.error('Subjects PATCH cascade error:', cascadeErr);
-        // Roll back subject row AND any material tables that succeeded before partial failure
+        // Roll back subject row AND any material tables (including partial chunks)
         await Promise.all([
           client
             .from('subjects')
@@ -479,18 +515,18 @@ export async function PATCH(req: NextRequest) {
               ...(newCategory && existingSubj.category ? { category: existingSubj.category } : {}),
             })
             .eq('id', existingSubj.id),
-          !nUpd.error && prevNoteIds.length > 0
-            ? client.from('notes').update({ subject: oldTitle }).in('id', prevNoteIds)
-            : Promise.resolve(),
-          !pUpd.error && prevPyqIds.length > 0
-            ? client.from('pyqs').update({ subject: oldTitle }).in('id', prevPyqIds)
-            : Promise.resolve(),
-          !lmUpd.error && prevLabManualIds.length > 0
-            ? client.from('lab_manuals').update({ subject: oldTitle }).in('id', prevLabManualIds)
-            : Promise.resolve(),
-          !lUpd.error && prevLectureIds.length > 0
-            ? client.from('lectures').update({ subject: oldTitle }).in('id', prevLectureIds)
-            : Promise.resolve(),
+          prevNoteIds.length > 0
+            ? updateRowsByIdsChunked(client, 'notes', prevNoteIds, { subject: oldTitle })
+            : Promise.resolve({ updatedCount: 0, error: null }),
+          prevPyqIds.length > 0
+            ? updateRowsByIdsChunked(client, 'pyqs', prevPyqIds, { subject: oldTitle })
+            : Promise.resolve({ updatedCount: 0, error: null }),
+          prevLabManualIds.length > 0
+            ? updateRowsByIdsChunked(client, 'lab_manuals', prevLabManualIds, { subject: oldTitle })
+            : Promise.resolve({ updatedCount: 0, error: null }),
+          prevLectureIds.length > 0
+            ? updateRowsByIdsChunked(client, 'lectures', prevLectureIds, { subject: oldTitle })
+            : Promise.resolve({ updatedCount: 0, error: null }),
         ]);
         return NextResponse.json({ success: false, error: 'Failed to rename linked materials.' }, { status: 500 });
       }

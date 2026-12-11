@@ -20,8 +20,8 @@ create table if not exists public.notes (
   semester text not null,
   subject text not null,
   code text default 'DOC101',
-  pages integer default 20,
-  size text default '3.5 MB',
+  pages integer default 0,
+  size text default '',
   owner text default 'Department Faculty',
   file_url text,           -- Google Drive public shareable link
   file_path text,          -- Google Drive file ID
@@ -32,8 +32,8 @@ create table if not exists public.notes (
 alter table public.notes add column if not exists file_url text;
 alter table public.notes add column if not exists file_path text;
 alter table public.notes add column if not exists code text default 'DOC101';
-alter table public.notes add column if not exists pages integer default 20;
-alter table public.notes add column if not exists size text default '3.5 MB';
+alter table public.notes add column if not exists pages integer default 0;
+alter table public.notes add column if not exists size text default '';
 alter table public.notes add column if not exists owner text default 'Department Faculty';
 
 create index if not exists idx_notes_lookup on public.notes(year, branch, semester, subject);
@@ -48,8 +48,8 @@ create table if not exists public.pyqs (
   semester text not null,
   subject text not null,
   code text default 'PYQ101',
-  pages integer default 20,
-  size text default '3.5 MB',
+  pages integer default 0,
+  size text default '',
   owner text default 'Department Faculty',
   file_url text,           -- Google Drive public shareable link
   file_path text,          -- Google Drive file ID
@@ -59,8 +59,8 @@ create table if not exists public.pyqs (
 alter table public.pyqs add column if not exists file_url text;
 alter table public.pyqs add column if not exists file_path text;
 alter table public.pyqs add column if not exists code text default 'PYQ101';
-alter table public.pyqs add column if not exists pages integer default 20;
-alter table public.pyqs add column if not exists size text default '3.5 MB';
+alter table public.pyqs add column if not exists pages integer default 0;
+alter table public.pyqs add column if not exists size text default '';
 alter table public.pyqs add column if not exists owner text default 'Department Faculty';
 
 create index if not exists idx_pyqs_lookup on public.pyqs(year, branch, semester, subject);
@@ -75,8 +75,8 @@ create table if not exists public.lab_manuals (
   semester text not null,
   subject text not null,
   code text default 'LAB101',
-  pages integer default 20,
-  size text default '3.5 MB',
+  pages integer default 0,
+  size text default '',
   owner text default 'Department Faculty',
   file_url text,           -- Google Drive public shareable link
   file_path text,          -- Google Drive file ID
@@ -86,8 +86,8 @@ create table if not exists public.lab_manuals (
 alter table public.lab_manuals add column if not exists file_url text;
 alter table public.lab_manuals add column if not exists file_path text;
 alter table public.lab_manuals add column if not exists code text default 'LAB101';
-alter table public.lab_manuals add column if not exists pages integer default 20;
-alter table public.lab_manuals add column if not exists size text default '3.5 MB';
+alter table public.lab_manuals add column if not exists pages integer default 0;
+alter table public.lab_manuals add column if not exists size text default '';
 alter table public.lab_manuals add column if not exists owner text default 'Department Faculty';
 
 create index if not exists idx_lab_manuals_lookup on public.lab_manuals(year, branch, semester, subject);
@@ -103,8 +103,8 @@ create table if not exists public.documents (
   branch text not null,
   semester text not null,
   type text not null default 'Notes',
-  pages integer default 20,
-  size text default '3.5 MB',
+  pages integer default 0,
+  size text default '',
   owner text default 'Department Faculty',
   file_url text,
   file_path text,
@@ -113,6 +113,10 @@ create table if not exists public.documents (
 
 alter table public.documents add column if not exists file_url text;
 alter table public.documents add column if not exists file_path text;
+alter table public.documents add column if not exists code text default 'DOC101';
+alter table public.documents add column if not exists pages integer default 0;
+alter table public.documents add column if not exists size text default '';
+alter table public.documents add column if not exists owner text default 'Department Faculty';
 
 
 -- 2. SUBJECTS TABLE (Dynamic subjects managed by Admin & Coordinators)
@@ -154,6 +158,7 @@ create table if not exists public.lectures (
 alter table public.lectures add column if not exists faculty text default 'Department Faculty';
 alter table public.lectures add column if not exists link text;
 alter table public.lectures add column if not exists video_file_url text;
+alter table public.lectures add column if not exists date text default current_date::text;
 
 create index if not exists idx_lectures_lookup on public.lectures(year, branch, semester, subject);
 
@@ -192,6 +197,7 @@ alter table public.admin_credentials add column if not exists active_drive_id te
 alter table public.admin_credentials add column if not exists gdrive_drives jsonb default '[]'::jsonb;
 alter table public.admin_credentials add column if not exists material_counts jsonb;
 alter table public.admin_credentials add column if not exists active_session_id text;
+alter table public.admin_credentials add column if not exists updated_at timestamp with time zone default timezone('utc'::text, now()) not null;
 
 -- Note: Initial Admin credentials must be seeded via `ADMIN_DEFAULT_PASSWORD` env var on first boot
 -- or inserted manually below using a freshly generated scrypt/password hash. Never commit default passwords!
@@ -325,6 +331,9 @@ drop policy if exists "Public read for pyqs" on public.pyqs;
 
 drop policy if exists "Allow all for lab_manuals" on public.lab_manuals;
 drop policy if exists "Allow public read for lab_manuals" on public.lab_manuals;
+drop policy if exists "Allow insert for lab_manuals" on public.lab_manuals;
+drop policy if exists "Allow update for lab_manuals" on public.lab_manuals;
+drop policy if exists "Allow delete for lab_manuals" on public.lab_manuals;
 drop policy if exists "Public read for lab_manuals" on public.lab_manuals;
 
 drop policy if exists "Allow all for documents" on public.documents;
@@ -363,13 +372,38 @@ drop policy if exists "Allow delete for admin_credentials" on public.admin_crede
 drop policy if exists "Deny anon for admin_credentials" on public.admin_credentials;
 
 drop policy if exists "Allow all for coordinator_issues" on public.coordinator_issues;
+drop policy if exists "Allow select for coordinator_issues" on public.coordinator_issues;
+drop policy if exists "Allow insert for coordinator_issues" on public.coordinator_issues;
+drop policy if exists "Allow update for coordinator_issues" on public.coordinator_issues;
+drop policy if exists "Allow delete for coordinator_issues" on public.coordinator_issues;
 drop policy if exists "Deny anon for coordinator_issues" on public.coordinator_issues;
+
 drop policy if exists "Allow all for student_issues" on public.student_issues;
+drop policy if exists "Allow select for student_issues" on public.student_issues;
+drop policy if exists "Allow insert for student_issues" on public.student_issues;
+drop policy if exists "Allow update for student_issues" on public.student_issues;
+drop policy if exists "Allow delete for student_issues" on public.student_issues;
 drop policy if exists "Deny anon for student_issues" on public.student_issues;
+
 drop policy if exists "Allow all for coordinator_login_logs" on public.coordinator_login_logs;
+drop policy if exists "Allow select for coordinator_login_logs" on public.coordinator_login_logs;
+drop policy if exists "Allow insert for coordinator_login_logs" on public.coordinator_login_logs;
+drop policy if exists "Allow update for coordinator_login_logs" on public.coordinator_login_logs;
+drop policy if exists "Allow delete for coordinator_login_logs" on public.coordinator_login_logs;
 drop policy if exists "Deny anon for coordinator_login_logs" on public.coordinator_login_logs;
+
 drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
+drop policy if exists "Allow select for coordinator_messages" on public.coordinator_messages;
+drop policy if exists "Allow insert for coordinator_messages" on public.coordinator_messages;
+drop policy if exists "Allow update for coordinator_messages" on public.coordinator_messages;
+drop policy if exists "Allow delete for coordinator_messages" on public.coordinator_messages;
 drop policy if exists "Deny anon for coordinator_messages" on public.coordinator_messages;
+
+drop policy if exists "Allow all for auth_rate_limits" on public.auth_rate_limits;
+drop policy if exists "Allow select for auth_rate_limits" on public.auth_rate_limits;
+drop policy if exists "Allow insert for auth_rate_limits" on public.auth_rate_limits;
+drop policy if exists "Allow update for auth_rate_limits" on public.auth_rate_limits;
+drop policy if exists "Allow delete for auth_rate_limits" on public.auth_rate_limits;
 drop policy if exists "Deny anon for auth_rate_limits" on public.auth_rate_limits;
 
 -- 6A. Strictly deny all access to staff, credential, audit, issue, and rate-limit tables for anon/authenticated

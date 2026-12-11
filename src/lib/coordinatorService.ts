@@ -110,3 +110,58 @@ export function getBranchFilterAliases(selectedBranch: string): string[] {
   }
   return Array.from(results);
 }
+
+export type CombinationSyncScope = 'subjects' | 'documents' | 'lectures' | 'issues' | 'messages' | 'all';
+
+const COMBO_SYNC_CHANNEL = 'notebase_combo_sync';
+
+/**
+ * Notifies open browser tabs (Admin <-> Coordinator / Co-Coordinators) that shared
+ * data for a (year, branch) combination changed so they can refresh immediately.
+ */
+export function broadcastCombinationSync(
+  year: string,
+  branch: string,
+  scope: CombinationSyncScope = 'all'
+) {
+  if (typeof window === 'undefined' || !year || !branch) return;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(COMBO_SYNC_CHANNEL);
+      ch.postMessage({ year, branch, scope, ts: Date.now() });
+      ch.close();
+    }
+  } catch {
+    // Ignore when BroadcastChannel is restricted
+  }
+}
+
+/**
+ * Subscribes to cross-tab combination sync events for a specific (year, branch).
+ */
+export function subscribeCombinationSync(
+  year: string,
+  branch: string,
+  onSync: (scope: CombinationSyncScope) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') {
+    return () => {};
+  }
+  try {
+    const ch = new BroadcastChannel(COMBO_SYNC_CHANNEL);
+    ch.onmessage = (event: MessageEvent) => {
+      const data = event?.data;
+      if (!data || typeof data.year !== 'string' || typeof data.branch !== 'string') return;
+      if (data.year === year && isBranchMatch(data.branch, branch)) {
+        onSync((data.scope as CombinationSyncScope) || 'all');
+      }
+    };
+    return () => {
+      try {
+        ch.close();
+      } catch {}
+    };
+  } catch {
+    return () => {};
+  }
+}

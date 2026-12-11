@@ -223,12 +223,13 @@ export async function POST(req: NextRequest) {
         ADMIN_SESSION_TTL_SECONDS
       );
 
-      const { error: sessErr } = await client
+      const { data: updatedSessRows, error: sessErr } = await client
         .from('admin_credentials')
         .update({ active_session_id: newSessionJti })
-        .eq('id', creds.id);
-      if (sessErr) {
-        console.error('Admin session persistence error:', sessErr.message);
+        .eq('id', creds.id)
+        .select('id');
+      if (sessErr || !updatedSessRows || updatedSessRows.length === 0) {
+        console.error('Admin session persistence error:', sessErr?.message || 'Admin row not found');
         return NextResponse.json({ success: false, error: 'Failed to establish session.' }, { status: 500 });
       }
 

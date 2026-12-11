@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import { safeReadJsonBody, verifyActiveAdminSession } from '@/lib/serverAuth';
@@ -13,10 +14,8 @@ function isMissingMultiDriveColumnError(error: any): boolean {
   const msg = String(error?.message || '').toLowerCase();
   const code = String(error?.code || '');
   return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    msg.includes('active_drive_id') ||
-    msg.includes('gdrive_drives')
+    (msg.includes('active_drive_id') || msg.includes('gdrive_drives')) &&
+    (code === '42703' || code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache'))
   );
 }
 
@@ -177,7 +176,7 @@ export async function POST(req: NextRequest) {
           folderId: d.folderId || null,
         }));
 
-      const newId = `custom_${Date.now()}`;
+      const newId = `custom_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
       const nextDbDrives = [
         ...existingDbDrives,
         {

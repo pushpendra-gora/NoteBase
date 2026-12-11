@@ -60,7 +60,8 @@ export async function GET(req: NextRequest) {
       let query = client
         .from('coordinator_issues')
         .select('id, coordinator_id, coordinator_name, year, branch, subject, description, status, admin_reply, created_at, updated_at')
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false });
 
       if (statusFilter === 'Open' || statusFilter === 'Resolved') {
         query = query.eq('status', statusFilter);
@@ -329,6 +330,23 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (!updatedRows || updatedRows.length === 0) {
+      if (isStatusTransition && adminReply !== undefined) {
+        const { data: replyRows, error: replyErr } = await client
+          .from('coordinator_issues')
+          .update({
+            admin_reply: adminReply,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', id)
+          .select();
+        if (replyErr) {
+          console.error('Issues PATCH concurrent reply error:', replyErr);
+          return NextResponse.json({ success: false, error: 'Failed to update issue reply.' }, { status: 500 });
+        }
+        if (replyRows && replyRows.length > 0) {
+          return NextResponse.json({ success: true, issue: replyRows[0] });
+        }
+      }
       const { data: currentRow } = await client
         .from('coordinator_issues')
         .select('*')

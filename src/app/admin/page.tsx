@@ -88,7 +88,12 @@ import {
   isSupabaseConfigured
 } from '../../lib/supabase';
 import { copyToClipboard } from '../../lib/clipboard';
-import { getStoredCoordinators, saveStoredCoordinators, isBranchMatch } from '../../lib/coordinatorService';
+import {
+  getStoredCoordinators,
+  saveStoredCoordinators,
+  isBranchMatch,
+  broadcastCombinationSync,
+} from '../../lib/coordinatorService';
 import {
   isGoogleDriveConfigured,
   uploadPdfToGoogleDrive,
@@ -672,6 +677,7 @@ export default function AdminPage() {
         setCoordinatorMessages((prev) => [data.message, ...prev]);
         setTalkMessageText('');
         setCoordinatorMessagesTableMissing(false);
+        broadcastCombinationSync(talkTargetYear, talkTargetBranch, 'messages');
         showToast(`✅ Message sent to ${talkTargetYear} • ${talkTargetBranch}!`, 'success');
       } else {
         setCoordinatorMessagesTableMissing(Boolean(data?.tableMissing));
@@ -1955,6 +1961,7 @@ export default function AdminPage() {
       setNewAdminSubjectCode('');
       setNewAdminSubjectCategory('Subject');
       setAdminSubjectsVersion((v) => v + 1);
+      broadcastCombinationSync(subjYear, subjBranch, 'subjects');
       showToast(
         `✅ ${newAdminSubjectCategory} "${cleanTitle}" added for ${subjYear} • ${subjBranch} (${subjSemester})!`,
         'success'
@@ -2035,6 +2042,7 @@ export default function AdminPage() {
       setEditingAdminSubject(null);
       setEditAdminSubjCategory('Subject');
       setAdminSubjectsVersion((v) => v + 1);
+      broadcastCombinationSync(subjYear, subjBranch, 'subjects');
       showToast(`✅ ${editAdminSubjCategory} updated to "${newTitle}" in Supabase & Coordinator portals!`, 'success');
     } finally {
       setIsSavingAdminSubjectEdit(false);
@@ -2061,6 +2069,7 @@ export default function AdminPage() {
           setUploadSubject('');
         }
         setAdminSubjectsVersion((v) => v + 1);
+        broadcastCombinationSync(subjYear, subjBranch, 'subjects');
         showToast(`Subject "${title}" deleted.`, 'success');
       }
     });
@@ -2412,6 +2421,7 @@ export default function AdminPage() {
       setMaterials(prev => [newAdminMat, ...prev]);
       setRecentMaterials(prev => [newAdminMat, ...prev]);
       loadedResourcesRef.current.summary = false;
+      broadcastCombinationSync(uploadYear, uploadBranch, 'documents');
 
       showToast(`Material "${cleanTitle}" uploaded successfully for ${uploadYear}!`, 'success');
 
@@ -2694,19 +2704,6 @@ export default function AdminPage() {
     if (coordForm.password.trim() && coordForm.password.trim().length < 8) {
       setCoordModalError('Coordinator password must be at least 8 characters long.');
       showToast('Coordinator password must be at least 8 characters long.', 'error');
-      return;
-    }
-
-    // Check if another coordinator already exists for the same Year & Branch
-    const duplicateCoord = coordinators.find((c) => {
-      if (editingCoord && c.id === editingCoord.id) return false;
-      return c.year === coordForm.year && isBranchMatch(c.branch, coordForm.branch);
-    });
-
-    if (duplicateCoord) {
-      const msg = `Coordinator "${duplicateCoord.name}" is already registered for ${coordForm.year} • ${coordForm.branch}! Only 1 coordinator is allowed per Year & Branch.`;
-      setCoordModalError(msg);
-      showToast(`⚠️ ${msg}`, 'error');
       return;
     }
 
@@ -4706,7 +4703,9 @@ export default function AdminPage() {
                 </div>
                 <div>
                   <h2 className="text-lg font-bold text-slate-900">Coordinators Directory</h2>
-                  <p className="text-xs text-slate-400">Total {coordinators.length} registered coordinators across departments</p>
+                  <p className="text-xs text-slate-400">
+                    Total {coordinators.length} registered coordinators • Multiple coordinators can share the same Year &amp; Branch with synchronized data
+                  </p>
                 </div>
               </div>
               <div className="flex items-center gap-2">
@@ -7600,7 +7599,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   </button>
                 </div>
                 <p className="text-[10px] text-slate-400 mt-1">
-                  Coordinator will enter this exact password when logging into the Coordinator portal.
+                  Coordinator will enter this exact password on the Coordinator portal. Assign a unique password if multiple coordinators share the same Year &amp; Branch.
                 </p>
               </div>
 

@@ -12,6 +12,8 @@ import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
+const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
+
 /**
  * GET /api/lectures
  * Public read for Students, Coordinators, and Admin.
@@ -117,11 +119,19 @@ export async function POST(req: NextRequest) {
     const year = typeof body.year === 'string' ? body.year.trim() : '';
     const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
     const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : new Date().toISOString().split('T')[0];
+    const faculty = typeof body.faculty === 'string' ? body.faculty.trim().slice(0, 120) : '';
     const rawLink = typeof body.link === 'string' ? body.link.trim() : '';
 
     if (!title || !subject || !semester || !year || !branch) {
       return NextResponse.json(
         { success: false, error: 'Title, Subject, Semester, Year, and Branch are required.' },
+        { status: 400 }
+      );
+    }
+
+    if (!ALLOWED_YEARS.has(year)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid academic year. Must be 1st Year, 2nd Year, 3rd Year, or 4th Year.' },
         { status: 400 }
       );
     }
@@ -193,6 +203,7 @@ export async function POST(req: NextRequest) {
       branch,
       link: safeLink,
       date,
+      ...(faculty ? { faculty } : {}),
       created_at: existingLec?.created_at || new Date().toISOString(),
     });
 
@@ -297,7 +308,18 @@ export async function PATCH(req: NextRequest) {
     const updatePayload: Record<string, any> = { title };
     if (rawLink !== undefined) updatePayload.link = safeLink;
 
-    const { data: updatedRows, error } = await client.from('lectures').update(updatePayload).eq('id', id).select('id');
+    let updateQuery = client.from('lectures').update(updatePayload).eq('id', id);
+    if (!adminSession && coordSession) {
+      const coordBranchAliases = getBranchFilterAliases(coordSession.branch || '');
+      updateQuery = updateQuery.eq('year', coordSession.year);
+      if (coordBranchAliases.length === 1) {
+        updateQuery = updateQuery.eq('branch', coordBranchAliases[0]);
+      } else if (coordBranchAliases.length > 1) {
+        updateQuery = updateQuery.in('branch', coordBranchAliases);
+      }
+    }
+
+    const { data: updatedRows, error } = await updateQuery.select('id');
     if (error) {
       console.error('Lectures PATCH error:', error);
       return NextResponse.json({ success: false, error: 'Failed to update lecture.' }, { status: 500 });

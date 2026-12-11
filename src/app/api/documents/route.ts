@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
+import { escapeIlikePattern, fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
 import {
   safeReadJsonBody,
   verifyActiveAdminSession,
@@ -21,6 +21,8 @@ const TRUSTED_DOCUMENT_HOSTS = new Set([
 ]);
 
 type DocTableName = 'notes' | 'pyqs' | 'lab_manuals';
+
+const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
 function isMissingOptionalTable(err: any): boolean {
   if (!err) return false;
@@ -302,12 +304,12 @@ export async function POST(req: NextRequest) {
     if (
       typeof title !== 'string' || !title.trim() ||
       typeof subject !== 'string' || !subject.trim() ||
-      typeof year !== 'string' || !year.trim() ||
+      typeof year !== 'string' || !ALLOWED_YEARS.has(year.trim()) ||
       typeof branch !== 'string' || !branch.trim() ||
       typeof semester !== 'string' || !semester.trim()
     ) {
       return NextResponse.json(
-        { success: false, error: 'Valid Title, Subject, Year, Branch, and Semester are required.' },
+        { success: false, error: 'Valid Title, Subject, Year (1st–4th Year), Branch, and Semester are required.' },
         { status: 400 }
       );
     }
@@ -457,23 +459,43 @@ export async function POST(req: NextRequest) {
         );
       }
       for (const candidateDriveId of candidateDriveIds) {
-        const [nDrive, pDrive, lmDrive] = await Promise.all([
-          client
-            .from('notes')
-            .select('id, year, branch, file_url, file_path')
-            .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
-          client
-            .from('pyqs')
-            .select('id, year, branch, file_url, file_path')
-            .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
-          client
-            .from('lab_manuals')
-            .select('id, year, branch, file_url, file_path')
-            .or(`file_url.ilike.%${candidateDriveId}%,file_path.ilike.%${candidateDriveId}%`),
+        const escapedDriveId = escapeIlikePattern(candidateDriveId);
+        const [nDrive, pDrive, lmDrive, lDrive] = await Promise.all([
+          fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
+            client
+              .from('notes')
+              .select('id, year, branch, file_url, file_path')
+              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
+            client
+              .from('pyqs')
+              .select('id, year, branch, file_url, file_path')
+              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
+            client
+              .from('lab_manuals')
+              .select('id, year, branch, file_url, file_path')
+              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated<{ id: string; year: string; branch: string; link: string | null }>(() =>
+            client
+              .from('lectures')
+              .select('id, year, branch, link')
+              .ilike('link', `%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
         ]);
         const lmDriveErr = lmDrive.error && !isMissingOptionalTable(lmDrive.error) ? lmDrive.error : null;
-        if (nDrive.error || pDrive.error || lmDriveErr) {
-          console.error('Documents POST Drive-ID uniqueness lookup error:', nDrive.error || pDrive.error || lmDriveErr);
+        if (nDrive.error || pDrive.error || lmDriveErr || lDrive.error) {
+          console.error(
+            'Documents POST Drive-ID uniqueness lookup error:',
+            nDrive.error || pDrive.error || lmDriveErr || lDrive.error
+          );
           return NextResponse.json(
             { success: false, error: 'Failed to verify Drive file ownership.' },
             { status: 500 }
@@ -484,14 +506,15 @@ export async function POST(req: NextRequest) {
           ...(pDrive.data || []),
           ...(lmDrive.error ? [] : lmDrive.data || []),
         ];
-        const otherBranchRef = combinedDriveRows.some((r: any) => {
-          const sameId = r.id === targetId;
-          if (sameId) return false;
-          const matchesTargetDrive =
-            extractGoogleDriveFileId(r.file_url) === candidateDriveId ||
-            extractGoogleDriveFileId(r.file_path) === candidateDriveId;
-          return matchesTargetDrive;
-        });
+        const otherBranchRef =
+          combinedDriveRows.some((r) => {
+            if (r.id === targetId) return false;
+            return (
+              extractGoogleDriveFileId(r.file_url) === candidateDriveId ||
+              extractGoogleDriveFileId(r.file_path) === candidateDriveId
+            );
+          }) ||
+          (lDrive.data || []).some((r) => extractGoogleDriveFileId(r.link) === candidateDriveId);
         if (otherBranchRef) {
           return NextResponse.json(
             { success: false, error: 'Forbidden. That Google Drive file is already linked to another document.' },
@@ -973,23 +996,36 @@ export async function DELETE(req: NextRequest) {
     if (canTrashDriveFile && fileRefToDelete) {
       const targetDriveId = extractGoogleDriveFileId(fileRefToDelete);
       if (targetDriveId) {
+        const escapedDriveId = escapeIlikePattern(targetDriveId);
         const [remNotes, remPyqs, remLabManuals, remLectures] = await Promise.all([
-          client
-            .from('notes')
-            .select('id, file_url, file_path')
-            .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
-          client
-            .from('pyqs')
-            .select('id, file_url, file_path')
-            .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
-          client
-            .from('lab_manuals')
-            .select('id, file_url, file_path')
-            .or(`file_url.ilike.%${targetDriveId}%,file_path.ilike.%${targetDriveId}%`),
-          client
-            .from('lectures')
-            .select('id, link')
-            .ilike('link', `%${targetDriveId}%`),
+          fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
+            client
+              .from('notes')
+              .select('id, file_url, file_path')
+              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
+            client
+              .from('pyqs')
+              .select('id, file_url, file_path')
+              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
+            client
+              .from('lab_manuals')
+              .select('id, file_url, file_path')
+              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated<{ id: string; link: string | null }>(() =>
+            client
+              .from('lectures')
+              .select('id, link')
+              .ilike('link', `%${escapedDriveId}%`)
+              .order('id', { ascending: true })
+          ),
         ]);
         const remLmErr =
           remLabManuals.error && !isMissingOptionalTable(remLabManuals.error) ? remLabManuals.error : null;
@@ -1007,12 +1043,12 @@ export async function DELETE(req: NextRequest) {
           ];
           const stillReferencedElsewhere =
             remainingDocRows.some(
-              (r: any) =>
+              (r) =>
                 extractGoogleDriveFileId(r.file_url) === targetDriveId ||
                 extractGoogleDriveFileId(r.file_path) === targetDriveId
             ) ||
             (remLectures.data || []).some(
-              (r: any) => extractGoogleDriveFileId(r.link) === targetDriveId
+              (r) => extractGoogleDriveFileId(r.link) === targetDriveId
             );
           if (stillReferencedElsewhere) {
             canTrashDriveFile = false;

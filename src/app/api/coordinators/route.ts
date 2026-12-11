@@ -5,6 +5,7 @@ import {
   isStrongPassword,
   safeReadJsonBody,
   verifyActiveAdminSession,
+  verifyPasswordAsync,
 } from '@/lib/serverAuth';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 import { isBranchMatch } from '@/lib/coordinatorService';
@@ -135,28 +136,32 @@ export async function POST(req: NextRequest) {
     const { data: sameYearCoords, error: sameYearErr } = await fetchAllRowsPaginated(() =>
       client
         .from('coordinators')
-        .select('id, name, branch, year')
+        .select('id, name, branch, year, password')
         .eq('year', cleanYear)
     );
     if (sameYearErr) {
-      console.error('Coordinators POST duplicate lookup error:', sameYearErr);
+      console.error('Coordinators POST lookup error:', sameYearErr);
       return NextResponse.json(
         { success: false, error: 'Failed to verify existing coordinators.' },
         { status: 500 }
       );
     }
 
-    const duplicateCoord = (sameYearCoords || []).find(
+    // Multiple coordinators are allowed per Year & Branch, but each must use a distinct login password
+    const sameComboCoords = (sameYearCoords || []).filter(
       (c: any) => c.id !== targetId && isBranchMatch(c.branch || '', cleanBranch)
     );
-    if (duplicateCoord) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `Coordinator "${duplicateCoord.name}" is already registered for ${cleanYear} • ${cleanBranch}. Only 1 coordinator is allowed per Year & Branch.`,
-        },
-        { status: 409 }
-      );
+    for (const peer of sameComboCoords) {
+      const storedPass = (peer.password || '').trim();
+      if (storedPass && (await verifyPasswordAsync(password, storedPass))) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Another coordinator ("${peer.name}") in ${cleanYear} • ${cleanBranch} already uses this password. Please assign a unique password for each coordinator.`,
+          },
+          { status: 409 }
+        );
+      }
     }
 
     const { data: existingCoord, error: existingErr } = await client
@@ -321,51 +326,59 @@ export async function PUT(req: NextRequest) {
       updatePayload.session_expires_at = null;
     }
 
-    if (updatePayload.year || updatePayload.branch) {
-      const { data: currentRow, error: currentErr } = await client
-        .from('coordinators')
-        .select('year, branch')
-        .eq('id', cleanId)
-        .limit(1)
-        .maybeSingle();
+    const hasNewPlaintextPassword = typeof password === 'string' && password.length > 0;
+    if (hasNewPlaintextPassword) {
+      let targetYear = updatePayload.year || '';
+      let targetBranch = updatePayload.branch || '';
 
-      if (currentErr) {
-        console.error('Coordinators PUT current lookup error:', currentErr);
-        return NextResponse.json(
-          { success: false, error: 'Failed to load existing coordinator details.' },
-          { status: 500 }
-        );
+      if (!targetYear || !targetBranch) {
+        const { data: currentRow, error: currentErr } = await client
+          .from('coordinators')
+          .select('year, branch')
+          .eq('id', cleanId)
+          .limit(1)
+          .maybeSingle();
+
+        if (currentErr) {
+          console.error('Coordinators PUT current lookup error:', currentErr);
+          return NextResponse.json(
+            { success: false, error: 'Failed to load existing coordinator details.' },
+            { status: 500 }
+          );
+        }
+        targetYear = targetYear || currentRow?.year || '';
+        targetBranch = targetBranch || currentRow?.branch || '';
       }
-
-      const targetYear = updatePayload.year || currentRow?.year || '';
-      const targetBranch = updatePayload.branch || currentRow?.branch || '';
 
       if (targetYear && targetBranch) {
         const { data: sameYearCoords, error: sameYearErr } = await fetchAllRowsPaginated(() =>
           client
             .from('coordinators')
-            .select('id, name, branch, year')
+            .select('id, name, branch, year, password')
             .eq('year', targetYear)
         );
         if (sameYearErr) {
-          console.error('Coordinators PUT duplicate check error:', sameYearErr);
+          console.error('Coordinators PUT password check error:', sameYearErr);
           return NextResponse.json(
-            { success: false, error: 'Failed to verify coordinator branch uniqueness.' },
+            { success: false, error: 'Failed to verify coordinator password uniqueness.' },
             { status: 500 }
           );
         }
 
-        const duplicateCoord = (sameYearCoords || []).find(
+        const sameComboPeers = (sameYearCoords || []).filter(
           (c: any) => c.id !== cleanId && isBranchMatch(c.branch || '', targetBranch)
         );
-        if (duplicateCoord) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: `Coordinator "${duplicateCoord.name}" is already registered for ${targetYear} • ${targetBranch}. Only 1 coordinator is allowed per Year & Branch.`,
-            },
-            { status: 409 }
-          );
+        for (const peer of sameComboPeers) {
+          const storedPass = (peer.password || '').trim();
+          if (storedPass && (await verifyPasswordAsync(password, storedPass))) {
+            return NextResponse.json(
+              {
+                success: false,
+                error: `Another coordinator ("${peer.name}") in ${targetYear} • ${targetBranch} already uses this password. Please assign a unique password for each coordinator.`,
+              },
+              { status: 409 }
+            );
+          }
         }
       }
     }

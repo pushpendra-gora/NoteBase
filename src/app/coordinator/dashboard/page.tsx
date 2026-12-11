@@ -78,7 +78,14 @@ import {
   deleteLectureFromSupabase,
   fetchLecturesFromSupabase
 } from '../../../lib/supabaseService';
-import { getStoredCoordinators, saveStoredCoordinators, isBranchMatch } from '../../../lib/coordinatorService';
+import {
+  getStoredCoordinators,
+  saveStoredCoordinators,
+  isBranchMatch,
+  broadcastCombinationSync,
+  subscribeCombinationSync,
+  CombinationSyncScope,
+} from '../../../lib/coordinatorService';
 import { 
   uploadUnifiedPdf, 
   isGoogleDriveConfigured, 
@@ -351,12 +358,14 @@ function DashboardContent() {
   const [isLoadingLabManuals, setIsLoadingLabManuals] = useState(false);
   const [isLoadingLectures, setIsLoadingLectures] = useState(false);
 
-  const fetchMyIssues = useCallback(async (force = false) => {
+  const fetchMyIssues = useCallback(async (force = false, silent = false) => {
     if (!force && loadedSectionsRef.current.issues) return;
     if (inFlightSectionsRef.current.has('issues')) return;
     inFlightSectionsRef.current.add('issues');
-    setIsLoadingIssues(true);
-    setIssuesError(null);
+    if (!silent) {
+      setIsLoadingIssues(true);
+      setIssuesError(null);
+    }
     try {
       const res = await fetch('/api/issues?portal=coordinator', { cache: 'no-store' });
       if (res.status === 401) {
@@ -367,14 +376,19 @@ function DashboardContent() {
       if (res.ok && data?.success && Array.isArray(data.issues)) {
         loadedSectionsRef.current.issues = true;
         setMyIssues(data.issues);
-      } else {
+        setIssuesError(null);
+      } else if (!silent) {
         setIssuesError(data?.error || 'Could not load issues.');
       }
     } catch {
-      setIssuesError('Unable to reach server to load issues.');
+      if (!silent) {
+        setIssuesError('Unable to reach server to load issues.');
+      }
     } finally {
       inFlightSectionsRef.current.delete('issues');
-      setIsLoadingIssues(false);
+      if (!silent) {
+        setIsLoadingIssues(false);
+      }
     }
   }, []);
 
@@ -410,6 +424,7 @@ function DashboardContent() {
         setMyIssues((prev) => [data.issue, ...prev]);
         setIssueSubject('');
         setIssueDescription('');
+        broadcastCombinationSync(yearParam, branchParam, 'issues');
         showToast('Issue sent to Admin and saved in database!');
       } else {
         setIssuesError(data?.error || 'Failed to submit issue.');
@@ -531,6 +546,7 @@ function DashboardContent() {
       if (res.ok && data?.success && data.message) {
         setAdminMessages((prev) => [data.message, ...prev]);
         setReplyToAdminText('');
+        broadcastCombinationSync(yearParam, branchParam, 'messages');
         showToast('✅ Message sent to Admin and saved in database!');
       } else {
         setAdminMessagesError(data?.error || 'Failed to send message.');
@@ -831,12 +847,12 @@ function DashboardContent() {
   const [files, setFiles] = useState<CoordinatorFile[]>([]);
 
   // 1. Lightweight Dashboard KPI counts only (0 full document/lecture/issue scans on login)
-  const syncDashboardCounts = useCallback(async (force = false) => {
+  const syncDashboardCounts = useCallback(async (force = false, silent = false) => {
     if (!authChecked || !verifiedSession) return;
     if (!force && loadedSectionsRef.current.counts) return;
     if (inFlightSectionsRef.current.has('counts')) return;
     inFlightSectionsRef.current.add('counts');
-    setIsLoadingCounts(true);
+    if (!silent) setIsLoadingCounts(true);
     try {
       const query = new URLSearchParams({
         year: yearParam,
@@ -853,47 +869,61 @@ function DashboardContent() {
       const data = await res.json();
       if (res.ok && data?.success) {
         loadedSectionsRef.current.counts = true;
-        setDashboardCounts({
+        const nextCounts = {
           notes: Number(data.notesCount) || 0,
           pyqs: Number(data.pyqsCount) || 0,
           labManuals: Number(data.labManualsCount) || 0,
-        });
+        };
+        setDashboardCounts((prev) =>
+          prev.notes === nextCounts.notes &&
+          prev.pyqs === nextCounts.pyqs &&
+          prev.labManuals === nextCounts.labManuals
+            ? prev
+            : nextCounts
+        );
       }
     } catch {
       // Fallback safely to cached/local counts
     } finally {
       inFlightSectionsRef.current.delete('counts');
-      setIsLoadingCounts(false);
+      if (!silent) setIsLoadingCounts(false);
     }
-  }, [authChecked, verifiedSession, yearParam, branchParam]);
+  }, [authChecked, verifiedSession, yearParam, branchParam, performCoordinatorLogout]);
 
-  // 2. Sync subjects ONLY when Upload, Lectures, or Add Subject tab is tapped
-  const syncCoordinatorSubjects = useCallback(async (force = false) => {
+  // 2. Sync subjects when Upload, Lectures, or Add Subject tab is active or refreshed
+  const syncCoordinatorSubjects = useCallback(async (force = false, _silent = false) => {
     if (!authChecked || !verifiedSession) return;
     if (!force && loadedSectionsRef.current.subjects) return;
     if (inFlightSectionsRef.current.has('subjects')) return;
     inFlightSectionsRef.current.add('subjects');
     try {
+      let changedAny = false;
       await Promise.all(
         coordinatorSemesters.map((sem) =>
           fetchSubjectsFromSupabase(yearParam, branchParam, sem)
             .then((cloudSubjs) => {
               if (Array.isArray(cloudSubjs)) {
-                saveSubjectsFor(yearParam, branchParam, sem, cloudSubjs);
+                const currentSubjs = getSubjectsFor(yearParam, branchParam, sem);
+                if (JSON.stringify(currentSubjs) !== JSON.stringify(cloudSubjs)) {
+                  saveSubjectsFor(yearParam, branchParam, sem, cloudSubjs);
+                  changedAny = true;
+                }
               }
             })
             .catch(() => {})
         )
       );
       loadedSectionsRef.current.subjects = true;
-      setSubjectsVersion((v) => v + 1);
+      if (changedAny) {
+        setSubjectsVersion((v) => v + 1);
+      }
     } finally {
       inFlightSectionsRef.current.delete('subjects');
     }
   }, [authChecked, verifiedSession, yearParam, branchParam, coordinatorSemesters]);
 
-  // 3. Sync ONLY Notes, PYQs, OR Lab Manual when Coordinator taps the corresponding tab
-  const syncDocumentsByType = useCallback(async (docType: 'Notes' | 'PYQ' | 'Lab Manual', force = false) => {
+  // 3. Sync Notes, PYQs, OR Lab Manual for the shared (year, branch) combination
+  const syncDocumentsByType = useCallback(async (docType: 'Notes' | 'PYQ' | 'Lab Manual', force = false, silent = false) => {
     if (!authChecked || !verifiedSession) return;
     const sectionKey =
       docType === 'PYQ' ? 'pyqs' : docType === 'Lab Manual' ? 'labManuals' : 'notes';
@@ -901,9 +931,11 @@ function DashboardContent() {
     if (inFlightSectionsRef.current.has(sectionKey)) return;
     inFlightSectionsRef.current.add(sectionKey);
 
-    if (docType === 'PYQ') setIsLoadingPyqs(true);
-    else if (docType === 'Lab Manual') setIsLoadingLabManuals(true);
-    else setIsLoadingNotes(true);
+    if (!silent) {
+      if (docType === 'PYQ') setIsLoadingPyqs(true);
+      else if (docType === 'Lab Manual') setIsLoadingLabManuals(true);
+      else setIsLoadingNotes(true);
+    }
 
     const sem1 = coordinatorSemesters[0] || 'Semester 1';
     const sem2 = coordinatorSemesters[1] || 'Semester 2';
@@ -947,7 +979,7 @@ function DashboardContent() {
 
       if (supaDocs !== null) {
         loadedSectionsRef.current[sectionKey] = true;
-        setLoadedFlags((prev) => ({ ...prev, [sectionKey]: true }));
+        setLoadedFlags((prev) => (prev[sectionKey] ? prev : { ...prev, [sectionKey]: true }));
 
         if (typeof window !== 'undefined') {
           try {
@@ -957,7 +989,7 @@ function DashboardContent() {
               (d) =>
                 !(
                   d.year === yearParam &&
-                  d.branch === branchParam &&
+                  isBranchMatch(d.branch, branchParam) &&
                   (d.semester === sem1 || d.semester === sem2) &&
                   (d.type === 'PYQ' ? 'PYQ' : d.type === 'Lab Manual' ? 'Lab Manual' : 'Notes') === docType
                 )
@@ -1000,12 +1032,26 @@ function DashboardContent() {
           file_path: d.file_path,
         }));
 
-        setFiles((prev) => [...mappedFiles, ...prev.filter((f) => f.type !== docType)]);
-        setDashboardCounts((prev) => ({
-          ...prev,
-          [sectionKey]: mappedFiles.length,
-        }));
-      } else {
+        setFiles((prev) => {
+          const prevSlice = prev.filter((f) => f.type === docType);
+          const sameSlice =
+            prevSlice.length === mappedFiles.length &&
+            prevSlice.every(
+              (f, idx) =>
+                f.id === mappedFiles[idx].id &&
+                f.name === mappedFiles[idx].name &&
+                f.subject === mappedFiles[idx].subject &&
+                f.semester === mappedFiles[idx].semester
+            );
+          if (sameSlice) return prev;
+          return [...mappedFiles, ...prev.filter((f) => f.type !== docType)];
+        });
+        setDashboardCounts((prev) =>
+          prev[sectionKey] === mappedFiles.length
+            ? prev
+            : { ...prev, [sectionKey]: mappedFiles.length }
+        );
+      } else if (!loadedSectionsRef.current[sectionKey]) {
         const localScoped = [...getDocumentsFor(yearParam, branchParam, sem1), ...getDocumentsFor(yearParam, branchParam, sem2)]
           .filter((d) => (d.type === 'PYQ' ? 'PYQ' : d.type === 'Lab Manual' ? 'Lab Manual' : 'Notes') === docType)
           .map((d, i) => ({
@@ -1024,11 +1070,13 @@ function DashboardContent() {
       }
     } finally {
       inFlightSectionsRef.current.delete(sectionKey);
-      if (docType === 'PYQ') setIsLoadingPyqs(false);
-      else if (docType === 'Lab Manual') setIsLoadingLabManuals(false);
-      else setIsLoadingNotes(false);
+      if (!silent) {
+        if (docType === 'PYQ') setIsLoadingPyqs(false);
+        else if (docType === 'Lab Manual') setIsLoadingLabManuals(false);
+        else setIsLoadingNotes(false);
+      }
     }
-  }, [authChecked, verifiedSession, yearParam, branchParam, coordinatorSemesters]);
+  }, [authChecked, verifiedSession, yearParam, branchParam, coordinatorSemesters, performCoordinatorLogout]);
 
   const syncBranchLecturesToLocalStorage = (branchLectures: LectureItem[]) => {
     if (typeof window === 'undefined') return;
@@ -1036,7 +1084,7 @@ function DashboardContent() {
       const raw = localStorage.getItem('notehub_custom_lectures');
       const existing: any[] = raw ? JSON.parse(raw) : [];
       const otherBranch = Array.isArray(existing)
-        ? existing.filter((item) => !(item.year === yearParam && item.branch === branchParam))
+        ? existing.filter((item) => !(item.year === yearParam && isBranchMatch(item.branch || '', branchParam)))
         : [];
       const tagged = branchLectures.map((l) => ({
         ...l,
@@ -1047,13 +1095,13 @@ function DashboardContent() {
     } catch {}
   };
 
-  // 4. Sync ONLY Lectures when Coordinator taps Lectures tab
-  const syncCoordinatorLectures = useCallback(async (force = false) => {
+  // 4. Sync Lectures for the shared (year, branch) combination
+  const syncCoordinatorLectures = useCallback(async (force = false, silent = false) => {
     if (!authChecked || !verifiedSession) return;
     if (!force && loadedSectionsRef.current.lectures) return;
     if (inFlightSectionsRef.current.has('lectures')) return;
     inFlightSectionsRef.current.add('lectures');
-    setIsLoadingLectures(true);
+    if (!silent) setIsLoadingLectures(true);
     try {
       const cloudLecs = await fetchLecturesFromSupabase(yearParam, branchParam);
       if (Array.isArray(cloudLecs)) {
@@ -1067,13 +1115,24 @@ function DashboardContent() {
           link: l.link,
           date: l.date,
         }));
-        setLecturesList(formattedCloud);
+        setLecturesList((prev) => {
+          const sameLecs =
+            prev.length === formattedCloud.length &&
+            prev.every(
+              (l, idx) =>
+                l.id === formattedCloud[idx].id &&
+                l.title === formattedCloud[idx].title &&
+                l.subject === formattedCloud[idx].subject &&
+                l.link === formattedCloud[idx].link
+            );
+          return sameLecs ? prev : formattedCloud;
+        });
         if (typeof window !== 'undefined') {
           try {
             const raw = localStorage.getItem('notehub_custom_lectures');
             const existing: any[] = raw ? JSON.parse(raw) : [];
             const otherBranch = existing.filter(
-              (item) => !(item.year === yearParam && item.branch === branchParam)
+              (item) => !(item.year === yearParam && isBranchMatch(item.branch || '', branchParam))
             );
             localStorage.setItem('notehub_custom_lectures', JSON.stringify([...cloudLecs, ...otherBranch]));
           } catch {}
@@ -1082,44 +1141,123 @@ function DashboardContent() {
     } catch {
     } finally {
       inFlightSectionsRef.current.delete('lectures');
-      setIsLoadingLectures(false);
+      if (!silent) setIsLoadingLectures(false);
     }
   }, [authChecked, verifiedSession, yearParam, branchParam]);
 
-  // Strict per-tab data loader: loads ONLY the data needed by the currently tapped Coordinator section
+  // Unified active-tab sync helper so tab switches, focus, and live polling keep all same-combination coordinators in sync
+  const syncActiveSection = useCallback(
+    (force = true, silent = true) => {
+      if (!authChecked || !verifiedSession) return;
+      if (activeNav === 'Dashboard') {
+        syncDashboardCounts(force, silent && loadedSectionsRef.current.counts);
+      } else if (activeNav === 'Upload') {
+        syncCoordinatorSubjects(force, silent && loadedSectionsRef.current.subjects);
+        syncUploadStatus();
+      } else if (activeNav === 'Notes') {
+        syncDocumentsByType('Notes', force, silent && loadedSectionsRef.current.notes);
+      } else if (activeNav === 'PYQs') {
+        syncDocumentsByType('PYQ', force, silent && loadedSectionsRef.current.pyqs);
+      } else if (activeNav === 'Lab Manual') {
+        syncDocumentsByType('Lab Manual', force, silent && loadedSectionsRef.current.labManuals);
+      } else if (activeNav === 'Lectures') {
+        syncCoordinatorLectures(force, silent && loadedSectionsRef.current.lectures);
+        syncCoordinatorSubjects(force, silent && loadedSectionsRef.current.subjects);
+      } else if (activeNav === 'Add Subject') {
+        syncCoordinatorSubjects(force, silent && loadedSectionsRef.current.subjects);
+      } else if (activeNav === 'Issues') {
+        fetchMyIssues(force, silent && loadedSectionsRef.current.issues);
+      } else if (activeNav === 'Talking Admin') {
+        fetchAdminMessages(force, silent && loadedSectionsRef.current.adminMessages);
+      }
+    },
+    [
+      authChecked,
+      verifiedSession,
+      activeNav,
+      syncDashboardCounts,
+      syncCoordinatorSubjects,
+      syncUploadStatus,
+      syncDocumentsByType,
+      syncCoordinatorLectures,
+      fetchMyIssues,
+      fetchAdminMessages,
+    ]
+  );
+
+  // Per-tab loader: loads immediately on first visit and silently re-syncs fresh shared data on every tab return
   useEffect(() => {
     if (!authChecked || !verifiedSession) return;
     if (!loadedSectionsRef.current.adminMessages && activeNav !== 'Talking Admin') {
       fetchAdminMessages(false, true);
     }
-    if (activeNav === 'Dashboard') {
-      syncDashboardCounts();
-    } else if (activeNav === 'Upload') {
-      syncCoordinatorSubjects();
-      syncUploadStatus();
-    } else if (activeNav === 'Notes') {
-      syncDocumentsByType('Notes');
-    } else if (activeNav === 'PYQs') {
-      syncDocumentsByType('PYQ');
-    } else if (activeNav === 'Lab Manual') {
-      syncDocumentsByType('Lab Manual');
-    } else if (activeNav === 'Lectures') {
-      syncCoordinatorLectures();
-      syncCoordinatorSubjects();
-    } else if (activeNav === 'Add Subject') {
-      syncCoordinatorSubjects();
-    } else if (activeNav === 'Issues') {
-      fetchMyIssues();
-    } else if (activeNav === 'Talking Admin') {
-      fetchAdminMessages(true);
-    }
+    syncActiveSection(true, true);
+  }, [authChecked, verifiedSession, activeNav, fetchAdminMessages, syncActiveSection]);
+
+  // Live cross-coordinator & Admin synchronization: refresh active tab on window focus, 15s poll, and same-browser BroadcastChannel
+  const lastLiveSyncRef = useRef<number>(0);
+  useEffect(() => {
+    if (!authChecked || !verifiedSession) return;
+
+    const triggerLiveSync = (respectCooldown = true) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (respectCooldown && now - lastLiveSyncRef.current < 4000) return;
+      lastLiveSyncRef.current = now;
+      syncActiveSection(true, true);
+      if (activeNav !== 'Talking Admin') {
+        fetchAdminMessages(true, true);
+      }
+    };
+
+    const onFocusOrVisible = () => triggerLiveSync(true);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+
+    const pollTimer = window.setInterval(() => {
+      triggerLiveSync(true);
+    }, 15_000);
+
+    const unsubscribeBroadcast = subscribeCombinationSync(
+      yearParam,
+      branchParam,
+      (scope: CombinationSyncScope) => {
+        if (scope === 'subjects' || scope === 'all') {
+          syncCoordinatorSubjects(true, true);
+        }
+        if (scope === 'documents' || scope === 'all') {
+          syncDashboardCounts(true, true);
+          if (activeNav === 'Notes') syncDocumentsByType('Notes', true, true);
+          if (activeNav === 'PYQs') syncDocumentsByType('PYQ', true, true);
+          if (activeNav === 'Lab Manual') syncDocumentsByType('Lab Manual', true, true);
+        }
+        if ((scope === 'lectures' || scope === 'all') && activeNav === 'Lectures') {
+          syncCoordinatorLectures(true, true);
+        }
+        if ((scope === 'issues' || scope === 'all') && activeNav === 'Issues') {
+          fetchMyIssues(true, true);
+        }
+        if (scope === 'messages' || scope === 'all') {
+          fetchAdminMessages(true, true);
+        }
+      }
+    );
+
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(pollTimer);
+      unsubscribeBroadcast();
+    };
   }, [
     authChecked,
     verifiedSession,
+    yearParam,
+    branchParam,
     activeNav,
-    syncDashboardCounts,
+    syncActiveSection,
     syncCoordinatorSubjects,
-    syncUploadStatus,
+    syncDashboardCounts,
     syncDocumentsByType,
     syncCoordinatorLectures,
     fetchMyIssues,
@@ -1289,6 +1427,7 @@ function DashboardContent() {
         setUploadFileName('');
         setUploadSubject('');
         setLectureLink('');
+        broadcastCombinationSync(yearParam, branchParam, 'lectures');
         showToast(`🎬 Lecture "${cleanTitle}" published successfully!`);
         setActiveNav('Lectures');
       } catch (err) {
@@ -1458,6 +1597,7 @@ function DashboardContent() {
       if (fileInputRef.current) fileInputRef.current.value = '';
       setIsUploading(false);
       setUploadProgress(null);
+      broadcastCombinationSync(yearParam, branchParam, 'documents');
 
       if (uploadedFileUrl) {
         showToast(`✅ "${newFile.name}" stored in Supabase & uploaded to ${finalSem}!`);
@@ -1514,6 +1654,7 @@ function DashboardContent() {
           }));
         }
         deleteCustomUploadedDocument(id);
+        broadcastCombinationSync(yearParam, branchParam, 'documents');
 
         if (result.driveDeleted) {
           showToast(`🗑️ "${name}" deleted from Database & Google Drive!`);
@@ -1568,6 +1709,7 @@ function DashboardContent() {
       }
 
       showToast(`✏️ Renamed to "${finalEditedName}"`);
+      broadcastCombinationSync(yearParam, branchParam, 'documents');
       setEditingFile(null);
       setNewEditName('');
     } catch {
@@ -1726,6 +1868,7 @@ function DashboardContent() {
           syncBranchLecturesToLocalStorage(updated);
           return updated;
         });
+        broadcastCombinationSync(yearParam, branchParam, 'lectures');
         showToast(`🗑️ Lecture "${title}" deleted.`);
       }
     });
@@ -1759,6 +1902,7 @@ function DashboardContent() {
       });
 
       showToast(`✏️ Renamed lecture to "${cleanTitle}"`);
+      broadcastCombinationSync(yearParam, branchParam, 'lectures');
       setEditingLecture(null);
       setNewLectureEditTitle('');
       setNewLectureEditLink('');
@@ -1814,6 +1958,7 @@ function DashboardContent() {
       setNewSubjectCode('');
       setNewSubjectCategory('Subject');
       setSubjectsVersion((v) => v + 1);
+      broadcastCombinationSync(yearParam, branchParam, 'subjects');
       showToast(
         `✅ ${newSubjectCategory === 'Lab' ? 'Lab' : 'Subject'} "${cleanTitle}" added to ${activeSubjectSemester}!`
       );
@@ -1838,6 +1983,7 @@ function DashboardContent() {
           setUploadSubject('');
         }
         setSubjectsVersion((v) => v + 1);
+        broadcastCombinationSync(yearParam, branchParam, 'subjects');
         showToast(`🗑️ Subject "${subjTitle}" deleted from ${activeSubjectSemester}!`);
       }
     });
@@ -1895,6 +2041,7 @@ function DashboardContent() {
       }
 
       setSubjectsVersion((v) => v + 1);
+      broadcastCombinationSync(yearParam, branchParam, 'subjects');
       showToast(`✏️ ${editSubjectCategory === 'Lab' ? 'Lab' : 'Subject'} updated to "${cleanTitle}" in database!`);
       setEditingSubject(null);
       setEditSubjectTitle('');
@@ -3599,7 +3746,7 @@ function DashboardContent() {
               <div className="flex items-center justify-between border-b border-slate-100 pb-4">
                 <div>
                   <h4 className="text-base font-bold text-slate-900">
-                    Your Submitted Issues ({myIssues.length})
+                    Department Issues ({yearParam} • {branchParam}) ({myIssues.length})
                   </h4>
                 </div>
                 <button
@@ -3630,7 +3777,7 @@ function DashboardContent() {
                             {issue.subject}
                           </h5>
                           <p className="text-[11px] text-slate-400 font-medium">
-                            Submitted on {new Date(issue.created_at).toLocaleString()}
+                            By {issue.coordinator_name || coordinatorDisplayName} • Submitted on {new Date(issue.created_at).toLocaleString()}
                           </p>
                         </div>
                         <span
@@ -3754,7 +3901,13 @@ function DashboardContent() {
                                   : 'bg-emerald-100 text-emerald-800 border-emerald-200'
                               }`}
                             >
-                              {isFromAdmin ? 'From Admin' : `You (${msg.sender_name || coordinatorDisplayName})`}
+                              {isFromAdmin
+                                ? 'From Admin'
+                                : (msg.coordinator_id && verifiedSession?.id
+                                    ? msg.coordinator_id === verifiedSession.id
+                                    : msg.sender_name === coordinatorDisplayName)
+                                  ? `You (${msg.sender_name || coordinatorDisplayName})`
+                                  : `Co-Coordinator (${msg.sender_name || 'Team'})`}
                             </span>
                             <span className="text-[11px] text-slate-400 font-medium">
                               {new Date(msg.created_at).toLocaleString()}
@@ -3766,7 +3919,7 @@ function DashboardContent() {
                               <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                                 <CheckCheck className="w-3.5 h-3.5" />
                                 <span>
-                                  Seen{msg.seen_at ? ` • ${new Date(msg.seen_at).toLocaleString()}` : ''}
+                                  Seen{msg.seen_by_coordinator_name ? ` by ${msg.seen_by_coordinator_name}` : ''}{msg.seen_at ? ` • ${new Date(msg.seen_at).toLocaleString()}` : ''}
                                 </span>
                               </span>
                             ) : (

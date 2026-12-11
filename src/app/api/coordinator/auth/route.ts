@@ -274,15 +274,16 @@ export async function POST(req: NextRequest) {
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
 
-    const { error: sessionErr } = await client
+    const { data: sessionUpdatedRows, error: sessionErr } = await client
       .from('coordinators')
       .update({
         active_session_id: newSessionId,
         session_expires_at: expiresAtIso,
       })
-      .eq('id', matchingCoord.id);
-    if (sessionErr) {
-      console.error('Coordinator session persistence error:', sessionErr.message);
+      .eq('id', matchingCoord.id)
+      .select('id');
+    if (sessionErr || !sessionUpdatedRows || sessionUpdatedRows.length === 0) {
+      console.error('Coordinator session persistence error:', sessionErr?.message || 'Coordinator row not found');
       return NextResponse.json(
         { success: false, error: 'Failed to establish coordinator session.' },
         { status: 500 }
@@ -301,7 +302,10 @@ export async function POST(req: NextRequest) {
         user_agent: (req.headers.get('user-agent') || '').slice(0, 240),
         logged_in_at: new Date().toISOString(),
       };
-      await client.from('coordinator_login_logs').insert(logEntry);
+      const { error: logErr } = await client.from('coordinator_login_logs').insert(logEntry);
+      if (logErr) {
+        console.warn('Coordinator login audit log skipped:', logErr.message);
+      }
     } catch {
       // Login still succeeds even if coordinator_login_logs table hasn't been initialized yet
     }
@@ -441,32 +445,35 @@ export async function PATCH(req: NextRequest) {
       updatePayload.initials = finalInitials;
     }
     if (isPasswordChanging) {
+      if (session.year && session.branch) {
+        const { data: sameYearCoords, error: peerErr } = await client
+          .from('coordinators')
+          .select('id, name, branch, password')
+          .eq('year', session.year);
+        if (peerErr) {
+          console.error('Coordinator password collision check error:', peerErr.message);
+          return NextResponse.json(
+            { success: false, error: 'Failed to verify password uniqueness.' },
+            { status: 500 }
+          );
+        }
+        const sameComboPeers = (sameYearCoords || []).filter(
+          (c: any) => c.id !== session.id && isBranchMatch(c.branch || '', session.branch || '')
+        );
+        for (const peer of sameComboPeers) {
+          const storedPeerPass = (peer.password || '').trim();
+          if (storedPeerPass && (await verifyPasswordAsync(rawNewPassword, storedPeerPass))) {
+            return NextResponse.json(
+              {
+                success: false,
+                error: 'Another coordinator in your Year & Branch already uses this password. Please choose a different password.',
+              },
+              { status: 409 }
+            );
+          }
+        }
+      }
       updatePayload.password = await hashPasswordAsync(rawNewPassword);
-    }
-
-    const { data: updatedRows, error: updateErr } = await client
-      .from('coordinators')
-      .update(updatePayload)
-      .eq('id', session.id)
-      .select('id, name, initials');
-
-    if (updateErr) {
-      console.error('Coordinator profile update error:', updateErr.message);
-      return NextResponse.json(
-        { success: false, error: 'Failed to update coordinator profile.' },
-        { status: 500 }
-      );
-    }
-
-    if (!updatedRows || updatedRows.length === 0) {
-      return NextResponse.json(
-        { success: false, error: 'Unable to update coordinator record.' },
-        { status: 500 }
-      );
-    }
-
-    if (session.jti) {
-      revokeSessionToken(session.jti, session.exp);
     }
 
     const rotatedSessionId = crypto.randomBytes(16).toString('hex');
@@ -485,19 +492,37 @@ export async function PATCH(req: NextRequest) {
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
 
-    const { error: rotateErr } = await client
+    let atomicUpdateQuery = client
       .from('coordinators')
       .update({
+        ...updatePayload,
         active_session_id: rotatedSessionId,
         session_expires_at: rotatedExpiresAt,
       })
       .eq('id', session.id);
-    if (rotateErr) {
-      console.error('Coordinator session rotation error:', rotateErr.message);
+    if (session.jti) {
+      atomicUpdateQuery = atomicUpdateQuery.eq('active_session_id', session.jti);
+    }
+
+    const { data: updatedRows, error: updateErr } = await atomicUpdateQuery.select('id, name, initials');
+
+    if (updateErr) {
+      console.error('Coordinator profile update error:', updateErr.message);
       return NextResponse.json(
-        { success: false, error: 'Profile updated, but failed to rotate session.' },
+        { success: false, error: 'Failed to update coordinator profile.' },
         { status: 500 }
       );
+    }
+
+    if (!updatedRows || updatedRows.length === 0) {
+      return NextResponse.json(
+        { success: false, error: 'Session is no longer active. Please sign in again.' },
+        { status: 401 }
+      );
+    }
+
+    if (session.jti) {
+      revokeSessionToken(session.jti, session.exp);
     }
 
     const response = NextResponse.json({

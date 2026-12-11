@@ -80,7 +80,8 @@ export async function GET(req: NextRequest) {
         .select(
           'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, created_at'
         )
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false });
 
       if (adminSession) {
         if (filterYear && ALLOWED_YEARS.has(filterYear)) {
@@ -217,10 +218,13 @@ export async function POST(req: NextRequest) {
         coordinatorName = suppliedCoordName;
       } else {
         try {
-          const { data: coords } = await client
+          const { data: coords, error: coordErr } = await client
             .from('coordinators')
             .select('id, name, branch, status')
             .eq('year', targetYear);
+          if (coordErr) {
+            console.warn('Coordinator messages POST coordinator lookup warning:', coordErr.message);
+          }
           const matched = (coords || []).filter(
             (c: any) => c.status !== 'Inactive' && isBranchMatch(c.branch, targetBranch)
           );
@@ -351,18 +355,21 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
       }
 
-      let candidateQuery = client
-        .from('coordinator_messages')
-        .select('*')
-        .eq('year', staff.year)
-        .eq('sender_role', 'admin')
-        .eq('is_seen', false);
+      const { data: candidates, error: candErr } = await fetchAllRowsPaginated<any>(() => {
+        let candidateQuery = client
+          .from('coordinator_messages')
+          .select('id, branch')
+          .eq('year', staff.year)
+          .eq('sender_role', 'admin')
+          .eq('is_seen', false)
+          .order('id', { ascending: true });
 
-      if (!markAllAdminSeen && batchIds.length > 0) {
-        candidateQuery = candidateQuery.in('id', batchIds);
-      }
+        if (!markAllAdminSeen && batchIds.length > 0) {
+          candidateQuery = candidateQuery.in('id', batchIds);
+        }
 
-      const { data: candidates, error: candErr } = await candidateQuery;
+        return candidateQuery;
+      });
       if (candErr) {
         if (isMissingMessagesTableError(candErr)) {
           return NextResponse.json(
@@ -393,23 +400,30 @@ export async function PATCH(req: NextRequest) {
         seen_by_coordinator_name: staff.name || 'Coordinator',
       };
 
-      const { data: updatedRows, error: batchUpdateErr } = await client
-        .from('coordinator_messages')
-        .update(updates)
-        .in('id', pendingIds)
-        .eq('is_seen', false)
-        .select();
+      const updatedRows: any[] = [];
+      for (let i = 0; i < pendingIds.length; i += 150) {
+        const chunk = pendingIds.slice(i, i + 150);
+        const { data: chunkRows, error: batchUpdateErr } = await client
+          .from('coordinator_messages')
+          .update(updates)
+          .in('id', chunk)
+          .eq('is_seen', false)
+          .select();
 
-      if (batchUpdateErr) {
-        console.error('Coordinator messages batch PATCH error:', batchUpdateErr);
-        return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
+        if (batchUpdateErr) {
+          console.error('Coordinator messages batch PATCH error:', batchUpdateErr);
+          return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
+        }
+        if (Array.isArray(chunkRows) && chunkRows.length > 0) {
+          updatedRows.push(...chunkRows);
+        }
       }
 
       return NextResponse.json({
         success: true,
-        updatedCount: (updatedRows || []).length,
-        messages: updatedRows || [],
-        message: (updatedRows && updatedRows[0]) || null,
+        updatedCount: updatedRows.length,
+        messages: updatedRows,
+        message: updatedRows[0] || null,
       });
     }
 
@@ -559,6 +573,13 @@ export async function DELETE(req: NextRequest) {
     const id = searchParams.get('id');
     const scope = searchParams.get('scope');
     const year = searchParams.get('year');
+
+    if (year && !ALLOWED_YEARS.has(year)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid academic year filter.' },
+        { status: 400 }
+      );
+    }
 
     if (id) {
       const { data: deletedRows, error } = await client
