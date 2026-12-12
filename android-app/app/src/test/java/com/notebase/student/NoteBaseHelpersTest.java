@@ -110,6 +110,10 @@ public class NoteBaseHelpersTest {
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/dashboard?branch=CSE", true));
         assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", true));
         assertFalse(MainActivity.isRootPortalUrl("https://evil.com/coordinator", true));
+
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/admin", false, true));
+        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", false, true));
+        assertFalse(MainActivity.isRootPortalUrl("https://evil.com/admin", false, true));
     }
 
     @Test

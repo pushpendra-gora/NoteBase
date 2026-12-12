@@ -30,6 +30,7 @@ android {
             resValue "string", "offline_message", "Please connect to the internet to load NoteBase for the first time. Once loaded, your notes and opened PDFs stay available offline."
             buildConfigField "String", "START_URL", "\"https://notebase-sigma.vercel.app\""
             buildConfigField "boolean", "IS_COORDINATOR", "false"
+            buildConfigField "boolean", "IS_ADMIN", "false"
         }
         coordinator {
             dimension "portal"
@@ -41,6 +42,19 @@ android {
             resValue "string", "offline_message", "Please connect to the internet to open NoteBase Coordinator Portal and manage branch notes & PYQs."
             buildConfigField "String", "START_URL", "\"https://notebase-sigma.vercel.app/coordinator\""
             buildConfigField "boolean", "IS_COORDINATOR", "true"
+            buildConfigField "boolean", "IS_ADMIN", "false"
+        }
+        admin {
+            dimension "portal"
+            applicationId "com.notebase.admin"
+            versionCode 1
+            versionName "1.0.0"
+            resValue "string", "app_name", "NoteBase Admin"
+            resValue "string", "loading_notebase", "Loading Admin Portal…"
+            resValue "string", "offline_message", "Please connect to the internet to open NoteBase Admin Portal and manage departments, coordinators & materials."
+            buildConfigField "String", "START_URL", "\"https://notebase-sigma.vercel.app/admin\""
+            buildConfigField "boolean", "IS_COORDINATOR", "false"
+            buildConfigField "boolean", "IS_ADMIN", "true"
         }
     }
 

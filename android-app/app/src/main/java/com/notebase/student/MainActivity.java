@@ -73,6 +73,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String BASE_ORIGIN = "https://notebase-sigma.vercel.app";
     private static final String APP_URL = BuildConfig.START_URL;
     private static final boolean IS_COORDINATOR_APP = BuildConfig.IS_COORDINATOR;
+    private static final boolean IS_ADMIN_APP = BuildConfig.IS_ADMIN;
+    private static final boolean IS_STAFF_APP = IS_COORDINATOR_APP || IS_ADMIN_APP;
 
     private FrameLayout contentContainer;
     private WebView webView;
@@ -209,13 +211,13 @@ public class MainActivity extends AppCompatActivity {
 
         FrameLayout windowRoot = findViewById(R.id.windowRoot);
         contentContainer = findViewById(R.id.contentContainer);
-        if (IS_COORDINATOR_APP) {
-            int coordinatorSurface = 0xFFFFFFFF;
+        if (IS_STAFF_APP) {
+            int staffSurface = 0xFFFFFFFF;
             if (windowRoot != null) {
-                windowRoot.setBackgroundColor(coordinatorSurface);
+                windowRoot.setBackgroundColor(staffSurface);
             }
             if (contentContainer != null) {
-                contentContainer.setBackgroundColor(coordinatorSurface);
+                contentContainer.setBackgroundColor(staffSurface);
             }
         }
         if (contentContainer != null) {
@@ -237,7 +239,7 @@ public class MainActivity extends AppCompatActivity {
         pdfNativeContainer = findViewById(R.id.pdfNativeContainer);
         offlineErrorLayout = findViewById(R.id.offlineErrorLayout);
         splashOverlay = findViewById(R.id.splashOverlay);
-        if (IS_COORDINATOR_APP) {
+        if (IS_STAFF_APP) {
             if (offlineErrorLayout != null) offlineErrorLayout.setBackgroundColor(0xFFFFFFFF);
             if (splashOverlay != null) splashOverlay.setBackgroundColor(0xFFFFFFFF);
         }
@@ -717,7 +719,8 @@ public class MainActivity extends AppCompatActivity {
                 String lowerPath = path.toLowerCase(Locale.US);
                 return (path.startsWith("/pushpendra-gora/NoteBase/releases/") && lowerPath.endsWith(".apk"))
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Student.apk".equals(path)
-                        || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Coordinator.apk".equals(path);
+                        || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Coordinator.apk".equals(path)
+                        || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Admin.apk".equals(path);
             }
             return "objects.githubusercontent.com".equals(host)
                     || "release-assets.githubusercontent.com".equals(host);
@@ -763,10 +766,14 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isHomeUrl(String url) {
-        return isRootPortalUrl(url, IS_COORDINATOR_APP);
+        return isRootPortalUrl(url, IS_COORDINATOR_APP, IS_ADMIN_APP);
     }
 
     public static boolean isRootPortalUrl(String url, boolean isCoordinator) {
+        return isRootPortalUrl(url, isCoordinator, false);
+    }
+
+    public static boolean isRootPortalUrl(String url, boolean isCoordinator, boolean isAdmin) {
         if (url == null || url.trim().isEmpty()) return true;
         String path = "";
         try {
@@ -787,6 +794,9 @@ public class MainActivity extends AppCompatActivity {
         if (isCoordinator) {
             return "/coordinator".equals(normalizedPath) || "/coordinator/dashboard".equals(normalizedPath);
         }
+        if (isAdmin) {
+            return "/admin".equals(normalizedPath);
+        }
         return normalizedPath.isEmpty();
     }
 
@@ -802,7 +812,7 @@ public class MainActivity extends AppCompatActivity {
         }
 
         // If Student app is on /results (or subpage), jump directly back to the Home filter page in 1 press
-        if (!IS_COORDINATOR_APP && currentUrl != null && currentUrl.contains("/results")) {
+        if (!IS_STAFF_APP && currentUrl != null && currentUrl.contains("/results")) {
             android.webkit.WebBackForwardList list = webView.copyBackForwardList();
             int currentIdx = list.getCurrentIndex();
             for (int i = currentIdx - 1; i >= 0; i--) {
@@ -829,9 +839,11 @@ public class MainActivity extends AppCompatActivity {
             finish();
         } else {
             lastBackPressTime = now;
-            String exitMsg = IS_COORDINATOR_APP
-                    ? "Press back again to exit NoteBase Coordinator"
-                    : "Press back again to exit NoteBase";
+            String exitMsg = IS_ADMIN_APP
+                    ? "Press back again to exit NoteBase Admin"
+                    : IS_COORDINATOR_APP
+                            ? "Press back again to exit NoteBase Coordinator"
+                            : "Press back again to exit NoteBase";
             Toast.makeText(MainActivity.this, exitMsg, Toast.LENGTH_SHORT).show();
         }
     }
