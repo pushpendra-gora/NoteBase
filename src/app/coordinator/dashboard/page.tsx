@@ -657,9 +657,19 @@ function DashboardContent() {
 
   useEffect(() => {
     if (!openActionMenuId) return;
-    const closeMenu = () => setOpenActionMenuId(null);
-    document.addEventListener('pointerdown', closeMenu);
-    return () => document.removeEventListener('pointerdown', closeMenu);
+    const closeMenu = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target && typeof target.closest === 'function' && target.closest('[data-action-menu="true"]')) {
+        return;
+      }
+      setOpenActionMenuId(null);
+    };
+    document.addEventListener('pointerdown', closeMenu, true);
+    document.addEventListener('touchstart', closeMenu, true);
+    return () => {
+      document.removeEventListener('pointerdown', closeMenu, true);
+      document.removeEventListener('touchstart', closeMenu, true);
+    };
   }, [openActionMenuId]);
 
   // Global Delete Confirmation Modal State
@@ -3051,7 +3061,9 @@ function DashboardContent() {
                     return (
                     <div
                       key={file.id}
-                      className="p-3.5 sm:p-4 rounded-2xl border border-slate-100 hover:border-indigo-200 bg-white hover:bg-slate-50/70 transition-all flex items-center justify-between gap-2.5 sm:gap-3 shadow-[0_1px_4px_rgba(0,0,0,0.02)] group relative"
+                      className={`p-3.5 sm:p-4 rounded-2xl border border-slate-100 hover:border-indigo-200 bg-white hover:bg-slate-50/70 transition-all flex items-center justify-between gap-2.5 sm:gap-3 shadow-[0_1px_4px_rgba(0,0,0,0.02)] group relative ${
+                        openActionMenuId === file.id ? 'z-30' : 'z-0'
+                      }`}
                     >
                       {/* Left: File Type Icon + Details (Clickable to preview) */}
                       <div 
@@ -3124,22 +3136,28 @@ function DashboardContent() {
 
                       {/* Right (Mobile Mode): Single 3-Dot Menu Button so filename gets full width */}
                       <div
+                        data-action-menu="true"
                         className="sm:hidden relative shrink-0"
                         onClick={(e) => e.stopPropagation()}
-                        onPointerDown={(e) => e.stopPropagation()}
                       >
                         <button
                           type="button"
-                          onClick={() => setOpenActionMenuId((prev) => (prev === file.id ? null : file.id))}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenActionMenuId((prev) => (prev === file.id ? null : file.id));
+                          }}
                           aria-label="File actions"
-                          className="w-8 h-8 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
+                          aria-expanded={openActionMenuId === file.id}
+                          className="w-9 h-9 rounded-xl bg-slate-50 hover:bg-slate-100 active:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors cursor-pointer touch-manipulation"
                         >
                           <MoreVertical className="w-4 h-4" />
                         </button>
 
                         {openActionMenuId === file.id && (
                           <div
-                            className={`absolute right-0 w-40 bg-white rounded-2xl border border-slate-100 shadow-xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100 ${
+                            data-action-menu="true"
+                            onClick={(e) => e.stopPropagation()}
+                            className={`absolute right-0 w-44 bg-white rounded-2xl border border-slate-200 shadow-xl py-1.5 z-50 ${
                               idx >= filteredFiles.length - 1 && filteredFiles.length > 1
                                 ? 'bottom-full mb-1.5'
                                 : 'top-full mt-1.5'
@@ -3147,45 +3165,49 @@ function DashboardContent() {
                           >
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setOpenActionMenuId(null);
                                 setPreviewFile(file);
                               }}
-                              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center space-x-2.5 cursor-pointer"
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center space-x-2.5 cursor-pointer touch-manipulation"
                             >
                               <Eye className="w-3.5 h-3.5 text-indigo-600" />
                               <span>Preview</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setOpenActionMenuId(null);
                                 handleDownloadFile(file);
                               }}
-                              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center space-x-2.5 cursor-pointer"
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center space-x-2.5 cursor-pointer touch-manipulation"
                             >
                               <Download className="w-3.5 h-3.5 text-emerald-600" />
                               <span>Download</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setOpenActionMenuId(null);
                                 setEditingFile(file);
                                 setNewEditName(file.name);
                               }}
-                              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center space-x-2.5 cursor-pointer"
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center space-x-2.5 cursor-pointer touch-manipulation"
                             >
                               <Edit3 className="w-3.5 h-3.5 text-amber-600" />
                               <span>Edit Name</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setOpenActionMenuId(null);
                                 handleDelete(file.id, file.name);
                               }}
-                              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-red-600 hover:bg-red-50 flex items-center space-x-2.5 border-t border-slate-100 mt-1 cursor-pointer"
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 hover:bg-red-50 active:bg-red-100 flex items-center space-x-2.5 border-t border-slate-100 mt-1 cursor-pointer touch-manipulation"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                               <span>Delete</span>
@@ -3294,7 +3316,7 @@ function DashboardContent() {
               </div>
 
               {/* Lectures List */}
-              <div className="divide-y divide-slate-100">
+              <div className="divide-y divide-slate-100 pb-24 sm:pb-0">
                 {isLoadingLectures && filteredLectures.length === 0 ? (
                   <div className="py-12 text-center text-slate-500 text-xs flex flex-col items-center justify-center space-y-2">
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
@@ -3317,7 +3339,9 @@ function DashboardContent() {
                   filteredLectures.map((lec, idx) => (
                     <div
                       key={lec.id}
-                      className="py-3.5 sm:py-4 flex items-center justify-between gap-2.5 sm:gap-3 hover:bg-slate-50/60 p-3 rounded-2xl transition-colors group relative"
+                      className={`py-3.5 sm:py-4 flex items-center justify-between gap-2.5 sm:gap-3 hover:bg-slate-50/60 p-3 rounded-2xl transition-colors group relative ${
+                        openActionMenuId === lec.id ? 'z-30' : 'z-0'
+                      }`}
                     >
                       {/* Left: Video Icon & Details */}
                       <div className="flex items-center space-x-3 sm:space-x-3.5 min-w-0 flex-1">
@@ -3380,19 +3404,29 @@ function DashboardContent() {
                       </div>
 
                       {/* Right (Mobile Mode): Single 3-Dot Menu Button */}
-                      <div className="sm:hidden relative shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <div
+                        data-action-menu="true"
+                        className="sm:hidden relative shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
-                          onClick={() => setOpenActionMenuId((prev) => (prev === lec.id ? null : lec.id))}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenActionMenuId((prev) => (prev === lec.id ? null : lec.id));
+                          }}
                           aria-label="Lecture actions"
-                          className="w-8 h-8 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
+                          aria-expanded={openActionMenuId === lec.id}
+                          className="w-9 h-9 rounded-xl bg-slate-50 hover:bg-slate-100 active:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors cursor-pointer touch-manipulation"
                         >
                           <MoreVertical className="w-4 h-4" />
                         </button>
 
                         {openActionMenuId === lec.id && (
                           <div
-                            className={`absolute right-0 w-40 bg-white rounded-2xl border border-slate-100 shadow-xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100 ${
+                            data-action-menu="true"
+                            onClick={(e) => e.stopPropagation()}
+                            className={`absolute right-0 w-44 bg-white rounded-2xl border border-slate-200 shadow-xl py-1.5 z-50 ${
                               idx >= filteredLectures.length - 1 && filteredLectures.length > 1
                                 ? 'bottom-full mb-1.5'
                                 : 'top-full mt-1.5'
@@ -3403,8 +3437,11 @@ function DashboardContent() {
                                 href={normalizeSafeExternalUrl(lec.link)!}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                onClick={() => setOpenActionMenuId(null)}
-                                className="w-full px-3.5 py-2 text-left text-xs font-semibold text-indigo-700 hover:bg-indigo-50 flex items-center space-x-2.5 cursor-pointer"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenActionMenuId(null);
+                                }}
+                                className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-indigo-700 hover:bg-indigo-50 active:bg-indigo-100 flex items-center space-x-2.5 cursor-pointer touch-manipulation"
                               >
                                 <ExternalLink className="w-3.5 h-3.5" />
                                 <span>Watch</span>
@@ -3412,24 +3449,26 @@ function DashboardContent() {
                             )}
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setOpenActionMenuId(null);
                                 setEditingLecture(lec);
                                 setNewLectureEditTitle(lec.title);
                                 setNewLectureEditLink(lec.link || '');
                               }}
-                              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 flex items-center space-x-2.5 cursor-pointer"
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center space-x-2.5 cursor-pointer touch-manipulation"
                             >
                               <Edit3 className="w-3.5 h-3.5 text-amber-600" />
                               <span>Edit</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setOpenActionMenuId(null);
                                 handleDeleteLecture(lec.id, lec.title);
                               }}
-                              className="w-full px-3.5 py-2 text-left text-xs font-semibold text-red-600 hover:bg-red-50 flex items-center space-x-2.5 border-t border-slate-100 mt-1 cursor-pointer"
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 hover:bg-red-50 active:bg-red-100 flex items-center space-x-2.5 border-t border-slate-100 mt-1 cursor-pointer touch-manipulation"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                               <span>Delete</span>
