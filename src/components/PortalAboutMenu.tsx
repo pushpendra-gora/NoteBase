@@ -40,6 +40,7 @@ export default function PortalAboutMenu({
   const [issueSubject, setIssueSubject] = useState('');
   const [issueDescription, setIssueDescription] = useState('');
   const [issueSubmitting, setIssueSubmitting] = useState(false);
+  const issueSubmittingRef = useRef(false);
   const [issueError, setIssueError] = useState('');
   const [issueSent, setIssueSent] = useState(false);
 
@@ -136,7 +137,7 @@ export default function PortalAboutMenu({
 
   const handleSubmitStudentIssue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (issueSubmitting) return;
+    if (issueSubmittingRef.current || issueSubmitting) return;
     setIssueError('');
 
     const cleanName = issueName.trim();
@@ -164,6 +165,7 @@ export default function PortalAboutMenu({
       return;
     }
 
+    issueSubmittingRef.current = true;
     setIssueSubmitting(true);
     try {
       const res = await fetch('/api/student-issues', {
@@ -180,7 +182,6 @@ export default function PortalAboutMenu({
       const data = await res.json();
       if (!res.ok || !data?.success) {
         setIssueError(data?.error || 'Could not send issue right now. Please try again.');
-        setIssueSubmitting(false);
         return;
       }
 
@@ -194,6 +195,7 @@ export default function PortalAboutMenu({
     } catch {
       setIssueError('Network error. Please check your internet connection and try again.');
     } finally {
+      issueSubmittingRef.current = false;
       setIssueSubmitting(false);
     }
   };
@@ -430,7 +432,7 @@ export default function PortalAboutMenu({
                     <button
                       type="submit"
                       disabled={issueSubmitting}
-                      className="px-5 py-2.5 rounded-xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs sm:text-sm font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-60 inline-flex items-center space-x-1.5"
+                      className="px-5 py-2.5 rounded-xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs sm:text-sm font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed disabled:pointer-events-none inline-flex items-center space-x-1.5"
                     >
                       {issueSubmitting ? (
                         <>

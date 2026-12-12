@@ -190,9 +190,11 @@ export default function AdminPage() {
   const [talkTargetBranch, setTalkTargetBranch] = useState<BranchOption>('ABCD Group');
   const [talkMessageText, setTalkMessageText] = useState('');
   const [isSendingCoordinatorMessage, setIsSendingCoordinatorMessage] = useState(false);
+  const sendingCoordinatorMsgRef = useRef(false);
   const [talkFilterYear, setTalkFilterYear] = useState<'All' | YearOption>('All');
   const [talkFilterStatus, setTalkFilterStatus] = useState<'All' | 'Unseen' | 'Seen'>('All');
   const [isBusyMessageId, setIsBusyMessageId] = useState<string | null>(null);
+  const busyMessageIdsRef = useRef<Set<string>>(new Set());
 
   // Coordinator Issues Management State (Stored in Supabase; permanently deleted only by Admin)
   const [adminIssues, setAdminIssues] = useState<CoordinatorIssue[]>([]);
@@ -202,6 +204,7 @@ export default function AdminPage() {
   const [issueStatusFilter, setIssueStatusFilter] = useState<'All' | 'Open' | 'Resolved'>('All');
   const [issueReplyDrafts, setIssueReplyDrafts] = useState<Record<string, string>>({});
   const [issueBusyId, setIssueBusyId] = useState<string | null>(null);
+  const busyIssueIdsRef = useRef<Set<string>>(new Set());
 
   // Student Issues Management State (Admin-only read/solve/delete; never exposed to students)
   const [studentIssues, setStudentIssues] = useState<StudentIssue[]>([]);
@@ -640,13 +643,14 @@ export default function AdminPage() {
 
   const handleSendCoordinatorMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSendingCoordinatorMessage) return;
+    if (sendingCoordinatorMsgRef.current || isSendingCoordinatorMessage) return;
     const cleanText = talkMessageText.trim();
     if (!cleanText) {
       showToast('Please write a message before sending.', 'error');
       return;
     }
 
+    sendingCoordinatorMsgRef.current = true;
     setIsSendingCoordinatorMessage(true);
     setCoordinatorMessagesError(null);
     try {
@@ -688,12 +692,14 @@ export default function AdminPage() {
       setCoordinatorMessagesError('Network error while sending message.');
       showToast('Network error while sending message.', 'error');
     } finally {
+      sendingCoordinatorMsgRef.current = false;
       setIsSendingCoordinatorMessage(false);
     }
   };
 
   const handleMarkCoordinatorReplySeen = async (msgId: string) => {
-    if (!msgId || isBusyMessageId) return;
+    if (!msgId || isBusyMessageId || busyMessageIdsRef.current.has(msgId)) return;
+    busyMessageIdsRef.current.add(msgId);
     setIsBusyMessageId(msgId);
     try {
       const res = await fetch('/api/coordinator-messages?portal=admin', {
@@ -711,6 +717,7 @@ export default function AdminPage() {
     } catch {
       showToast('Network error while updating message status.', 'error');
     } finally {
+      busyMessageIdsRef.current.delete(msgId);
       setIsBusyMessageId(null);
     }
   };
@@ -797,6 +804,8 @@ export default function AdminPage() {
     setBusy: (id: string | null) => void,
     setList: React.Dispatch<React.SetStateAction<T[]>>
   ) => {
+    if (busyIssueIdsRef.current.has(issue.id)) return;
+    busyIssueIdsRef.current.add(issue.id);
     setBusy(issue.id);
     try {
       const draft = replyDrafts[issue.id];
@@ -824,6 +833,7 @@ export default function AdminPage() {
     } catch {
       showToast('Network error while updating issue.', 'error');
     } finally {
+      busyIssueIdsRef.current.delete(issue.id);
       setBusy(null);
     }
   };
@@ -2462,12 +2472,14 @@ export default function AdminPage() {
   };
 
   const buildAdminDirectDownloadUrl = (m: AdminMaterial): string | null => {
-    const raw = m.file_url || m.link;
+    const raw = m.file_url || m.file_path || m.link;
     if (!raw) return null;
+    const gdriveMatch = raw.match(/^gdrive:\/\/([a-zA-Z0-9_-]+)/);
     const driveMatch =
+      gdriveMatch ||
       raw.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
       (raw.includes('drive.google.com') ? raw.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
-    if (driveMatch?.[1] && m.file_url) {
+    if (driveMatch?.[1] && (m.file_url || m.file_path)) {
       const safeTitle = (m.fileName || 'document').replace(/[/\\?%*:|"<>]/g, '_');
       const filename = resolveDocumentFilename(safeTitle, m.file_url || m.file_path);
       return `https://drive.google.com/uc?export=download&id=${driveMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
@@ -2478,7 +2490,7 @@ export default function AdminPage() {
   // Action Handlers (Opens validated HTTP/HTTPS/Drive PDF / external link with noopener,noreferrer)
   const handleDownloadSingle = (m: AdminMaterial) => {
     const downloadTarget = buildAdminDirectDownloadUrl(m);
-    if (m.file_url && downloadTarget) {
+    if ((m.file_url || m.file_path) && downloadTarget) {
       if (!openSafeExternalUrl(downloadTarget)) {
         showToast(`Blocked unsafe attachment URL for "${m.fileName}".`, 'error');
         return;
@@ -7135,7 +7147,7 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                     <button
                       type="submit"
                       disabled={isSendingCoordinatorMessage || !talkMessageText.trim()}
-                      className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
+                      className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 disabled:cursor-not-allowed disabled:pointer-events-none text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
                     >
                       {isSendingCoordinatorMessage ? (
                         <>

@@ -4,7 +4,6 @@ import {
   consumeSingleUseTokenPersistent,
   createSignedSessionToken,
   isValidGoogleScriptUrl,
-  releaseSingleUseTokenPersistent,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -14,7 +13,6 @@ import {
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
-  inspectFileSignatureAndContent,
   MAX_UPLOAD_BYTES,
   validateFileMetadataOnly,
 } from '@/lib/fileValidation';
@@ -399,92 +397,6 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      let acquiredInitJti = false;
-      if (!adminSession && coordSession && initPayload?.jti) {
-        const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
-        if (!jtiFresh) {
-          return NextResponse.json(
-            { success: false, error: 'Upload session token has already been used.' },
-            { status: 403 }
-          );
-        }
-        acquiredInitJti = true;
-      }
-
-      // Server-side magic byte & content inspection (up to 5 MB full scan for HTML files, 4 KB header check for PDF/Images)
-      const isHtmlUpload =
-        Boolean(driveMeta?.mimeType && driveMeta.mimeType.toLowerCase().includes('html')) ||
-        /\.(?:html|htm)$/i.test(String(driveMeta?.name || fileName || ''));
-      const driveSize = driveMeta?.size ? Number(driveMeta.size) : 0;
-      if (isHtmlUpload && driveSize > 5 * 1024 * 1024) {
-        await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}`,
-          {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${metaTokenJson.accessToken}` },
-            signal: AbortSignal.timeout(8_000),
-          }
-        ).catch(() => null);
-        return NextResponse.json(
-          { success: false, error: 'HTML study notes must be 5 MB or smaller.' },
-          { status: 400 }
-        );
-      }
-
-      const inspectMaxEnd = isHtmlUpload ? 5 * 1024 * 1024 - 1 : 4095;
-      let driveHeadRes: Response;
-      try {
-        driveHeadRes = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
-          {
-            headers: {
-              Authorization: `Bearer ${metaTokenJson.accessToken}`,
-              Range: `bytes=0-${inspectMaxEnd}`,
-            },
-            signal: AbortSignal.timeout(15_000),
-          }
-        );
-      } catch (headErr) {
-        if (acquiredInitJti && initPayload?.jti) {
-          await releaseSingleUseTokenPersistent(client, initPayload.jti);
-        }
-        throw headErr;
-      }
-      if (!driveHeadRes.ok) {
-        if (acquiredInitJti && initPayload?.jti) {
-          await releaseSingleUseTokenPersistent(client, initPayload.jti);
-        }
-        return NextResponse.json(
-          { success: false, error: 'Unable to inspect uploaded file content on Google Drive.' },
-          { status: 502 }
-        );
-      }
-      const headBytes = new Uint8Array(await driveHeadRes.arrayBuffer());
-      const resolvedDriveSize = driveSize || headBytes.length;
-      const serverCheck = inspectFileSignatureAndContent(
-        String(driveMeta?.name || fileName || 'document.pdf'),
-        driveMeta?.mimeType || undefined,
-        headBytes,
-        resolvedDriveSize
-      );
-      if (!serverCheck.valid) {
-        await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}`,
-          {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${metaTokenJson.accessToken}` },
-            signal: AbortSignal.timeout(8_000),
-          }
-        ).catch(() => null);
-        return NextResponse.json(
-          {
-            success: false,
-            error: serverCheck.error || 'Uploaded file failed server-side content verification and was removed.',
-          },
-          { status: 400 }
-        );
-      }
-
       const deleteOrphanDriveFile = async () => {
         await fetch(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}`,
@@ -495,6 +407,50 @@ export async function POST(req: NextRequest) {
           }
         ).catch(() => null);
       };
+
+      // Validate strictly via Google Drive JSON metadata (0 file bytes transferred through Vercel)
+      const resolvedDriveName = String(driveMeta?.name || fileName || 'document.pdf');
+      const isHtmlUpload =
+        Boolean(driveMeta?.mimeType && driveMeta.mimeType.toLowerCase().includes('html')) ||
+        /\.(?:html|htm)$/i.test(resolvedDriveName);
+      const driveSize =
+        driveMeta?.size !== undefined && driveMeta?.size !== null && driveMeta?.size !== ''
+          ? Number(driveMeta.size)
+          : undefined;
+
+      if (isHtmlUpload && typeof driveSize === 'number' && driveSize > 5 * 1024 * 1024) {
+        await deleteOrphanDriveFile();
+        return NextResponse.json(
+          { success: false, error: 'HTML study notes must be 5 MB or smaller.' },
+          { status: 400 }
+        );
+      }
+
+      const metaCheck = validateFileMetadataOnly(
+        resolvedDriveName,
+        driveMeta?.mimeType || undefined,
+        driveSize
+      );
+      if (!metaCheck.valid) {
+        await deleteOrphanDriveFile();
+        return NextResponse.json(
+          {
+            success: false,
+            error: metaCheck.error || 'Uploaded file failed metadata validation and was removed.',
+          },
+          { status: 400 }
+        );
+      }
+
+      if (!adminSession && coordSession && initPayload?.jti) {
+        const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
+        if (!jtiFresh) {
+          return NextResponse.json(
+            { success: false, error: 'Upload session token has already been used.' },
+            { status: 403 }
+          );
+        }
+      }
 
       let finRes: Response;
       let finText = '';

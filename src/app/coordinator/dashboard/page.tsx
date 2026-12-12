@@ -321,6 +321,7 @@ function DashboardContent() {
   const [adminMessagesTableMissing, setAdminMessagesTableMissing] = useState(false);
   const [replyToAdminText, setReplyToAdminText] = useState('');
   const [isSendingAdminReply, setIsSendingAdminReply] = useState(false);
+  const sendingAdminReplyRef = useRef(false);
   const autoMarkingSeenRef = useRef<Set<string>>(new Set());
   const lastMessagesRefreshRef = useRef<number>(0);
   const [isSyncingSeenStatus, setIsSyncingSeenStatus] = useState(false);
@@ -331,6 +332,7 @@ function DashboardContent() {
   const [issueDescription, setIssueDescription] = useState('');
   const [isLoadingIssues, setIsLoadingIssues] = useState(false);
   const [isSubmittingIssue, setIsSubmittingIssue] = useState(false);
+  const submittingIssueRef = useRef(false);
   const [issuesError, setIssuesError] = useState<string | null>(null);
 
   // Lazy section tracking so Coordinator only fetches data for the specific tab they tap
@@ -394,7 +396,7 @@ function DashboardContent() {
 
   const handleSubmitIssue = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmittingIssue) return;
+    if (submittingIssueRef.current || isSubmittingIssue) return;
     if (!issueSubject.trim()) {
       showToast('Please enter an Issue Subject / Title.');
       return;
@@ -404,6 +406,7 @@ function DashboardContent() {
       return;
     }
 
+    submittingIssueRef.current = true;
     setIsSubmittingIssue(true);
     setIssuesError(null);
     try {
@@ -434,6 +437,7 @@ function DashboardContent() {
       setIssuesError('Network error while submitting issue.');
       showToast('Network error while submitting issue.');
     } finally {
+      submittingIssueRef.current = false;
       setIsSubmittingIssue(false);
     }
   };
@@ -527,13 +531,14 @@ function DashboardContent() {
 
   const handleSendReplyToAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSendingAdminReply) return;
+    if (sendingAdminReplyRef.current || isSendingAdminReply) return;
     const cleanText = replyToAdminText.trim();
     if (!cleanText) {
       showToast('Please write a message before sending.');
       return;
     }
 
+    sendingAdminReplyRef.current = true;
     setIsSendingAdminReply(true);
     setAdminMessagesError(null);
     try {
@@ -556,6 +561,7 @@ function DashboardContent() {
       setAdminMessagesError('Network error while sending message.');
       showToast('Network error while sending message.');
     } finally {
+      sendingAdminReplyRef.current = false;
       setIsSendingAdminReply(false);
     }
   };
@@ -3723,7 +3729,7 @@ function DashboardContent() {
                   <button
                     type="submit"
                     disabled={isSubmittingIssue}
-                    className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-70 text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
+                    className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-70 disabled:cursor-not-allowed disabled:pointer-events-none text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
                   >
                     {isSubmittingIssue ? (
                       <>
@@ -3966,7 +3972,7 @@ function DashboardContent() {
                   <button
                     type="submit"
                     disabled={isSendingAdminReply || !replyToAdminText.trim()}
-                    className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
+                    className="inline-flex items-center space-x-2 px-6 py-3 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] disabled:opacity-60 disabled:cursor-not-allowed disabled:pointer-events-none text-white text-xs sm:text-sm font-bold shadow-sm transition-all cursor-pointer"
                   >
                     {isSendingAdminReply ? (
                       <>

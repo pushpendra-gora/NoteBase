@@ -273,7 +273,7 @@ export default function AdminIssuesPanel({
                           type="button"
                           disabled={isBusy}
                           onClick={() => onToggleResolve(issue.id, 'Resolved')}
-                          className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-60"
+                          className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed disabled:pointer-events-none"
                         >
                           {isBusy ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -287,7 +287,7 @@ export default function AdminIssuesPanel({
                           type="button"
                           disabled={isBusy}
                           onClick={() => onToggleResolve(issue.id, 'Open')}
-                          className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
+                          className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed disabled:pointer-events-none"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>Reopen</span>
@@ -298,7 +298,7 @@ export default function AdminIssuesPanel({
                         type="button"
                         disabled={isBusy}
                         onClick={() => onDeleteSingle(issue.id)}
-                        className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
+                        className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed disabled:pointer-events-none"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete</span>
