@@ -8,8 +8,8 @@ let cachedTransparentLogoBytes: Uint8Array | null = null;
 let inflightLogoPromise: Promise<Uint8Array> | null = null;
 
 /**
- * Loads `/logo.png` strictly in the browser and converts light/white card pixels to transparent
- * so only the clean NoteBase emblem is stamped over PDF pages without obscuring text or diagrams.
+ * Loads `/logo.png` strictly in the browser, removes its white/grey card background,
+ * and composes a clean transparent PNG with the NoteBase emblem and "NoteBase" label directly below it.
  */
 async function getTransparentLogoPngBytes(): Promise<Uint8Array> {
   if (cachedTransparentLogoBytes) {
@@ -26,7 +26,7 @@ async function getTransparentLogoPngBytes(): Promise<Uint8Array> {
     }
     const rawBytes = new Uint8Array(await res.arrayBuffer());
 
-    // Process through offscreen HTML5 Canvas to remove white card background & outer border
+    // Process through offscreen HTML5 Canvas to remove white card background & compose emblem + "NoteBase" text
     try {
       if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
         const blobUrl = URL.createObjectURL(new Blob([rawBytes], { type: 'image/png' }));
@@ -40,40 +40,105 @@ async function getTransparentLogoPngBytes(): Promise<Uint8Array> {
 
           const w = img.naturalWidth || img.width || 512;
           const h = img.naturalHeight || img.height || 512;
-          const canvas = document.createElement('canvas');
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, w, h);
-            const imgData = ctx.getImageData(0, 0, w, h);
+          const logoCanvas = document.createElement('canvas');
+          logoCanvas.width = w;
+          logoCanvas.height = h;
+          const logoCtx = logoCanvas.getContext('2d');
+          if (logoCtx) {
+            logoCtx.drawImage(img, 0, 0, w, h);
+            const imgData = logoCtx.getImageData(0, 0, w, h);
             const data = imgData.data;
 
-            for (let i = 0; i < data.length; i += 4) {
-              const r = data[i];
-              const g = data[i + 1];
-              const b = data[i + 2];
-              const a = data[i + 3];
-              if (a === 0) continue;
+            let minX = w;
+            let minY = h;
+            let maxX = -1;
+            let maxY = -1;
 
-              const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-              // Remove pure white & faint grey rounded-border background; keep dark NoteBase emblem smooth
-              if (lum >= 200) {
-                data[i + 3] = 0;
-              } else if (lum > 110) {
-                const factor = Math.max(0, Math.min(1, (200 - lum) / 90));
-                data[i + 3] = Math.round(a * factor);
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) {
+                const i = (y * w + x) * 4;
+                const r = data[i];
+                const g = data[i + 1];
+                const b = data[i + 2];
+                const a = data[i + 3];
+                if (a === 0) continue;
+
+                const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                // Remove pure white & faint grey rounded-border background; keep dark NoteBase emblem smooth
+                if (lum >= 200) {
+                  data[i + 3] = 0;
+                } else if (lum > 110) {
+                  const factor = Math.max(0, Math.min(1, (200 - lum) / 90));
+                  data[i + 3] = Math.round(a * factor);
+                }
+
+                if (data[i + 3] > 24) {
+                  if (x < minX) minX = x;
+                  if (x > maxX) maxX = x;
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
               }
             }
 
-            ctx.putImageData(imgData, 0, 0);
-            const pngBlob = await new Promise<Blob | null>((resolve) =>
-              canvas.toBlob((out) => resolve(out), 'image/png')
-            );
-            if (pngBlob && pngBlob.size > 0) {
-              const processed = new Uint8Array(await pngBlob.arrayBuffer());
-              cachedTransparentLogoBytes = processed;
-              return processed;
+            logoCtx.putImageData(imgData, 0, 0);
+
+            const hasBounds = maxX >= minX && maxY >= minY;
+            const cropX = hasBounds ? minX : 0;
+            const cropY = hasBounds ? minY : 0;
+            const cropW = hasBounds ? maxX - minX + 1 : w;
+            const cropH = hasBounds ? maxY - minY + 1 : h;
+
+            const pad = Math.max(8, Math.round(cropW * 0.06));
+            const gap = Math.max(10, Math.round(cropH * 0.09));
+            let fontSize = Math.max(24, Math.round(cropW * 0.23));
+
+            const outCanvas = document.createElement('canvas');
+            const outCtx = outCanvas.getContext('2d');
+            if (outCtx) {
+              const fontFamily =
+                '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+              outCtx.font = `800 ${fontSize}px ${fontFamily}`;
+              const measuredW = outCtx.measureText('NoteBase').width;
+              const maxTextW = cropW * 1.15;
+              if (measuredW > maxTextW && measuredW > 0) {
+                fontSize = Math.max(18, Math.floor((fontSize * maxTextW) / measuredW));
+                outCtx.font = `800 ${fontSize}px ${fontFamily}`;
+              }
+              const finalTextW = Math.ceil(outCtx.measureText('NoteBase').width);
+              const textBlockH = Math.ceil(fontSize * 1.12);
+
+              const outW = Math.max(cropW, finalTextW) + pad * 2;
+              const outH = pad + cropH + gap + textBlockH + pad;
+              outCanvas.width = outW;
+              outCanvas.height = outH;
+
+              outCtx.drawImage(
+                logoCanvas,
+                cropX,
+                cropY,
+                cropW,
+                cropH,
+                Math.round((outW - cropW) / 2),
+                pad,
+                cropW,
+                cropH
+              );
+
+              outCtx.font = `800 ${fontSize}px ${fontFamily}`;
+              outCtx.fillStyle = '#0f172a';
+              outCtx.textAlign = 'center';
+              outCtx.textBaseline = 'top';
+              outCtx.fillText('NoteBase', outW / 2, pad + cropH + gap);
+
+              const pngBlob = await new Promise<Blob | null>((resolve) =>
+                outCanvas.toBlob((out) => resolve(out), 'image/png')
+              );
+              if (pngBlob && pngBlob.size > 0) {
+                const processed = new Uint8Array(await pngBlob.arrayBuffer());
+                cachedTransparentLogoBytes = processed;
+                return processed;
+              }
             }
           }
         } finally {
@@ -177,7 +242,7 @@ export async function addNoteBaseLogoWatermark(
     const angle = (((page.getRotation()?.angle ?? 0) % 360) + 360) % 360;
     const minDim = Math.min(boxW, boxH);
     const targetSize = Math.max(72, Math.min(minDim * 0.42, 300));
-    const scaled = logoImage.scaleToFit(targetSize, targetSize);
+    const scaled = logoImage.scaleToFit(targetSize, targetSize * 1.4);
     const drawW = scaled.width;
     const drawH = scaled.height;
 
