@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'notebase-shell-v14';
+const CACHE_VERSION = 'notebase-shell-v15';
 const STATIC_CACHE_NAME = 'notebase-static-v1';
 const SHELL_URLS = ['/', '/results', '/download', '/logo.png?v=4', '/favicon.ico?v=4'];
 const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results', '/download']);

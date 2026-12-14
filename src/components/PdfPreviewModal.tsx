@@ -423,22 +423,67 @@ export default function PdfPreviewModal({
       });
     };
 
+    const fetchViaBrowserDirectDrive = async (
+      targetUrl: string,
+      expectedCategory: 'pdf' | 'image' | 'html'
+    ): Promise<{ blob: Blob; mimeType: string } | null> => {
+      if (!targetUrl) return null;
+      const gId = extractGoogleDriveId(targetUrl);
+      const urls: string[] = [];
+      if (gId) {
+        if (expectedCategory === 'image') {
+          urls.push(
+            `https://lh3.googleusercontent.com/d/${gId}=w2400`,
+            `https://drive.google.com/thumbnail?id=${gId}&sz=w2400`,
+            `https://drive.usercontent.google.com/download?id=${gId}&export=download&confirm=t`
+          );
+        } else {
+          urls.push(`https://drive.usercontent.google.com/download?id=${gId}&export=download&confirm=t`);
+        }
+      } else if (/^https:\/\//i.test(targetUrl)) {
+        urls.push(targetUrl);
+      }
+
+      for (const candidate of urls) {
+        if (cancelled) return null;
+        try {
+          const res = await fetch(candidate, {
+            mode: 'cors',
+            credentials: 'omit',
+            signal: bgController.signal,
+          });
+          if (!res.ok) continue;
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (expectedCategory !== 'html' && ct.includes('text/html')) {
+            continue;
+          }
+          const blob = await res.blob();
+          if (!blob || blob.size <= 0) continue;
+          if (expectedCategory === 'pdf') {
+            const headBuf = await blob.slice(0, 16).arrayBuffer();
+            const headStr = new TextDecoder().decode(headBuf);
+            if (!headStr.includes('%PDF-')) continue;
+          }
+          return {
+            blob,
+            mimeType: blob.type || ct || (expectedCategory === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+          };
+        } catch {
+          // CORS or network restrictions gracefully fall through to iframe/img
+        }
+      }
+      return null;
+    };
+
     if (fileCategory === 'image') {
       setUseWebPdfFallback(true);
       setIsIframeLoading(Boolean(rawUrl));
-
-      if (!isApp) {
-        if (offlineNow) {
-          setIsIframeLoading(false);
-          setPreviewError('You are currently offline. Please reconnect to view this image.');
-        }
-        return cleanupEffect;
-      }
 
       (async () => {
         const cached = await getOfflineFileBlob(doc.id);
         if (cancelled) return;
         if (cached) {
+          markDocAsCachedOffline(doc.id);
           activeObjectUrl = URL.createObjectURL(cached.blob);
           setOfflineBlobUrl(activeObjectUrl);
           setIsIframeLoading(false);
@@ -448,12 +493,16 @@ export default function PdfPreviewModal({
         if (offlineNow) {
           setIsIframeLoading(false);
           setPreviewError(
-            'This image is not saved in your offline app cache yet. Please connect to the internet once to open and cache it.'
+            'This image is not saved in your offline cache yet. Please connect to the internet once to open and cache it.'
           );
           return;
         }
+        if (!rawUrl) {
+          setIsIframeLoading(false);
+          return;
+        }
         // Online inside Android App: fetch directly from Google Drive via native bridge (zero Vercel traffic)
-        if (rawUrl && bridge?.fetchDirectDriveBase64) {
+        if (isApp && bridge?.fetchDirectDriveBase64) {
           const direct = await fetchViaAndroidDirectDrive(rawUrl);
           if (direct && !cancelled && direct.blob.size > 0) {
             const saved = await saveOfflineFileBlob(
@@ -472,6 +521,23 @@ export default function PdfPreviewModal({
               onWebLoadedRef.current?.(doc.id, true);
             }
           }
+          return;
+        }
+        // Browser: cache directly from Google Drive CDN if CORS allows (zero Vercel traffic)
+        if (!isApp) {
+          const direct = await fetchViaBrowserDirectDrive(rawUrl, 'image');
+          if (direct && !cancelled && direct.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(
+              doc.id,
+              direct.blob,
+              direct.mimeType || 'image/png',
+              doc.title
+            );
+            if (saved && !cancelled) {
+              markDocAsCachedOffline(doc.id);
+              onWebLoadedRef.current?.(doc.id, true);
+            }
+          }
         }
       })();
 
@@ -487,18 +553,17 @@ export default function PdfPreviewModal({
       setIsIframeLoading(Boolean(htmlEmbedCheck));
 
       (async () => {
-        if (isApp) {
-          const cached = await getOfflineFileBlob(doc.id);
+        const cached = await getOfflineFileBlob(doc.id);
+        if (cancelled) return;
+        if (cached) {
+          const text = await cached.blob.text().catch(() => '');
           if (cancelled) return;
-          if (cached) {
-            const text = await cached.blob.text().catch(() => '');
-            if (cancelled) return;
-            if (text) {
-              setHtmlContent(text);
-              setIsIframeLoading(false);
-              onWebLoadedRef.current?.(doc.id, true);
-              return;
-            }
+          if (text) {
+            markDocAsCachedOffline(doc.id);
+            setHtmlContent(text);
+            setIsIframeLoading(false);
+            onWebLoadedRef.current?.(doc.id, true);
+            return;
           }
         }
         if (!rawUrl) {
@@ -508,9 +573,7 @@ export default function PdfPreviewModal({
         if (offlineNow) {
           setIsIframeLoading(false);
           setPreviewError(
-            isApp
-              ? 'This HTML file is not saved in your offline app cache yet. Please connect to the internet once to open and cache it.'
-              : 'You are currently offline. Please reconnect to view this HTML file.'
+            'This HTML file is not saved in your offline cache yet. Please connect to the internet once to open and cache it.'
           );
           return;
         }
@@ -518,6 +581,21 @@ export default function PdfPreviewModal({
         // Inside Android App: download HTML directly from Google Drive via native bridge (zero Vercel traffic)
         if (isApp && bridge?.fetchDirectDriveBase64) {
           const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          if (direct && !cancelled) {
+            const htmlText = await direct.blob.text().catch(() => '');
+            if (htmlText && !cancelled) {
+              setHtmlContent(htmlText);
+              setIsIframeLoading(false);
+              const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
+              if (saved && !cancelled) {
+                markDocAsCachedOffline(doc.id);
+              }
+              onWebLoadedRef.current?.(doc.id, Boolean(saved));
+              return;
+            }
+          }
+        } else if (!isApp) {
+          const direct = await fetchViaBrowserDirectDrive(rawUrl, 'html');
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
             if (htmlText && !cancelled) {
@@ -557,10 +635,10 @@ export default function PdfPreviewModal({
         const trustedEmbedUrl = normalizeTrustedEmbedUrl(candidateEmbedUrl, allowedHosts);
         setIsIframeLoading(Boolean(trustedEmbedUrl));
 
-        if (isLectureVideo || !isApp) {
+        if (isLectureVideo) {
           if (offlineNow && rawUrl) {
             setIsIframeLoading(false);
-            setPreviewError('You are currently offline. Please reconnect to view this material.');
+            setPreviewError('You are currently offline. Please reconnect to view this video lecture.');
           } else if (rawUrl && !trustedEmbedUrl) {
             setIsIframeLoading(false);
             setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
@@ -572,11 +650,20 @@ export default function PdfPreviewModal({
         if (cancelled) return;
         if (cached) {
           markDocAsCachedOffline(doc.id);
+          if (!isApp) {
+            const objUrl = URL.createObjectURL(cached.blob);
+            activeObjectUrl = objUrl;
+            setOfflineBlobUrl(objUrl);
+            setPreviewError(null);
+            setIsIframeLoading(false);
+            onWebLoadedRef.current?.(doc.id, true);
+            return;
+          }
           // Android WebView cannot render blob: PDFs inline in <iframe>; only allow fallback embed when online
           if (offlineNow) {
             setIsIframeLoading(false);
             setPreviewError(
-              'Offline PDF fallback requires an updated Student App native viewer. Please reconnect to open this file.'
+              'Offline PDF fallback requires an updated native viewer. Please reconnect to open this file.'
             );
             return;
           }
@@ -590,13 +677,25 @@ export default function PdfPreviewModal({
         if (offlineNow) {
           setIsIframeLoading(false);
           setPreviewError(
-            'This PDF is not saved in your offline app cache yet. Please connect to the internet once to open and store it offline.'
+            'This PDF is not saved in your offline cache yet. Please connect to the internet once to open and store it offline.'
           );
           return;
         }
         if (!trustedEmbedUrl && rawUrl) {
           setIsIframeLoading(false);
           setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+        }
+        if (!isApp && rawUrl) {
+          // Cache PDF directly from Google Drive in browser IndexedDB when CORS permits (zero Vercel traffic)
+          const direct = await fetchViaBrowserDirectDrive(rawUrl, 'pdf');
+          if (direct && !cancelled && direct.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
+            if (saved && !cancelled) {
+              markDocAsCachedOffline(doc.id);
+              onWebLoadedRef.current?.(doc.id, true);
+            }
+          }
+          return;
         }
         // Fallback offline PDF cache inside app via direct Google Drive download (zero Vercel traffic)
         if (rawUrl && activeBridge?.fetchDirectDriveBase64) {

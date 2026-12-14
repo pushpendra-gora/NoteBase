@@ -72,7 +72,7 @@ export function waitForAndroidBridgeReady(timeoutMs = 1500): Promise<any> {
 }
 
 function openOfflineDb(): Promise<IDBDatabase | null> {
-  if (!isAndroidStudentApp() || typeof indexedDB === 'undefined') {
+  if (typeof window === 'undefined' || typeof indexedDB === 'undefined') {
     return Promise.resolve(null);
   }
   return new Promise((resolve) => {
@@ -187,11 +187,11 @@ export async function removeOfflineFileBlob(docId: string): Promise<void> {
 }
 
 /**
- * Returns all document metadata entries that were previously opened by the student
+ * Returns all document metadata entries that were previously opened
  * and saved in `notebase_cached_pdf_docs`.
  */
 export function getSavedOfflineDocsMap(): Record<string, NoteDocument> {
-  if (!isAndroidStudentApp()) return {};
+  if (typeof window === 'undefined') return {};
   try {
     const raw = localStorage.getItem('notebase_cached_pdf_docs');
     if (!raw) return {};
@@ -203,7 +203,7 @@ export function getSavedOfflineDocsMap(): Record<string, NoteDocument> {
 }
 
 export function getSavedCachedIdSet(): Set<string> {
-  if (!isAndroidStudentApp()) return new Set();
+  if (typeof window === 'undefined') return new Set();
   try {
     const raw = localStorage.getItem('notebase_cached_pdf_ids');
     if (!raw) return new Set();
@@ -215,7 +215,7 @@ export function getSavedCachedIdSet(): Set<string> {
 }
 
 export function markDocAsCachedOffline(docId: string) {
-  if (!isAndroidStudentApp() || !docId) return;
+  if (typeof window === 'undefined' || !docId) return;
   try {
     const ids = getSavedCachedIdSet();
     if (!ids.has(docId)) {
@@ -223,6 +223,27 @@ export function markDocAsCachedOffline(docId: string) {
       localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(ids)));
     }
   } catch {}
+}
+
+export function unmarkDocCachedOffline(docId: string) {
+  if (typeof window === 'undefined' || !docId) return;
+  try {
+    const ids = getSavedCachedIdSet();
+    if (ids.delete(docId)) {
+      localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(ids)));
+    }
+  } catch {}
+  try {
+    const docsRaw = localStorage.getItem('notebase_cached_pdf_docs');
+    if (docsRaw) {
+      const docsMap = JSON.parse(docsRaw);
+      if (docsMap && typeof docsMap === 'object' && docId in docsMap) {
+        delete docsMap[docId];
+        localStorage.setItem('notebase_cached_pdf_docs', JSON.stringify(docsMap));
+      }
+    }
+  } catch {}
+  removeOfflineFileBlob(docId).catch(() => {});
 }
 
 export function isDeviceOffline(): boolean {

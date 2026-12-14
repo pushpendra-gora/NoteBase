@@ -161,8 +161,8 @@ function ResultsContent() {
       }
       modalHistoryPushedRef.current = true;
 
-      // Save previously opened file metadata strictly inside the Android Student App (never in normal browsers)
-      if (isAndroidStudentApp() && (doc.file_url || doc.file_path)) {
+      // Remember opened file metadata locally so cached files stay tracked across sessions
+      if (doc.file_url || doc.file_path) {
         try {
           const raw = localStorage.getItem('notebase_cached_pdf_docs');
           const map = raw ? JSON.parse(raw) : {};
@@ -422,7 +422,6 @@ function ResultsContent() {
       const savedMeta = localStorage.getItem('notebase_real_pdf_meta');
       if (savedMeta) setRealPdfMeta(JSON.parse(savedMeta));
     } catch {}
-    if (!appMode) return;
 
     try {
       const savedCached = localStorage.getItem('notebase_cached_pdf_ids');
@@ -457,11 +456,11 @@ function ResultsContent() {
     };
   }, [activeDoc]);
 
-  // Locally saved & previously opened document metadata (ONLY inside Android Student App)
+  // Locally saved & previously opened document metadata
   const allSavedOfflineDocs = useMemo<NoteDocument[]>(() => {
-    if (!isAndroidApp) return [];
+    if (!hasMounted) return [];
     const map = getSavedOfflineDocsMap();
-    const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
+    const bridge = isAndroidApp && isAndroidBridgeReady() ? getAndroidBridge() : null;
     return Object.values(map).filter((doc) => {
       if (!doc || !doc.id) return false;
       const hasFile = Boolean(doc.file_url || doc.file_path);
@@ -473,7 +472,7 @@ function ResultsContent() {
       } catch {}
       return inCachedSet || onAndroidDisk;
     });
-  }, [isAndroidApp, cachedPdfIds, activeDoc, bridgeReadyTick]);
+  }, [hasMounted, isAndroidApp, cachedPdfIds, activeDoc, bridgeReadyTick]);
 
   // Real PDF metadata (exact page count & size measured from actual PDF files)
   const [realPdfMeta, setRealPdfMeta] = useState<Record<string, { pages: number; size: string }>>({});
@@ -561,15 +560,19 @@ function ResultsContent() {
         const docsKey = `notebase_docs_${year}_${branch}_${semester}_${type}`;
         const initial: Record<string, NoteDocument[]> = {};
         const savedDocs = localStorage.getItem(docsKey);
-        if (savedDocs) {
-          Object.assign(initial, JSON.parse(savedDocs));
-        }
-        const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === docTargetType);
-        for (const doc of localDocs) {
-          if (doc.subject) {
-            const existing = initial[doc.subject] || [];
-            if (!existing.some((d) => d.id === doc.id)) {
-              initial[doc.subject] = [...existing, doc];
+        if (savedDocs !== null) {
+          const parsedSaved = JSON.parse(savedDocs);
+          if (parsedSaved && typeof parsedSaved === 'object') {
+            Object.assign(initial, parsedSaved);
+          }
+        } else {
+          const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === docTargetType);
+          for (const doc of localDocs) {
+            if (doc.subject) {
+              const existing = initial[doc.subject] || [];
+              if (!existing.some((d) => d.id === doc.id)) {
+                initial[doc.subject] = [...existing, doc];
+              }
             }
           }
         }
@@ -623,6 +626,122 @@ function ResultsContent() {
             localStorage.setItem(`notebase_cloud_subjs_${year}_${branch}_${semester}`, JSON.stringify(cloudSubjs));
           } catch {}
           saveSubjectsFor(year, branch, semester, cloudSubjs);
+
+          // Prune any deleted subjects from UI snapshots so removed subjects never reappear offline
+          try {
+            const validAllLower = new Set(cloudSubjs.map((s) => s.title.trim().toLowerCase()));
+            const validLabLower = new Set(
+              cloudSubjs.filter((s) => s.category === 'Lab').map((s) => s.title.trim().toLowerCase())
+            );
+            const validRegularLower = new Set(
+              cloudSubjs.filter((s) => s.category !== 'Lab').map((s) => s.title.trim().toLowerCase())
+            );
+
+            for (const t of ['Notes', 'PYQ', 'Lab Manual'] as const) {
+              const allowedSet = t === 'Lab Manual' ? validLabLower : validRegularLower;
+              const dk = `notebase_docs_${year}_${branch}_${semester}_${t}`;
+              const rawDocsMap = localStorage.getItem(dk);
+              if (rawDocsMap) {
+                const docsMap: Record<string, NoteDocument[]> = JSON.parse(rawDocsMap);
+                if (docsMap && typeof docsMap === 'object') {
+                  let changed = false;
+                  for (const subjKey of Object.keys(docsMap)) {
+                    if (!allowedSet.has(subjKey.trim().toLowerCase())) {
+                      delete docsMap[subjKey];
+                      changed = true;
+                    }
+                  }
+                  if (changed) {
+                    localStorage.setItem(dk, JSON.stringify(docsMap));
+                  }
+                }
+              }
+            }
+
+            // Also prune scopedDocsState in memory for active type if it holds deleted subject keys
+            const activeAllowedSet = isLabManual ? validLabLower : type === 'Lectures' ? validAllLower : validRegularLower;
+            if (type !== 'Lectures') {
+              setScopedDocsState((prev) => {
+                if (prev.scope !== `${year}___${branch}___${semester}___${type}`) return prev;
+                let changed = false;
+                const nextData = { ...prev.data };
+                for (const subjKey of Object.keys(nextData)) {
+                  if (!activeAllowedSet.has(subjKey.trim().toLowerCase())) {
+                    delete nextData[subjKey];
+                    changed = true;
+                  }
+                }
+                return changed ? { ...prev, data: nextData } : prev;
+              });
+            } else {
+              setScopedLecturesState((prev) => {
+                if (prev.scope !== `${year}___${branch}___${semester}___${type}`) return prev;
+                let changed = false;
+                const nextData = { ...prev.data };
+                for (const subjKey of Object.keys(nextData)) {
+                  if (!validRegularLower.has(subjKey.trim().toLowerCase())) {
+                    delete nextData[subjKey];
+                    changed = true;
+                  }
+                }
+                return changed ? { ...prev, data: nextData } : prev;
+              });
+            }
+
+            // Clear stale active subject selection if removed on server
+            for (const t of ['Notes', 'PYQ', 'Lab Manual', 'Lectures'] as const) {
+              const ak = `notebase_active_subj_${year}_${branch}_${semester}_${t}`;
+              const savedSel = localStorage.getItem(ak);
+              const targetSet = t === 'Lab Manual' ? validLabLower : validRegularLower;
+              if (savedSel && !targetSet.has(savedSel.trim().toLowerCase())) {
+                localStorage.removeItem(ak);
+              }
+            }
+
+            // Prune deleted subject items from notehub_custom_documents & notehub_custom_lectures in this scope
+            const rawCustomDocs = localStorage.getItem('notehub_custom_documents');
+            if (rawCustomDocs) {
+              const parsedCustomDocs: NoteDocument[] = JSON.parse(rawCustomDocs);
+              if (Array.isArray(parsedCustomDocs)) {
+                const prunedDocs = parsedCustomDocs.filter(
+                  (d) =>
+                    !(
+                      d &&
+                      d.year === year &&
+                      d.branch === branch &&
+                      d.semester === semester &&
+                      d.subject &&
+                      !validAllLower.has(d.subject.trim().toLowerCase())
+                    )
+                );
+                if (prunedDocs.length !== parsedCustomDocs.length) {
+                  localStorage.setItem('notehub_custom_documents', JSON.stringify(prunedDocs));
+                }
+              }
+            }
+
+            const rawCustomLecs = localStorage.getItem('notehub_custom_lectures');
+            if (rawCustomLecs) {
+              const parsedCustomLecs: any[] = JSON.parse(rawCustomLecs);
+              if (Array.isArray(parsedCustomLecs)) {
+                const prunedLecs = parsedCustomLecs.filter(
+                  (l) =>
+                    !(
+                      l &&
+                      l.year === year &&
+                      l.branch === branch &&
+                      l.semester === semester &&
+                      l.subject &&
+                      !validAllLower.has(l.subject.trim().toLowerCase())
+                    )
+                );
+                if (prunedLecs.length !== parsedCustomLecs.length) {
+                  localStorage.setItem('notehub_custom_lectures', JSON.stringify(prunedLecs));
+                }
+              }
+            }
+          } catch {}
+
           setSubjectsVersion((v) => v + 1);
         }
         setIsLoadingSubjects(false);
@@ -635,11 +754,15 @@ function ResultsContent() {
     };
   }, [year, branch, semester, type, isLabManual, isOffline]);
 
-  // Retrieve subjects (or Labs when type === 'Lab Manual') belonging to this Year, Branch, and Semester
+  // Retrieve subjects (or Labs when type === 'Lab Manual') belonging strictly to last synced/cached snapshot for this Year, Branch, and Semester
   const subjectsList = useMemo(() => {
     if (!hasMounted || !year || !branch || !semester || !type) return [];
     const mergedMap = new Map<string, SubjectMeta>();
     if (cloudSubjectsLoaded) {
+      for (const c of cloudSubjects) {
+        mergedMap.set(c.title.toLowerCase(), c);
+      }
+    } else if (cloudSubjects.length > 0) {
       for (const c of cloudSubjects) {
         mergedMap.set(c.title.toLowerCase(), c);
       }
@@ -648,42 +771,12 @@ function ResultsContent() {
       for (const s of local) {
         mergedMap.set(s.title.toLowerCase(), s);
       }
-      for (const c of cloudSubjects) {
-        const key = c.title.toLowerCase();
-        const existing = mergedMap.get(key);
-        mergedMap.set(key, existing ? { ...existing, ...c, category: c.category || existing.category } : c);
-      }
     }
 
-    const filtered = Array.from(mergedMap.values()).filter((s) =>
+    return Array.from(mergedMap.values()).filter((s) =>
       isLabManual ? s.category === 'Lab' : s.category !== 'Lab'
     );
-
-    if (isOffline && isAndroidApp && type !== 'Lectures') {
-      const seenTitles = new Set(Array.from(mergedMap.keys()));
-      for (const doc of allSavedOfflineDocs) {
-        if (
-          doc.year === year &&
-          doc.branch === branch &&
-          doc.semester === semester &&
-          doc.type === docTargetType &&
-          doc.subject &&
-          !seenTitles.has(doc.subject.toLowerCase())
-        ) {
-          seenTitles.add(doc.subject.toLowerCase());
-          filtered.push({
-            title: doc.subject,
-            code: doc.code || 'OFF',
-            category: isLabManual ? 'Lab' : 'Subject',
-            unitSnippets: [],
-            pyqSnippets: [],
-          });
-        }
-      }
-    }
-
-    return filtered;
-  }, [hasMounted, year, branch, semester, type, isLabManual, docTargetType, isOffline, isAndroidApp, subjectsVersion, cloudSubjects, cloudSubjectsLoaded, allSavedOfflineDocs]);
+  }, [hasMounted, year, branch, semester, type, isLabManual, subjectsVersion, cloudSubjects, cloudSubjectsLoaded]);
 
   const subjectStripRef = useRef<HTMLDivElement>(null);
   const [subjectScrollBar, setSubjectScrollBar] = useState({
@@ -856,15 +949,23 @@ function ResultsContent() {
     inFlightLecturesRef.current.clear();
   }, [year, branch, semester, type]);
 
+  // When returning online after offline mode, allow silent background refresh to reconcile server changes/deletions
+  const prevOfflineRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (prevOfflineRef.current && !isOffline) {
+      fetchedSubjectsRef.current.clear();
+      fetchedLecturesRef.current.clear();
+    }
+    prevOfflineRef.current = isOffline;
+  }, [isOffline]);
+
   // Shared helper to reconcile server docs with localStorage + Android disk & IndexedDB cache
   const reconcileServerDocsWithLocal = async (fetchedDocs: NoteDocument[], scopedSubject?: string) => {
     if (!year || !branch || !semester || !type) return;
     const fetchedIds = new Set(fetchedDocs.map((d) => d.id));
     const deletedIds = new Set<string>();
     const bridge = getAndroidBridge();
-    const idbBlobSet = isAndroidStudentApp()
-      ? new Set(await getAllOfflineBlobIds().catch(() => [] as string[]))
-      : new Set<string>();
+    const idbBlobSet = new Set(await getAllOfflineBlobIds().catch(() => [] as string[]));
 
     try {
       const currentCache = subjectDocsCacheRef.current;
@@ -931,30 +1032,29 @@ function ResultsContent() {
           ? bridge
           : await waitForAndroidBridgeReady(1500)
         : bridge;
+      const hasNativeDiskChecker = typeof diskBridge?.isPdfCachedOnDisk === 'function';
 
-      if (diskBridge?.isPdfCachedOnDisk || isAndroidStudentApp()) {
-        for (const doc of fetchedDocs) {
-          try {
-            const onDisk = Boolean(diskBridge?.isPdfCachedOnDisk?.(doc.id));
-            const inIdb = idbBlobSet.has(doc.id);
-            if (onDisk || inIdb) {
-              detectedDiskOrIdbIds.add(doc.id);
-              if (onDisk && diskBridge?.getCachedPdfMeta) {
-                const rawMeta = diskBridge.getCachedPdfMeta(doc.id);
-                if (rawMeta) {
-                  const parsed = JSON.parse(rawMeta);
-                  pendingMetaUpdates.push({
-                    docId: doc.id,
-                    pages: parsed?.pages || 0,
-                    sizeBytes: parsed?.sizeBytes || 0,
-                  });
-                }
+      for (const doc of fetchedDocs) {
+        try {
+          const onDisk = hasNativeDiskChecker ? Boolean(diskBridge.isPdfCachedOnDisk(doc.id)) : false;
+          const inIdb = idbBlobSet.has(doc.id);
+          if (onDisk || inIdb) {
+            detectedDiskOrIdbIds.add(doc.id);
+            if (onDisk && diskBridge?.getCachedPdfMeta) {
+              const rawMeta = diskBridge.getCachedPdfMeta(doc.id);
+              if (rawMeta) {
+                const parsed = JSON.parse(rawMeta);
+                pendingMetaUpdates.push({
+                  docId: doc.id,
+                  pages: parsed?.pages || 0,
+                  sizeBytes: parsed?.sizeBytes || 0,
+                });
               }
-            } else {
-              absentDiskOrIdbIds.add(doc.id);
             }
-          } catch {}
-        }
+          } else if (!isAndroidStudentApp() || hasNativeDiskChecker) {
+            absentDiskOrIdbIds.add(doc.id);
+          }
+        } catch {}
       }
 
       setCachedPdfIds((prev) => {
@@ -966,15 +1066,13 @@ function ResultsContent() {
         for (const id of Array.from(detectedDiskOrIdbIds)) {
           next.add(id);
         }
-        if (isAndroidStudentApp()) {
-          try {
-            localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
-          } catch {}
-        }
+        try {
+          localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+        } catch {}
         return next;
       });
 
-      if (isAndroidStudentApp() && absentDiskOrIdbIds.size > 0) {
+      if (absentDiskOrIdbIds.size > 0) {
         try {
           const cachedDocsRaw = localStorage.getItem('notebase_cached_pdf_docs');
           if (cachedDocsRaw) {
@@ -1130,11 +1228,17 @@ function ResultsContent() {
       return;
     }
 
-    // Seed local verified documents immediately if not yet in cache so student never waits
-    const localDocs = getDocumentsFor(year, branch, semester).filter(
-      (d) => d.type === docTargetType && d.subject === subjToFetch
-    );
-    if (localDocs.length > 0 && (!subjectDocsCacheRef.current[subjToFetch] || subjectDocsCacheRef.current[subjToFetch].length === 0)) {
+    // Seed from local documents ONLY if no snapshot exists yet for this scope/subject
+    const docsKey = `notebase_docs_${year}_${branch}_${semester}_${type}`;
+    const hasDocsSnapshot =
+      subjToFetch in subjectDocsCacheRef.current ||
+      (typeof window !== 'undefined' && localStorage.getItem(docsKey) !== null);
+    const localDocs = hasDocsSnapshot
+      ? []
+      : getDocumentsFor(year, branch, semester).filter(
+          (d) => d.type === docTargetType && d.subject === subjToFetch
+        );
+    if (localDocs.length > 0) {
       setScopedDocsState((prev) => ({
         scope: capturedScope,
         data: {
@@ -1206,6 +1310,26 @@ function ResultsContent() {
         setDocsFetchError(null);
         await reconcileServerDocsWithLocal(fetchedDocs, subjToFetch);
 
+        // Overwrite notehub_custom_documents slice for this exact subject so deleted docs never linger
+        try {
+          const rawCustom = localStorage.getItem('notehub_custom_documents');
+          const parsedCustom: NoteDocument[] = rawCustom ? JSON.parse(rawCustom) : [];
+          if (Array.isArray(parsedCustom)) {
+            const others = parsedCustom.filter(
+              (d) =>
+                !(
+                  d &&
+                  d.year === year &&
+                  d.branch === branch &&
+                  d.semester === semester &&
+                  d.type === docTargetType &&
+                  d.subject?.toLowerCase() === subjToFetch.toLowerCase()
+                )
+            );
+            localStorage.setItem('notehub_custom_documents', JSON.stringify([...fetchedDocs, ...others]));
+          }
+        } catch {}
+
         if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
           setScopedDocsState((prev) => ({
             scope: capturedScope,
@@ -1233,47 +1357,11 @@ function ResultsContent() {
     return subjectLecturesCache[activeSubject] || [];
   }, [subjectLecturesCache, activeSubject]);
 
-  // Displayed documents strictly for the currently viewed subject (app-only offline shows locally cached files)
+  // Displayed documents strictly reflect the last synced/cached UI snapshot for this subject (identical online & offline)
   const displayedDocuments = useMemo(() => {
     if (!activeSubject) return [];
-    const subjectDocs = subjectDocsCache[activeSubject] || [];
-    if (!isOffline || !isAndroidApp) return subjectDocs;
-
-    const matchingSaved = allSavedOfflineDocs.filter(
-      (d) =>
-        d.year === year &&
-        d.branch === branch &&
-        d.semester === semester &&
-        d.type === docTargetType &&
-        d.subject?.toLowerCase() === activeSubject.toLowerCase()
-    );
-
-    const byId = new Map<string, NoteDocument>();
-    const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
-    for (const d of [...matchingSaved, ...subjectDocs]) {
-      if (!d || !d.id) continue;
-      let onAndroidDisk = false;
-      try {
-        onAndroidDisk = Boolean(bridge?.isPdfCachedOnDisk?.(d.id));
-      } catch {}
-      if (cachedPdfIds.has(d.id) || onAndroidDisk) {
-        byId.set(d.id, d);
-      }
-    }
-    return Array.from(byId.values());
-  }, [
-    subjectDocsCache,
-    activeSubject,
-    isOffline,
-    isAndroidApp,
-    allSavedOfflineDocs,
-    year,
-    branch,
-    semester,
-    docTargetType,
-    cachedPdfIds,
-    bridgeReadyTick,
-  ]);
+    return subjectDocsCache[activeSubject] || [];
+  }, [subjectDocsCache, activeSubject]);
 
   // Check if documents for active subject are loading - never blocks if files are already showing or already fetched!
   const isDocLoadingForActive = useMemo(() => {
@@ -1353,10 +1441,10 @@ function ResultsContent() {
       await waitForAndroidBridgeReady(1200);
     }
 
-    if (isDeviceOffline() && isAndroidStudentApp()) {
+    if (isDeviceOffline()) {
       const localCached = await getOfflineFileBlob(doc.id);
       if (localCached) {
-        const bridge = isAndroidBridgeReady() ? getAndroidBridge() : null;
+        const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? getAndroidBridge() : null;
         if (bridge?.saveBase64ToDownloads) {
           try {
             const buf = await localCached.blob.arrayBuffer();
@@ -1383,6 +1471,20 @@ function ResultsContent() {
           alert('Unable to save offline file to Downloads. Please allow Storage permission or try again.');
           return;
         }
+        const blobUrl = URL.createObjectURL(localCached.blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.setAttribute('download', filename);
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => {
+          URL.revokeObjectURL(blobUrl);
+          try {
+            document.body.removeChild(link);
+          } catch {}
+        }, 1000);
+        triggerDownloadSuccessToast();
+        return;
       }
     }
 
@@ -1658,9 +1760,7 @@ function ResultsContent() {
               <div className="flex items-center space-x-2 min-w-0">
                 <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
                 <span className="truncate">
-                  {isAndroidApp
-                    ? `Offline Mode Active • Showing locally stored files previously opened in app (${allSavedOfflineDocs.length})`
-                    : 'You appear to be offline • Connect to the internet to load notes'}
+                  {`Offline Mode Active • Showing cached subjects & lists (${allSavedOfflineDocs.length} opened file${allSavedOfflineDocs.length === 1 ? '' : 's'} saved)`}
                 </span>
               </div>
             </div>
@@ -2038,13 +2138,13 @@ function ResultsContent() {
               ) : (
                 <div className="bg-white rounded-3xl border border-slate-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
                   <p className="text-base font-bold text-slate-800">
-                    {isOffline && isAndroidApp
-                      ? `No locally saved offline files in ${activeSubject}`
+                    {isOffline && !(activeSubject in subjectDocsCache)
+                      ? `Connect to Internet to Load ${activeSubject}`
                       : `No documents found for this ${isLabManual ? 'lab' : 'subject'}`}
                   </p>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                    {isOffline && isAndroidApp ? (
-                      'Only files that were opened earlier in the app while online are available without internet.'
+                    {isOffline && !(activeSubject in subjectDocsCache) ? (
+                      'This subject has not been opened online on this device yet. Connect once to load its list.'
                     ) : (
                       <>
                         <span className="lg:hidden">Please select another {isLabManual ? 'lab' : 'subject'} from above.</span>
@@ -2105,7 +2205,6 @@ function ResultsContent() {
         onWebLoaded={(docId, isOfflineCached) => {
           if (
             isOfflineCached &&
-            isAndroidStudentApp() &&
             activeDoc &&
             activeDoc.id === docId &&
             (activeDoc.file_url || activeDoc.file_path)

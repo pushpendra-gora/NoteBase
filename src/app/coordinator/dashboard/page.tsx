@@ -104,6 +104,16 @@ import {
 } from '../../../lib/fileValidation';
 import { extractPdfPageCount, formatFileSize } from '../../../lib/pdfMetadata';
 import { normalizeSafeExternalUrl } from '../../../lib/urlSafety';
+import {
+  getAllOfflineBlobIds,
+  getOfflineFileBlob,
+  getSavedCachedIdSet,
+  isAndroidBridgeReady,
+  isAndroidStudentApp,
+  markDocAsCachedOffline,
+  saveOfflineFileBlob,
+  unmarkDocCachedOffline,
+} from '../../../lib/offlineCache';
 import PdfPreviewModal from '../../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../../components/UploadProgressBar';
 
@@ -651,6 +661,42 @@ function DashboardContent() {
 
   // Selected document for preview / edit modal & mobile 3-dot action menu
   const [previewFile, setPreviewFile] = useState<CoordinatorFile | null>(null);
+  const [cachedPdfIds, setCachedPdfIds] = useState<Set<string>>(() => new Set<string>());
+
+  const markCoordinatorDocCached = useCallback((docId: string) => {
+    if (!docId) return;
+    markDocAsCachedOffline(docId);
+    setCachedPdfIds((prev) => {
+      if (prev.has(docId)) return prev;
+      const next = new Set(prev);
+      next.add(docId);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    setCachedPdfIds(getSavedCachedIdSet());
+    let active = true;
+    getAllOfflineBlobIds()
+      .then((idbIds) => {
+        if (!active || idbIds.length === 0) return;
+        setCachedPdfIds((prev) => {
+          const next = new Set(prev);
+          let changed = false;
+          for (const id of idbIds) {
+            if (!next.has(id)) {
+              next.add(id);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [editingFile, setEditingFile] = useState<CoordinatorFile | null>(null);
   const [newEditName, setNewEditName] = useState('');
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
@@ -856,6 +902,17 @@ function DashboardContent() {
   // Lecture Video Link State (used in Upload form when Type === 'Lectures')
   const [lectureLink, setLectureLink] = useState('');
 
+  const isCoordinatorUploadFormReady = Boolean(
+    uploadSemester &&
+      uploadType &&
+      uploadSubject &&
+      availableSubjects.includes(uploadSubject) &&
+      uploadFileName.trim() &&
+      (uploadType === 'Lectures'
+        ? lectureLink.trim()
+        : selectedFileObj && uploadOwner.trim())
+  );
+
   // Lecture List State: only authentic real lectures uploaded for verified coordinator
   const [lecturesList, setLecturesList] = useState<LectureItem[]>([]);
 
@@ -1048,6 +1105,24 @@ function DashboardContent() {
           file_path: d.file_path,
         }));
 
+        // Reconcile local cache state for currently loaded files of this type (detect native disk / IDB cache; never delete valid blobs)
+        try {
+          const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
+          const idbSet = new Set(await getAllOfflineBlobIds().catch(() => [] as string[]));
+          setCachedPdfIds((prev) => {
+            const next = new Set(prev);
+            let changed = false;
+            for (const f of mappedFiles) {
+              const onDisk = Boolean(bridge?.isPdfCachedOnDisk?.(f.id));
+              if ((onDisk || idbSet.has(f.id)) && !next.has(f.id)) {
+                next.add(f.id);
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        } catch {}
+
         setFiles((prev) => {
           const prevSlice = prev.filter((f) => f.type === docType);
           const sameSlice =
@@ -1153,8 +1228,47 @@ function DashboardContent() {
             localStorage.setItem('notehub_custom_lectures', JSON.stringify([...cloudLecs, ...otherBranch]));
           } catch {}
         }
+      } else if (!loadedSectionsRef.current.lectures && typeof window !== 'undefined') {
+        try {
+          const raw = localStorage.getItem('notehub_custom_lectures');
+          const parsed: any[] = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(parsed)) {
+            const cachedLecs: LectureItem[] = parsed
+              .filter((item) => item && item.year === yearParam && isBranchMatch(item.branch || '', branchParam))
+              .map((l) => ({
+                id: l.id,
+                title: l.title,
+                subject: l.subject,
+                semester: l.semester,
+                faculty: l.faculty,
+                link: l.link,
+                date: l.date,
+              }));
+            setLecturesList(cachedLecs);
+          }
+        } catch {}
       }
     } catch {
+      if (!loadedSectionsRef.current.lectures && typeof window !== 'undefined') {
+        try {
+          const raw = localStorage.getItem('notehub_custom_lectures');
+          const parsed: any[] = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(parsed)) {
+            const cachedLecs: LectureItem[] = parsed
+              .filter((item) => item && item.year === yearParam && isBranchMatch(item.branch || '', branchParam))
+              .map((l) => ({
+                id: l.id,
+                title: l.title,
+                subject: l.subject,
+                semester: l.semester,
+                faculty: l.faculty,
+                link: l.link,
+                date: l.date,
+              }));
+            setLecturesList(cachedLecs);
+          }
+        } catch {}
+      }
     } finally {
       inFlightSectionsRef.current.delete('lectures');
       if (!silent) setIsLoadingLectures(false);
@@ -1456,6 +1570,12 @@ function DashboardContent() {
     }
 
     // REGULAR CASE: NOTES, PYQS, OR LAB MANUAL
+    const cleanOwner = uploadOwner.trim();
+    if (!cleanOwner) {
+      showToast('⚠️ Please enter Faculty / Student Name.');
+      return;
+    }
+
     const finalType: 'Notes' | 'PYQ' | 'Lab Manual' =
       uploadType === 'PYQ' ? 'PYQ' : uploadType === 'Lab Manual' ? 'Lab Manual' : 'Notes';
     const fileMeta = selectedFileObj
@@ -1472,7 +1592,7 @@ function DashboardContent() {
       isNonPdfUpload && sourceHintName
         ? resolveDocumentFilename(cleanTitle, sourceHintName)
         : cleanTitle;
-    const finalOwner = uploadOwner.trim() || 'Department Faculty';
+    const finalOwner = cleanOwner;
 
     const uploadStartedAt = Date.now();
     setIsUploading(true);
@@ -1599,6 +1719,17 @@ function DashboardContent() {
 
       saveCustomUploadedDocument(noteDoc);
 
+      // Cache the uploaded File blob locally right away so re-opening doesn't re-download it
+      if (selectedFileObj) {
+        const mime =
+          selectedFileObj.type ||
+          (isPdfFile(selectedFileObj.name, selectedFileObj.type) ? 'application/pdf' : 'application/octet-stream');
+        const savedLocal = await saveOfflineFileBlob(newId, selectedFileObj, mime, finalDisplayName).catch(() => false);
+        if (savedLocal) {
+          markCoordinatorDocCached(newId);
+        }
+      }
+
       const countKey =
         finalType === 'PYQ' ? 'pyqs' : finalType === 'Lab Manual' ? 'labManuals' : 'notes';
       setFiles((prev) => [newFile, ...prev]);
@@ -1670,6 +1801,17 @@ function DashboardContent() {
           }));
         }
         deleteCustomUploadedDocument(id);
+        unmarkDocCachedOffline(id);
+        try {
+          const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
+          bridge?.removeCachedPdf?.(id);
+        } catch {}
+        setCachedPdfIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
         broadcastCombinationSync(yearParam, branchParam, 'documents');
 
         if (result.driveDeleted) {
@@ -1819,8 +1961,55 @@ function DashboardContent() {
     }
   };
 
-  // Handle PDF Download / Direct Open (Real file directly from Google Drive)
-  const handleDownloadFile = (file: CoordinatorFile) => {
+  // Handle PDF Download / Direct Open (Uses local cache when available, else Google Drive)
+  const handleDownloadFile = async (file: CoordinatorFile) => {
+    const safeTitle = (file.name || 'document').replace(/[/\\?%*:|"<>]/g, '_');
+    const filename = resolveDocumentFilename(safeTitle, file.file_url || file.file_path);
+
+    // 1. If already cached in local IndexedDB (uploaded/opened earlier), save directly with 0 network
+    try {
+      const localCached = await getOfflineFileBlob(file.id);
+      if (localCached) {
+        const bridge =
+          typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
+            ? (window as any).NoteBaseAndroid
+            : null;
+        if (bridge?.saveBase64ToDownloads) {
+          const buf = await localCached.blob.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = '';
+          const chunkSize = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+          }
+          const saved = bridge.saveBase64ToDownloads(
+            btoa(binary),
+            filename,
+            localCached.mimeType || 'application/octet-stream'
+          );
+          if (saved) {
+            showToast(`📥 Saved "${filename}" from cache!`);
+            return;
+          }
+        } else {
+          const blobUrl = URL.createObjectURL(localCached.blob);
+          const link = document.createElement('a');
+          link.href = blobUrl;
+          link.setAttribute('download', filename);
+          document.body.appendChild(link);
+          link.click();
+          setTimeout(() => {
+            URL.revokeObjectURL(blobUrl);
+            try {
+              document.body.removeChild(link);
+            } catch {}
+          }, 1000);
+          showToast(`📥 Saved "${filename}" from cache!`);
+          return;
+        }
+      }
+    } catch {}
+
     const safeSource =
       normalizeSafeExternalUrl(file.file_url) || normalizeSafeExternalUrl(file.file_path);
     if (safeSource) {
@@ -1828,8 +2017,6 @@ function DashboardContent() {
       const fileIdMatch =
         safeSource.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
         (safeSource.includes('drive.google.com') ? safeSource.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
-      const safeTitle = (file.name || 'document').replace(/[/\\?%*:|"<>]/g, '_');
-      const filename = resolveDocumentFilename(safeTitle, file.file_url || file.file_path);
 
       if (fileIdMatch && fileIdMatch[1]) {
         downloadUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
@@ -2707,9 +2894,12 @@ function DashboardContent() {
                 
                 {/* 1. Semester Dropdown */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700 block">Semester</label>
+                  <label className="text-xs font-semibold text-slate-700 block">
+                    Semester <span className="text-red-500">*</span>
+                  </label>
                   <div className="relative">
                     <select
+                      required
                       value={uploadSemester}
                       onChange={(e) => {
                         setUploadSemester(e.target.value);
@@ -2726,13 +2916,37 @@ function DashboardContent() {
                   </div>
                 </div>
 
-                {/* 2. Subject / Lab Dropdown */}
+                {/* 2. Material Type Dropdown (Notes, PYQ, Lab Manual, or Lectures) */}
                 <div className="space-y-1.5">
                   <label className="text-xs font-semibold text-slate-700 block">
-                    {uploadType === 'Lab Manual' ? 'Lab' : 'Subject'}
+                    Type <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
                     <select
+                      required
+                      value={uploadType}
+                      onChange={(e) => {
+                        handleUploadTypeSelect(e.target.value as 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures');
+                      }}
+                      className="w-full h-13 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent cursor-pointer pr-10 shadow-sm"
+                    >
+                      <option value="Notes">Notes</option>
+                      <option value="PYQ">PYQ</option>
+                      <option value="Lab Manual">Lab Manual</option>
+                      <option value="Lectures">Lectures</option>
+                    </select>
+                    <ChevronDown className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  </div>
+                </div>
+
+                {/* 3. Subject / Lab Dropdown */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-slate-700 block">
+                    {uploadType === 'Lab Manual' ? 'Lab' : 'Subject'} <span className="text-red-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <select
+                      required
                       disabled={!uploadSemester}
                       value={uploadSubject}
                       onChange={(e) => setUploadSubject(e.target.value)}
@@ -2766,26 +2980,6 @@ function DashboardContent() {
                   )}
                 </div>
 
-                {/* 3. Material Type Dropdown (Notes, PYQ, Lab Manual, or Lectures) */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700 block">Type</label>
-                  <div className="relative">
-                    <select
-                      value={uploadType}
-                      onChange={(e) => {
-                        handleUploadTypeSelect(e.target.value as 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures');
-                      }}
-                      className="w-full h-13 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent cursor-pointer pr-10 shadow-sm"
-                    >
-                      <option value="Notes">Notes</option>
-                      <option value="PYQ">PYQ</option>
-                      <option value="Lab Manual">Lab Manual</option>
-                      <option value="Lectures">Lectures</option>
-                    </select>
-                    <ChevronDown className="w-4 h-4 text-slate-400 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  </div>
-                </div>
-
                 {/* If Lectures -> Video Class Link; Else -> PDF File Attachment Box */}
                 {uploadType === 'Lectures' ? (
                   <div className="space-y-1.5">
@@ -2809,7 +3003,9 @@ function DashboardContent() {
                   </div>
                 ) : (
                   <div className="space-y-1.5 min-w-0 w-full">
-                    <label className="text-xs font-semibold text-slate-700 block">File Attachment (PDF, Image, or HTML)</label>
+                    <label className="text-xs font-semibold text-slate-700 block">
+                      File Attachment (PDF, Image, or HTML) <span className="text-red-500">*</span>
+                    </label>
                     
                     {/* Hidden File Input */}
                     <input
@@ -2892,12 +3088,19 @@ function DashboardContent() {
                   />
                 )}
 
+                {/* Required Fields Notice */}
+                {!isCoordinatorUploadFormReady && (
+                  <p className="text-[11px] font-medium text-amber-600">
+                    Please fill all required (<span className="text-red-500 font-bold">*</span>) fields before uploading.
+                  </p>
+                )}
+
                 {/* Big Upload Button */}
                 <div className="pt-2">
                   <button
                     type="submit"
-                    disabled={isUploading}
-                    className="w-full h-14 bg-[#3b49df] hover:bg-[#323fc0] active:scale-[0.99] text-white rounded-2xl font-bold text-sm sm:text-base flex items-center justify-center space-x-2 shadow-md hover:shadow-lg transition-all cursor-pointer disabled:opacity-70"
+                    disabled={isUploading || !isCoordinatorUploadFormReady}
+                    className="w-full h-14 bg-[#3b49df] hover:bg-[#323fc0] active:scale-[0.99] text-white rounded-2xl font-bold text-sm sm:text-base flex items-center justify-center space-x-2 shadow-md hover:shadow-lg transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {isUploading ? (
                       <div className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin" />
@@ -3075,8 +3278,17 @@ function DashboardContent() {
                           {fileBadgeText}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="text-xs sm:text-sm font-bold text-slate-900 truncate group-hover:text-indigo-600 transition-colors" title={file.name}>
-                            {file.name}
+                          <div className="flex items-center space-x-1.5 min-w-0">
+                            <span className="text-xs sm:text-sm font-bold text-slate-900 truncate group-hover:text-indigo-600 transition-colors" title={file.name}>
+                              {file.name}
+                            </span>
+                            {cachedPdfIds.has(file.id) && (
+                              <span
+                                className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 inline-block ring-2 ring-emerald-200"
+                                title="Cached locally (opens without re-downloading)"
+                                aria-label="Cached locally"
+                              />
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500 font-medium truncate flex items-center space-x-1.5">
                             <span>{file.semester} • {file.subject}{file.size ? ` • ${file.size}` : ''}</span>
@@ -4316,8 +4528,15 @@ function DashboardContent() {
               }
             : null
         }
+        isCached={previewFile ? cachedPdfIds.has(previewFile.id) : false}
         onClose={() => setPreviewFile(null)}
         onDownload={previewFile ? () => handleDownloadFile(previewFile) : undefined}
+        onNativeReady={(docId) => markCoordinatorDocCached(docId)}
+        onWebLoaded={(docId, isOfflineCached) => {
+          if (isOfflineCached) {
+            markCoordinatorDocCached(docId);
+          }
+        }}
       />
 
 

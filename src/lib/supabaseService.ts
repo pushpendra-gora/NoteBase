@@ -706,6 +706,7 @@ export interface CoordinatorRecord {
   year: string;
   password?: string;
   initials?: string;
+  mobile_number?: string;
   status: 'Active' | 'Inactive';
 }
 
@@ -734,7 +735,7 @@ export async function fetchCoordinatorsFromSupabase(): Promise<CoordinatorRecord
     const { data, error } = await fetchAllRowsPaginated(() =>
       client
         .from('coordinators')
-        .select('id, name, branch, year, initials, status')
+        .select('id, name, branch, year, initials, mobile_number, status')
         .order('name', { ascending: true })
     );
 
@@ -781,6 +782,7 @@ export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Pro
       year: coord.year,
       password: hashedPassword,
       initials: coord.initials || '',
+      mobile_number: coord.mobile_number || '',
       status: coord.status || 'Active',
     });
     return !error;
@@ -818,6 +820,9 @@ export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Pro
       initials: coord.initials || '',
       status: coord.status || 'Active',
     };
+    if (typeof coord.mobile_number === 'string' && coord.mobile_number.trim()) {
+      updateData.mobile_number = coord.mobile_number.trim();
+    }
     const shouldRevoke = Boolean(
       (coord.password && coord.password.trim()) ||
         updateData.status === 'Inactive' ||

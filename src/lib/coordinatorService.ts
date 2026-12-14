@@ -31,8 +31,8 @@ export function getStoredCoordinators(): CoordinatorRecord[] {
 export function saveStoredCoordinators(list: CoordinatorRecord[]) {
   if (typeof window === 'undefined') return;
   try {
-    // Never persist coordinator passwords into browser localStorage
-    const sanitized = list.map(({ password: _ignored, ...safe }) => safe);
+    // Never persist coordinator passwords or private admin-only mobile numbers into browser localStorage
+    const sanitized = list.map(({ password: _ignored, mobile_number: _ignoredMobile, ...safe }) => safe);
     localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(sanitized));
   } catch (err) {
     console.error('Failed to save coordinators to localStorage', err);

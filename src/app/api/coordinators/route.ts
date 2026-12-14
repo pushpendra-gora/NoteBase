@@ -14,6 +14,24 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
+function normalizeCoordinatorMobile(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  if (!trimmed) return null;
+  const compact = trimmed.replace(/[\s\-()]/g, '');
+  if (!/^\+?\d{10,15}$/.test(compact)) return null;
+  return trimmed;
+}
+
+function isMissingMobileColumnError(error: any): boolean {
+  const msg = String(error?.message || error?.details || '').toLowerCase();
+  const code = String(error?.code || '');
+  return (
+    msg.includes('mobile_number') &&
+    (code === '42703' || code === 'PGRST204' || msg.includes('does not exist') || msg.includes('schema cache'))
+  );
+}
+
 /**
  * GET /api/coordinators
  * Fetches all coordinators directly from Supabase (Admin only, never exposes passwords)
@@ -35,12 +53,23 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const { data, error } = await fetchAllRowsPaginated(() =>
+    let { data, error } = await fetchAllRowsPaginated(() =>
       client
         .from('coordinators')
-        .select('id, name, branch, year, initials, status, created_at')
+        .select('id, name, branch, year, initials, mobile_number, status, created_at')
         .order('created_at', { ascending: false })
     );
+
+    if (error && isMissingMobileColumnError(error)) {
+      const fallback = await fetchAllRowsPaginated(() =>
+        client
+          .from('coordinators')
+          .select('id, name, branch, year, initials, status, created_at')
+          .order('created_at', { ascending: false })
+      );
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error) {
       console.error('Error fetching coordinators from Supabase:', error);
@@ -80,11 +109,18 @@ export async function POST(req: NextRequest) {
     if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
     }
-    const { id, name, branch, year, password, initials, status } = parsed.body;
+    const { id, name, branch, year, password, initials, status, mobile_number } = parsed.body;
 
     if (typeof name !== 'string' || !name.trim()) {
       return NextResponse.json(
         { success: false, error: 'Coordinator Name is required.' },
+        { status: 400 }
+      );
+    }
+    const cleanMobile = normalizeCoordinatorMobile(mobile_number);
+    if (!cleanMobile) {
+      return NextResponse.json(
+        { success: false, error: 'Valid Coordinator Mobile Number (10-15 digits) is required.' },
         { status: 400 }
       );
     }
@@ -185,6 +221,7 @@ export async function POST(req: NextRequest) {
       year: cleanYear,
       password: await hashPasswordAsync(password),
       initials: cleanInitials,
+      mobile_number: cleanMobile,
       status: status === 'Inactive' ? 'Inactive' : 'Active',
     };
     if (existingCoord) {
@@ -193,7 +230,7 @@ export async function POST(req: NextRequest) {
       record.session_expires_at = null;
     }
 
-    const SAFE_COLUMNS = 'id, name, branch, year, initials, status, created_at';
+    const SAFE_COLUMNS = 'id, name, branch, year, initials, mobile_number, status, created_at';
 
     // Attempt upsert on primary key `id`
     let { data, error } = await client
@@ -202,7 +239,7 @@ export async function POST(req: NextRequest) {
       .select(SAFE_COLUMNS);
 
     // If upsert fails on genuine new record, try direct insert
-    if (error && !existingCoord) {
+    if (error && !existingCoord && !isMissingMobileColumnError(error)) {
       const insertResult = await client
         .from('coordinators')
         .insert(record)
@@ -217,6 +254,16 @@ export async function POST(req: NextRequest) {
 
     if (error) {
       console.error('Supabase error inserting coordinator:', error);
+      if (isMissingMobileColumnError(error)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Database column 'mobile_number' is missing on table 'coordinators'. Run `ALTER TABLE public.coordinators ADD COLUMN IF NOT EXISTS mobile_number text default '';` in Supabase SQL Editor.",
+          },
+          { status: 500 }
+        );
+      }
       return NextResponse.json(
         { success: false, error: 'Failed to save coordinator record.' },
         { status: 500 }
@@ -235,6 +282,7 @@ export async function POST(req: NextRequest) {
         branch: record.branch,
         year: record.year,
         initials: record.initials,
+        mobile_number: record.mobile_number,
         status: record.status,
       },
       data,
@@ -265,7 +313,7 @@ export async function PUT(req: NextRequest) {
     if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
     }
-    const { id, name, branch, year, password, initials, status } = parsed.body;
+    const { id, name, branch, year, password, initials, status, mobile_number } = parsed.body;
 
     if (typeof id !== 'string' || !id.trim()) {
       return NextResponse.json(
@@ -295,6 +343,26 @@ export async function PUT(req: NextRequest) {
         );
       }
       updatePayload.year = cleanYear;
+    }
+    if (mobile_number !== undefined) {
+      if (typeof mobile_number !== 'string') {
+        return NextResponse.json(
+          { success: false, error: 'Invalid Mobile Number format.' },
+          { status: 400 }
+        );
+      }
+      if (mobile_number.trim().length > 0) {
+        const cleanMobile = normalizeCoordinatorMobile(mobile_number);
+        if (!cleanMobile) {
+          return NextResponse.json(
+            { success: false, error: 'Please enter a valid 10-15 digit Mobile Number.' },
+            { status: 400 }
+          );
+        }
+        updatePayload.mobile_number = cleanMobile;
+      } else {
+        updatePayload.mobile_number = '';
+      }
     }
     if (typeof password === 'string' && password.length > 0) {
       if (!isStrongPassword(password, 8)) {
@@ -391,6 +459,16 @@ export async function PUT(req: NextRequest) {
 
     if (error) {
       console.error('Supabase error updating coordinator:', error);
+      if (isMissingMobileColumnError(error)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              "Database column 'mobile_number' is missing on table 'coordinators'. Run `ALTER TABLE public.coordinators ADD COLUMN IF NOT EXISTS mobile_number text default '';` in Supabase SQL Editor.",
+          },
+          { status: 500 }
+        );
+      }
       return NextResponse.json(
         { success: false, error: 'Failed to update coordinator.' },
         { status: 500 }

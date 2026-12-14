@@ -53,7 +53,8 @@ import {
   History,
   Send,
   MessageSquare,
-  CheckCheck
+  CheckCheck,
+  Phone
 } from 'lucide-react';
 import { 
   getSubjectsFor, 
@@ -226,16 +227,12 @@ export default function AdminPage() {
 
   // Manage by Year / Manage by Branch View State
   const [selectedManageYear, setSelectedManageYear] = useState<YearOption>('1st Year');
-  const [manageYearTypeFilter, setManageYearTypeFilter] = useState<
-    'All' | 'Notes' | 'PYQs' | 'Lab Manual' | 'Lectures'
-  >('All');
   const [selectedManageBranch, setSelectedManageBranch] = useState<BranchOption>('CSE(AI&ML)');
-  const [manageBranchYearFilter, setManageBranchYearFilter] = useState<'All' | YearOption>('All');
 
   // Admin Add / Manage Subjects & Labs State
-  const [subjYear, setSubjYear] = useState<YearOption>('2nd Year');
-  const [subjBranch, setSubjBranch] = useState<BranchOption>('CSE(AI&ML)');
-  const [subjSemester, setSubjSemester] = useState<SemesterOption>('Semester 3');
+  const [subjYear, setSubjYear] = useState<YearOption | ''>('');
+  const [subjBranch, setSubjBranch] = useState<BranchOption | ''>('');
+  const [subjSemester, setSubjSemester] = useState<SemesterOption | ''>('');
   const [newAdminSubjectTitle, setNewAdminSubjectTitle] = useState('');
   const [newAdminSubjectCode, setNewAdminSubjectCode] = useState('');
   const [newAdminSubjectCategory, setNewAdminSubjectCategory] = useState<'Subject' | 'Lab'>('Subject');
@@ -1045,6 +1042,7 @@ export default function AdminPage() {
   const [coordModalError, setCoordModalError] = useState<string | null>(null);
   const [coordForm, setCoordForm] = useState({
     name: '',
+    mobile_number: '',
     branch: 'CSE(AI&ML)',
     year: '2nd Year',
     password: '',
@@ -1362,7 +1360,9 @@ export default function AdminPage() {
     } else if (activeNav === 'Coordinator Login Logs') {
       syncCoordinatorLogs();
     } else if (activeNav === 'Manage by Year' || activeNav === 'Manage by Branch') {
-      syncAllMaterials();
+      if (!loadedResourcesRef.current.summary) {
+        syncDashboardSummary();
+      }
       syncCoordinators();
       syncAllSubjects();
     } else if (activeNav === 'Upload Material') {
@@ -1901,20 +1901,23 @@ export default function AdminPage() {
   // ADMIN SUBJECT MANAGEMENT HELPERS & HANDLERS
   // =========================================================================
   const subjAvailableBranches = useMemo<BranchOption[]>(() => {
+    if (!subjYear) return [];
     return subjYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
   }, [subjYear]);
 
   const subjAvailableSemesters = useMemo<SemesterOption[]>(() => {
-    return YEAR_SEMESTER_MAP[subjYear] || ['Semester 3', 'Semester 4'];
+    if (!subjYear) return [];
+    return YEAR_SEMESTER_MAP[subjYear] || [];
   }, [subjYear]);
 
   const currentAdminSubjects = useMemo<SubjectMeta[]>(() => {
+    if (!subjYear || !subjBranch || !subjSemester) return [];
     return getSubjectsFor(subjYear, subjBranch, subjSemester);
   }, [subjYear, subjBranch, subjSemester, adminSubjectsVersion]);
 
   // Sync subjects from Supabase whenever selected Year/Branch/Semester changes in Add Subject view
   useEffect(() => {
-    if (activeNav === 'Add Subject' && isLoggedIn) {
+    if (activeNav === 'Add Subject' && isLoggedIn && subjYear && subjBranch && subjSemester) {
       fetchSubjectsFromSupabase(subjYear, subjBranch, subjSemester).then((cloudSubjs) => {
         if (cloudSubjs) {
           saveSubjectsFor(subjYear, subjBranch, subjSemester, cloudSubjs);
@@ -1927,6 +1930,10 @@ export default function AdminPage() {
   const handleAdminAddSubject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isAddingAdminSubject) return;
+    if (!subjYear || !subjBranch || !subjSemester) {
+      showToast('Please select Year, Branch, and Semester first.', 'error');
+      return;
+    }
     const cleanTitle = newAdminSubjectTitle.trim();
     if (!cleanTitle) {
       showToast(`Please enter ${newAdminSubjectCategory === 'Lab' ? 'Lab' : 'Subject'} Name.`, 'error');
@@ -1983,7 +1990,7 @@ export default function AdminPage() {
 
   const handleAdminSaveSubjectEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingAdminSubject || isSavingAdminSubjectEdit) return;
+    if (!editingAdminSubject || isSavingAdminSubjectEdit || !subjYear || !subjBranch || !subjSemester) return;
     const newTitle = editAdminSubjTitle.trim();
     const newCode = editAdminSubjCode.trim() || editingAdminSubject.code;
     if (!newTitle) {
@@ -2060,26 +2067,30 @@ export default function AdminPage() {
   };
 
   const handleAdminDeleteSubject = (title: string) => {
+    if (!subjYear || !subjBranch || !subjSemester) return;
+    const targetYear = subjYear;
+    const targetBranch = subjBranch;
+    const targetSemester = subjSemester;
     setDeleteConfirm({
       title: 'Delete Subject',
-      message: `Are you sure you want to delete "${title}" from ${subjBranch} (${subjSemester})?`,
+      message: `Are you sure you want to delete "${title}" from ${targetBranch} (${targetSemester})?`,
       onConfirm: async () => {
-        const ok = await deleteSubjectFromSupabase(subjYear, subjBranch, subjSemester, title);
+        const ok = await deleteSubjectFromSupabase(targetYear, targetBranch, targetSemester, title);
         if (!ok) {
           showToast(lastSubjectServiceError || `Failed to delete subject "${title}" from server database.`, 'error');
           return;
         }
-        deleteSubjectFor(subjYear, subjBranch, subjSemester, title);
+        deleteSubjectFor(targetYear, targetBranch, targetSemester, title);
         if (
-          uploadYear === subjYear &&
-          uploadBranch === subjBranch &&
-          uploadSemester === subjSemester &&
+          uploadYear === targetYear &&
+          uploadBranch === targetBranch &&
+          uploadSemester === targetSemester &&
           uploadSubject === title
         ) {
           setUploadSubject('');
         }
         setAdminSubjectsVersion((v) => v + 1);
-        broadcastCombinationSync(subjYear, subjBranch, 'subjects');
+        broadcastCombinationSync(targetYear, targetBranch, 'subjects');
         showToast(`Subject "${title}" deleted.`, 'success');
       }
     });
@@ -2127,6 +2138,19 @@ export default function AdminPage() {
     }
     return [];
   }, [uploadYear, uploadBranch, uploadSemester, uploadType, adminSubjectsVersion]);
+
+  const isAdminUploadFormReady = Boolean(
+    uploadYear &&
+      uploadBranch &&
+      uploadSemester &&
+      uploadType &&
+      uploadSubject &&
+      uploadSubjects.includes(uploadSubject) &&
+      uploadDisplayTitle.trim() &&
+      (uploadType === 'Lectures'
+        ? uploadLectureLink.trim()
+        : selectedUploadFile && uploadOwnerName.trim())
+  );
 
   // Sync subjects from Supabase whenever Upload Material Year/Branch/Semester are selected
   useEffect(() => {
@@ -2195,12 +2219,12 @@ export default function AdminPage() {
       showToast('Please select Semester.', 'error');
       return;
     }
-    if (!uploadSubject || !uploadSubjects.includes(uploadSubject)) {
-      showToast(uploadType === 'Lab Manual' ? 'Please select Lab.' : 'Please select Subject.', 'error');
-      return;
-    }
     if (!uploadType) {
       showToast('Please select Material Type.', 'error');
+      return;
+    }
+    if (!uploadSubject || !uploadSubjects.includes(uploadSubject)) {
+      showToast(uploadType === 'Lab Manual' ? 'Please select Lab.' : 'Please select Subject.', 'error');
       return;
     }
 
@@ -2214,8 +2238,10 @@ export default function AdminPage() {
 
     // SPECIAL CASE: LECTURES
     if (uploadType === 'Lectures') {
-      if (!uploadLectureLink.trim()) {
-        showToast('Please paste the video / lecture link URL.', 'error');
+      const cleanLink = uploadLectureLink.trim();
+      const safeLectureUrl = normalizeSafeExternalUrl(cleanLink);
+      if (!cleanLink || !safeLectureUrl) {
+        showToast('Please paste a valid http:// or https:// video link URL.', 'error');
         return;
       }
 
@@ -2227,7 +2253,7 @@ export default function AdminPage() {
           title: cleanTitle,
           subject: finalSubject,
           semester: uploadSemester,
-          link: uploadLectureLink.trim(),
+          link: safeLectureUrl,
           date: new Date().toISOString().split('T')[0]
         };
 
@@ -2260,7 +2286,7 @@ export default function AdminPage() {
           subject: finalSubject,
           type: 'Lectures',
           uploadedBy: 'Admin',
-          link: uploadLectureLink.trim()
+          link: safeLectureUrl
         };
 
         setMaterials(prev => [newAdminMat, ...prev]);
@@ -2280,13 +2306,17 @@ export default function AdminPage() {
       return;
     }
 
-    // REGULAR CASE: NOTES OR PYQS
+    // REGULAR CASE: NOTES, PYQS, OR LAB MANUAL
     if (!selectedUploadFile) {
       showToast('Please attach a valid PDF, Image, or HTML file before uploading.', 'error');
       return;
     }
 
-    const finalOwner = uploadOwnerName.trim() || 'Department Faculty';
+    const finalOwner = uploadOwnerName.trim();
+    if (!finalOwner) {
+      showToast('Please enter Faculty / Student Name.', 'error');
+      return;
+    }
     const fileMeta = selectedUploadFile
       ? validateFileMetadataOnly(selectedUploadFile.name, selectedUploadFile.type, selectedUploadFile.size)
       : null;
@@ -2708,6 +2738,28 @@ export default function AdminPage() {
       showToast('Please enter Coordinator Full Name.', 'error');
       return;
     }
+
+    const rawMobile = coordForm.mobile_number.trim().replace(/\s+/g, ' ');
+    const compactMobile = rawMobile.replace(/[\s\-()]/g, '');
+    const isMobileValid = /^\+?\d{10,15}$/.test(compactMobile);
+    if (!editingCoord && (!rawMobile || !isMobileValid)) {
+      setCoordModalError('Please enter a valid Coordinator Mobile Number (10-15 digits).');
+      showToast('Please enter a valid Coordinator Mobile Number (10-15 digits).', 'error');
+      return;
+    }
+    if (editingCoord) {
+      if (rawMobile && !isMobileValid) {
+        setCoordModalError('Please enter a valid 10-15 digit Mobile Number.');
+        showToast('Please enter a valid 10-15 digit Mobile Number.', 'error');
+        return;
+      }
+      if (!rawMobile && editingCoord.mobile_number) {
+        setCoordModalError('Mobile Number cannot be left blank once assigned. Enter 10-15 digits.');
+        showToast('Mobile Number cannot be left blank once assigned.', 'error');
+        return;
+      }
+    }
+
     if (!editingCoord && !coordForm.password.trim()) {
       setCoordModalError('Please set a Login Password for this coordinator.');
       showToast('Please set a Login Password for this coordinator.', 'error');
@@ -2721,6 +2773,7 @@ export default function AdminPage() {
 
     const cleanName = coordForm.name.trim();
     const cleanPassword = coordForm.password.trim();
+    const cleanMobile = rawMobile;
     const initials = cleanName
       .split(' ')
       .map(n => n[0])
@@ -2739,6 +2792,7 @@ export default function AdminPage() {
         const updatedItem: CoordinatorItem = {
           ...editingCoord,
           name: cleanName,
+          mobile_number: cleanMobile || editingCoord.mobile_number || '',
           branch: coordForm.branch,
           year: coordForm.year,
           status: coordForm.status,
@@ -2753,6 +2807,9 @@ export default function AdminPage() {
           status: coordForm.status,
           initials,
         };
+        if (cleanMobile) {
+          putPayload.mobile_number = cleanMobile;
+        }
         if (cleanPassword) {
           putPayload.password = cleanPassword;
         }
@@ -2793,6 +2850,7 @@ export default function AdminPage() {
         const newCoord: CoordinatorItem = {
           id: `coord-${Date.now()}`,
           name: cleanName,
+          mobile_number: cleanMobile,
           branch: coordForm.branch,
           year: coordForm.year,
           password: cleanPassword,
@@ -2840,6 +2898,7 @@ export default function AdminPage() {
       setCoordModalError(null);
       setCoordForm({
         name: '',
+        mobile_number: '',
         branch: 'CSE(AI&ML)',
         year: '2nd Year',
         password: '',
@@ -3792,8 +3851,8 @@ export default function AdminPage() {
                 {activeNav === 'Student Issues' && 'Review, resolve, and manage issues reported by students'}
                 {activeNav === 'Upload Material' && 'Publish Notes, PYQs, and Video Lectures to any Year & Branch'}
                 {activeNav === 'Statistics' && 'Google Drive storage integration, Supabase database sync & platform metrics'}
-                {activeNav === 'Manage by Year' && 'Year-wise breakdown of subjects, coordinators, notes, PYQs, and lectures'}
-                {activeNav === 'Manage by Branch' && 'Branch & group-wise breakdown across academic years, subjects, and materials'}
+                {activeNav === 'Manage by Year' && 'Year-wise breakdown of branches, coordinators, subjects, and labs'}
+                {activeNav === 'Manage by Branch' && 'Branch & group-wise breakdown across academic years, coordinators, subjects, and labs'}
                 {activeNav === 'Add Subject' && 'Add, rename, or remove subjects across years, branches, and semesters'}
                 {activeNav !== 'Dashboard' &&
                   activeNav !== 'All Materials' &&
@@ -4071,7 +4130,6 @@ export default function AdminPage() {
                 <div 
                   onClick={() => {
                     setSelectedManageYear('1st Year');
-                    setManageYearTypeFilter('All');
                     setActiveNav('Manage by Year');
                   }}
                   className="p-5 rounded-2xl bg-purple-50/60 border border-purple-100/80 hover:bg-purple-50 hover:shadow-sm transition-all cursor-pointer group"
@@ -4090,7 +4148,6 @@ export default function AdminPage() {
                 <div 
                   onClick={() => {
                     setSelectedManageYear('2nd Year');
-                    setManageYearTypeFilter('All');
                     setActiveNav('Manage by Year');
                   }}
                   className="p-5 rounded-2xl bg-blue-50/60 border border-blue-100/80 hover:bg-blue-50 hover:shadow-sm transition-all cursor-pointer group"
@@ -4109,7 +4166,6 @@ export default function AdminPage() {
                 <div 
                   onClick={() => {
                     setSelectedManageYear('3rd Year');
-                    setManageYearTypeFilter('All');
                     setActiveNav('Manage by Year');
                   }}
                   className="p-5 rounded-2xl bg-indigo-50/60 border border-indigo-100/80 hover:bg-indigo-50 hover:shadow-sm transition-all cursor-pointer group"
@@ -4128,7 +4184,6 @@ export default function AdminPage() {
                 <div 
                   onClick={() => {
                     setSelectedManageYear('4th Year');
-                    setManageYearTypeFilter('All');
                     setActiveNav('Manage by Year');
                   }}
                   className="p-5 rounded-2xl bg-emerald-50/60 border border-emerald-100/80 hover:bg-emerald-50 hover:shadow-sm transition-all cursor-pointer group"
@@ -4734,6 +4789,7 @@ export default function AdminPage() {
                     setEditingCoord(null);
                     setCoordForm({ 
                       name: '', 
+                      mobile_number: '',
                       branch: 'CSE(AI&ML)', 
                       year: '2nd Year',
                       password: '',
@@ -4774,6 +4830,26 @@ export default function AdminPage() {
                     </span>
                   </div>
 
+                  {/* Admin-Only Private Mobile Number Row */}
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-white/90 border border-slate-200/70 text-[11px]">
+                    <div className="flex items-center space-x-1.5 min-w-0">
+                      <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span className="text-[10px] font-semibold text-slate-500 shrink-0">Mobile:</span>
+                      <span className="font-mono font-bold text-slate-800 truncate" title={coord.mobile_number || 'Not added'}>
+                        {coord.mobile_number ? coord.mobile_number : 'Not added'}
+                      </span>
+                    </div>
+                    {coord.mobile_number && (
+                      <a
+                        href={`tel:${coord.mobile_number.replace(/[^\d+]/g, '')}`}
+                        className="text-[10px] font-bold text-indigo-600 hover:underline shrink-0"
+                        title={`Call ${coord.name}`}
+                      >
+                        Call
+                      </a>
+                    )}
+                  </div>
+
                   {/* Password & Credentials Box */}
                   <div className="pt-2 border-t border-slate-100/80 flex items-center justify-between text-xs">
                     <div className="flex items-center space-x-1.5 bg-white/90 border border-slate-200/80 px-2.5 py-1 rounded-xl shadow-xs">
@@ -4791,6 +4867,7 @@ export default function AdminPage() {
                           setEditingCoord(coord);
                           setCoordForm({ 
                             name: coord.name, 
+                            mobile_number: coord.mobile_number || '',
                             branch: coord.branch, 
                             year: coord.year,
                             password: '',
@@ -4860,6 +4937,7 @@ export default function AdminPage() {
                   </label>
                   <div className="relative">
                     <select
+                      required
                       value={uploadYear}
                       onChange={(e) => handleUploadYearChange(e.target.value as YearOption | '')}
                       className="w-full h-11 px-3.5 pr-9 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
@@ -4880,6 +4958,7 @@ export default function AdminPage() {
                   </label>
                   <div className="relative">
                     <select
+                      required
                       disabled={!uploadYear}
                       value={uploadBranch}
                       onChange={(e) => handleUploadBranchChange(e.target.value as BranchOption | '')}
@@ -4899,7 +4978,7 @@ export default function AdminPage() {
                 </div>
               </div>
 
-              {/* Row 2: Semester & Subject */}
+              {/* Row 2: Semester & Material Type */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
@@ -4907,6 +4986,7 @@ export default function AdminPage() {
                   </label>
                   <div className="relative">
                     <select
+                      required
                       disabled={!uploadBranch}
                       value={uploadSemester}
                       onChange={(e) => handleUploadSemesterChange(e.target.value as SemesterOption | '')}
@@ -4927,73 +5007,77 @@ export default function AdminPage() {
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    {uploadType === 'Lab Manual' ? 'Lab' : 'Subject'} <span className="text-red-500">*</span>
+                    Type <span className="text-red-500">*</span>
                   </label>
                   <div className="relative">
                     <select
-                      disabled={!uploadSemester}
-                      value={uploadSubject}
-                      onChange={(e) => setUploadSubject(e.target.value)}
-                      className={`w-full h-11 px-3.5 pr-9 border rounded-xl text-xs font-semibold shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
-                        !uploadSemester 
-                          ? 'bg-slate-100/70 border-slate-200/60 text-slate-400 cursor-not-allowed opacity-60' 
-                          : 'bg-white border-slate-200 text-slate-800 cursor-pointer'
-                      }`}
+                      required
+                      value={uploadType}
+                      onChange={(e) => {
+                        const nextType = e.target.value as 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures' | '';
+                        if (
+                          !uploadType ||
+                          !nextType ||
+                          (nextType === 'Lab Manual') !== (uploadType === 'Lab Manual')
+                        ) {
+                          setUploadSubject('');
+                        }
+                        setUploadType(nextType);
+                      }}
+                      className="w-full h-11 px-3.5 pr-9 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
                     >
-                      <option value="">
-                        {!uploadSemester
-                          ? 'Select Semester First'
-                          : uploadType === 'Lab Manual'
-                          ? uploadSubjects.length === 0
-                            ? 'No Labs added for this semester yet'
-                            : 'Select Lab'
-                          : uploadSubjects.length === 0
-                          ? 'No Subjects added for this semester yet'
-                          : 'Select Subject'}
-                      </option>
-                      {uploadSubjects.map((sub) => (
-                        <option key={sub} value={sub}>{sub}</option>
-                      ))}
+                      <option value="">Select Type</option>
+                      <option value="Notes">Notes</option>
+                      <option value="PYQ">PYQs</option>
+                      <option value="Lab Manual">Lab Manual</option>
+                      <option value="Lectures">Lectures</option>
                     </select>
                     <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   </div>
-                  {uploadType === 'Lab Manual' && uploadSemester && uploadSubjects.length === 0 && (
-                    <p className="text-[11px] text-amber-600 font-medium mt-1">
-                      Tip: Add a Lab in &ldquo;Add Subject&rdquo; first by selecting Category = Lab.
-                    </p>
-                  )}
                 </div>
               </div>
 
-              {/* Row 3: Material Type */}
+              {/* Row 3: Subject / Lab */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Type <span className="text-red-500">*</span>
+                  {uploadType === 'Lab Manual' ? 'Lab' : 'Subject'} <span className="text-red-500">*</span>
                 </label>
                 <div className="relative">
                   <select
-                    value={uploadType}
-                    onChange={(e) => {
-                      const nextType = e.target.value as 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures' | '';
-                      if (
-                        !uploadType ||
-                        !nextType ||
-                        (nextType === 'Lab Manual') !== (uploadType === 'Lab Manual')
-                      ) {
-                        setUploadSubject('');
-                      }
-                      setUploadType(nextType);
-                    }}
-                    className="w-full h-11 px-3.5 pr-9 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                    required
+                    disabled={!uploadSemester || !uploadType}
+                    value={uploadSubject}
+                    onChange={(e) => setUploadSubject(e.target.value)}
+                    className={`w-full h-11 px-3.5 pr-9 border rounded-xl text-xs font-semibold shadow-sm appearance-none focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                      !uploadSemester || !uploadType
+                        ? 'bg-slate-100/70 border-slate-200/60 text-slate-400 cursor-not-allowed opacity-60'
+                        : 'bg-white border-slate-200 text-slate-800 cursor-pointer'
+                    }`}
                   >
-                    <option value="">Select Type</option>
-                    <option value="Notes">Notes</option>
-                    <option value="PYQ">PYQs</option>
-                    <option value="Lab Manual">Lab Manual</option>
-                    <option value="Lectures">Lectures</option>
+                    <option value="">
+                      {!uploadSemester
+                        ? 'Select Semester First'
+                        : !uploadType
+                        ? 'Select Type First'
+                        : uploadType === 'Lab Manual'
+                        ? uploadSubjects.length === 0
+                          ? 'No Labs added for this semester yet'
+                          : 'Select Lab'
+                        : uploadSubjects.length === 0
+                        ? 'No Subjects added for this semester yet'
+                        : 'Select Subject'}
+                    </option>
+                    {uploadSubjects.map((sub) => (
+                      <option key={sub} value={sub}>{sub}</option>
+                    ))}
                   </select>
                   <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 </div>
+                {uploadType === 'Lab Manual' && uploadSemester && uploadSubjects.length === 0 && (
+                  <p className="text-[11px] text-amber-600 font-medium mt-1">
+                    Tip: Add a Lab in &ldquo;Add Subject&rdquo; first by selecting Category = Lab.
+                  </p>
+                )}
               </div>
 
               {/* Row 4: If Lectures -> Video Link; If Notes/PYQs -> PDF File Attachment Box */}
@@ -5011,6 +5095,7 @@ export default function AdminPage() {
                     <Video className="w-4 h-4 text-purple-600 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
                       type="url"
+                      required
                       value={uploadLectureLink}
                       onChange={(e) => setUploadLectureLink(e.target.value)}
                       placeholder="e.g. https://www.youtube.com/watch?v=... or Google Drive URL"
@@ -5021,7 +5106,7 @@ export default function AdminPage() {
               ) : (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    File Attachment (PDF, Image, or HTML)
+                    File Attachment (PDF, Image, or HTML) <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="file"
@@ -5075,6 +5160,7 @@ export default function AdminPage() {
                 </div>
                 <input
                   type="text"
+                  required
                   value={uploadDisplayTitle}
                   onChange={(e) => setUploadDisplayTitle(e.target.value)}
                   placeholder={
@@ -5116,12 +5202,19 @@ export default function AdminPage() {
                 />
               )}
 
+              {/* Required Fields Notice */}
+              {!isAdminUploadFormReady && (
+                <p className="text-[11px] font-medium text-amber-600">
+                  Please fill all required (<span className="text-red-500 font-bold">*</span>) fields before uploading.
+                </p>
+              )}
+
               {/* Big Upload Button */}
               <div className="pt-2 flex flex-col sm:flex-row items-center gap-3">
                 <button
                   type="submit"
-                  disabled={isUploadingMaterial}
-                  className="w-full sm:flex-1 h-12 rounded-2xl bg-[#3b49df] hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-60 text-white font-bold text-xs sm:text-sm shadow-md transition-all flex items-center justify-center space-x-2 cursor-pointer"
+                  disabled={isUploadingMaterial || !isAdminUploadFormReady}
+                  className="w-full sm:flex-1 h-12 rounded-2xl bg-[#3b49df] hover:bg-indigo-700 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs sm:text-sm shadow-md transition-all flex items-center justify-center space-x-2 cursor-pointer"
                 >
                   {uploadType === 'Lectures' ? (
                     <Video className="w-4 h-4" />
@@ -5829,15 +5922,14 @@ export default function AdminPage() {
                     <select
                       value={subjYear}
                       onChange={(e) => {
-                        const yr = e.target.value as YearOption;
+                        const yr = e.target.value as YearOption | '';
                         setSubjYear(yr);
-                        const defaultBr = yr === '1st Year' ? 'ABCD Group' : 'CSE(AI&ML)';
-                        setSubjBranch(defaultBr);
-                        const sems = YEAR_SEMESTER_MAP[yr] || ['Semester 3'];
-                        setSubjSemester(sems[0]);
+                        setSubjBranch('');
+                        setSubjSemester('');
                       }}
                       className="w-full h-11 px-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
                     >
+                      <option value="">Select Year</option>
                       {YEARS.map((y) => (
                         <option key={y} value={y}>{y}</option>
                       ))}
@@ -5850,10 +5942,19 @@ export default function AdminPage() {
                       Select Branch / Group <span className="text-red-500">*</span>
                     </label>
                     <select
+                      disabled={!subjYear}
                       value={subjBranch}
-                      onChange={(e) => setSubjBranch(e.target.value as BranchOption)}
-                      className="w-full h-11 px-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                      onChange={(e) => {
+                        setSubjBranch(e.target.value as BranchOption | '');
+                        setSubjSemester('');
+                      }}
+                      className={`w-full h-11 px-3.5 border rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                        !subjYear
+                          ? 'bg-slate-100/70 border-slate-200/60 text-slate-400 cursor-not-allowed opacity-60'
+                          : 'bg-slate-50 border-slate-200 text-slate-800 cursor-pointer'
+                      }`}
                     >
+                      <option value="">{subjYear ? 'Select Branch / Group' : 'Select Year First'}</option>
                       {subjAvailableBranches.map((b) => (
                         <option key={b} value={b}>{b}</option>
                       ))}
@@ -5866,10 +5967,16 @@ export default function AdminPage() {
                       Select Semester <span className="text-red-500">*</span>
                     </label>
                     <select
+                      disabled={!subjBranch}
                       value={subjSemester}
-                      onChange={(e) => setSubjSemester(e.target.value as SemesterOption)}
-                      className="w-full h-11 px-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                      onChange={(e) => setSubjSemester(e.target.value as SemesterOption | '')}
+                      className={`w-full h-11 px-3.5 border rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                        !subjBranch
+                          ? 'bg-slate-100/70 border-slate-200/60 text-slate-400 cursor-not-allowed opacity-60'
+                          : 'bg-slate-50 border-slate-200 text-slate-800 cursor-pointer'
+                      }`}
                     >
+                      <option value="">{subjBranch ? 'Select Semester' : 'Select Branch First'}</option>
                       {subjAvailableSemesters.map((s) => (
                         <option key={s} value={s}>{s}</option>
                       ))}
@@ -5971,7 +6078,9 @@ export default function AdminPage() {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-4">
                 <div>
                   <h3 className="text-base font-bold text-slate-900">
-                    Subjects &amp; Labs in {subjYear} • {subjBranch} • {subjSemester} ({currentAdminSubjects.length})
+                    {subjYear && subjBranch && subjSemester
+                      ? `Subjects & Labs in ${subjYear} • ${subjBranch} • ${subjSemester} (${currentAdminSubjects.length})`
+                      : 'Subjects & Labs List'}
                   </h3>
                   <p className="text-xs text-slate-400">
                     Subjects appear in Notes/PYQ/Lectures, and Labs appear in Student Lab Manual search.
@@ -5979,7 +6088,15 @@ export default function AdminPage() {
                 </div>
               </div>
 
-              {currentAdminSubjects.length === 0 ? (
+              {!subjYear || !subjBranch || !subjSemester ? (
+                <div className="py-10 text-center space-y-2 rounded-2xl bg-slate-50/70 border border-dashed border-slate-200">
+                  <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
+                  <p className="text-sm font-bold text-slate-700">Select Year, Branch &amp; Semester Above</p>
+                  <p className="text-xs text-slate-500">
+                    Choose a Year, Branch / Group, and Semester to view or add subjects and labs.
+                  </p>
+                </div>
+              ) : currentAdminSubjects.length === 0 ? (
                 <div className="py-10 text-center space-y-2 rounded-2xl bg-slate-50/70 border border-dashed border-slate-200">
                   <BookOpen className="w-8 h-8 text-slate-400 mx-auto" />
                   <p className="text-sm font-bold text-slate-700">No Subjects or Labs Added Yet</p>
@@ -6054,34 +6171,23 @@ export default function AdminPage() {
         )}
 
         {/* =================================================================
-            VIEW 6A: MANAGE BY YEAR (Real Year-wise Dashboard & Materials)
+            VIEW 6A: MANAGE BY YEAR (Year-wise Subjects, Labs & Coordinators)
            ================================================================= */}
         {activeNav === 'Manage by Year' && (() => {
           const normYear = (y: string) => y.replace(' Year', '').trim().toLowerCase();
           const yearBranches: BranchOption[] =
             selectedManageYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
           const yearSemesters = YEAR_SEMESTER_MAP[selectedManageYear] || [];
-
-          const yearMaterials = materials.filter(
-            (m) => normYear(m.year) === normYear(selectedManageYear)
-          );
-          const filteredYearMaterials = yearMaterials.filter((m) =>
-            manageYearTypeFilter === 'All' ? true : m.type === manageYearTypeFilter
-          );
           const yearCoords = coordinators.filter(
             (c) => normYear(c.year) === normYear(selectedManageYear)
           );
 
           return (
             <div className="space-y-6 animate-in fade-in duration-200">
-              {/* 4 Year Selector Cards with Real Counts */}
+              {/* 4 Year Selector Cards with Real Counts (0 file table scans) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {YEARS.map((yr) => {
-                  const yrMats = materials.filter((m) => normYear(m.year) === normYear(yr));
-                  const yrNotes = yrMats.filter((m) => m.type === 'Notes').length;
-                  const yrPyqs = yrMats.filter((m) => m.type === 'PYQs').length;
-                  const yrLabs = yrMats.filter((m) => m.type === 'Lab Manual').length;
-                  const yrLecs = yrMats.filter((m) => m.type === 'Lectures').length;
+                  const yrTotalFiles = liveCounts.years[yr] ?? 0;
                   const yrCoordsCount = coordinators.filter((c) => normYear(c.year) === normYear(yr)).length;
                   const yrBranchesList: BranchOption[] = yr === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
                   const yrSems = YEAR_SEMESTER_MAP[yr] || [];
@@ -6096,10 +6202,7 @@ export default function AdminPage() {
                     <button
                       key={yr}
                       type="button"
-                      onClick={() => {
-                        setSelectedManageYear(yr);
-                        setManageYearTypeFilter('All');
-                      }}
+                      onClick={() => setSelectedManageYear(yr)}
                       className={`text-left rounded-3xl p-5 border transition-all cursor-pointer space-y-3 ${
                         isSelected
                           ? 'bg-[#3b49df] text-white border-[#3b49df] shadow-lg shadow-indigo-200/70'
@@ -6117,18 +6220,12 @@ export default function AdminPage() {
                       <div>
                         <h3 className="text-lg font-extrabold tracking-tight">{yr}</h3>
                         <p className={`text-xs font-medium mt-0.5 ${isSelected ? 'text-indigo-100' : 'text-slate-500'}`}>
-                          {yrMats.length} Files • {yrRegularSubjsCount} Subjects • {yrLabsEntriesCount} Labs
+                          {yrRegularSubjsCount} Subjects • {yrLabsEntriesCount} Labs • {yrTotalFiles} Files
                         </p>
                       </div>
-                      <div className={`grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 border-t text-[11px] font-bold ${
-                        isSelected ? 'border-white/20 text-indigo-50' : 'border-slate-100 text-slate-600'
+                      <div className={`pt-2 border-t text-[11px] font-semibold ${
+                        isSelected ? 'border-white/20 text-indigo-100' : 'border-slate-100 text-slate-400'
                       }`}>
-                        <div>{yrNotes} Notes</div>
-                        <div>{yrPyqs} PYQs</div>
-                        <div>{yrLabs} Labs</div>
-                        <div>{yrLecs} Videos</div>
-                      </div>
-                      <div className={`text-[11px] font-semibold ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>
                         {yrCoordsCount} Coordinator{yrCoordsCount === 1 ? '' : 's'} assigned
                       </div>
                     </button>
@@ -6146,7 +6243,7 @@ export default function AdminPage() {
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
-                    Showing all branches/groups, assigned coordinators, subjects, and uploaded materials for {selectedManageYear}.
+                    Showing all branches/groups, assigned coordinators, subjects, and labs for {selectedManageYear}.
                   </p>
                 </div>
 
@@ -6169,8 +6266,8 @@ export default function AdminPage() {
                     type="button"
                     onClick={() => {
                       setSubjYear(selectedManageYear);
-                      setSubjBranch(yearBranches[0]);
-                      setSubjSemester(yearSemesters[0]);
+                      setSubjBranch('');
+                      setSubjSemester('');
                       selectAdminNav('Add Subject');
                     }}
                     className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
@@ -6210,15 +6307,12 @@ export default function AdminPage() {
 
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                   {yearBranches.map((br) => {
-                    const brMats = yearMaterials.filter((m) => isBranchMatch(m.branch, br));
-                    const brNotes = brMats.filter((m) => m.type === 'Notes').length;
-                    const brPyqs = brMats.filter((m) => m.type === 'PYQs').length;
-                    const brLabs = brMats.filter((m) => m.type === 'Lab Manual').length;
-                    const brLecs = brMats.filter((m) => m.type === 'Lectures').length;
-                    const coord = yearCoords.find((c) => isBranchMatch(c.branch, br));
+                    const brCoords = yearCoords.filter((c) => isBranchMatch(c.branch, br));
                     const semSubjects = yearSemesters.flatMap((sem) =>
                       getSubjectsFor(selectedManageYear, br, sem).map((s) => ({ ...s, sem }))
                     );
+                    const regCount = semSubjects.filter((s) => s.category !== 'Lab').length;
+                    const labCount = semSubjects.filter((s) => s.category === 'Lab').length;
 
                     return (
                       <div key={br} className="rounded-2xl border border-slate-100 bg-slate-50/50 p-4 space-y-3 hover:border-indigo-200 transition-colors">
@@ -6226,15 +6320,22 @@ export default function AdminPage() {
                           <div>
                             <h5 className="text-sm font-bold text-slate-900 leading-snug">{br}</h5>
                             <p className="text-[11px] text-slate-500 mt-0.5">
-                              {semSubjects.filter((s) => s.category !== 'Lab').length} Subjects • {semSubjects.filter((s) => s.category === 'Lab').length} Labs • {brMats.length} File{brMats.length === 1 ? '' : 's'}
+                              {regCount} Subjects • {labCount} Labs
                             </p>
                           </div>
-                          {coord ? (
-                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                              coord.status === 'Inactive' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
-                            }`}>
-                              {coord.name} ({coord.status})
-                            </span>
+                          {brCoords.length > 0 ? (
+                            <div className="flex flex-wrap justify-end gap-1 max-w-[55%]">
+                              {brCoords.map((coord) => (
+                                <span
+                                  key={coord.id}
+                                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                                    coord.status === 'Inactive' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
+                                  }`}
+                                >
+                                  {coord.name} ({coord.status})
+                                </span>
+                              ))}
+                            </div>
                           ) : (
                             <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
                               No Coordinator
@@ -6242,19 +6343,32 @@ export default function AdminPage() {
                           )}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-slate-600">
-                          <span className="px-2 py-0.5 rounded-lg bg-blue-50 text-blue-700">{brNotes} Notes</span>
-                          <span className="px-2 py-0.5 rounded-lg bg-amber-50 text-amber-700">{brPyqs} PYQs</span>
-                          <span className="px-2 py-0.5 rounded-lg bg-emerald-50 text-emerald-700">{brLabs} Labs</span>
-                          <span className="px-2 py-0.5 rounded-lg bg-purple-50 text-purple-700">{brLecs} Lectures</span>
-                        </div>
+                        {semSubjects.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {semSubjects.slice(0, 5).map((s) => (
+                              <span
+                                key={`${s.sem}-${s.title}-${s.code}`}
+                                className={`text-[10px] font-semibold px-2 py-0.5 rounded-lg ${
+                                  s.category === 'Lab'
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {s.title}
+                                {s.category === 'Lab' ? ' (Lab)' : ''}
+                              </span>
+                            ))}
+                            {semSubjects.length > 5 && (
+                              <span className="text-[10px] font-semibold text-slate-400">+{semSubjects.length - 5} more</span>
+                            )}
+                          </div>
+                        )}
 
                         <div className="flex items-center justify-between pt-2 border-t border-slate-200/60">
                           <button
                             type="button"
                             onClick={() => {
                               setSelectedManageBranch(br);
-                              setManageBranchYearFilter(selectedManageYear);
                               selectAdminNav('Manage by Branch');
                             }}
                             className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
@@ -6280,87 +6394,12 @@ export default function AdminPage() {
                   })}
                 </div>
               </div>
-
-              {/* Materials List for Selected Year */}
-              <div className="bg-white rounded-3xl border border-slate-100/90 p-5 sm:p-6 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <h4 className="text-sm font-bold text-slate-900">
-                    {selectedManageYear} Materials ({filteredYearMaterials.length})
-                  </h4>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(['All', 'Notes', 'PYQs', 'Lab Manual', 'Lectures'] as const).map((t) => (
-                      <button
-                        key={t}
-                        type="button"
-                        onClick={() => setManageYearTypeFilter(t)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                          manageYearTypeFilter === t
-                            ? 'bg-[#3b49df] text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {t}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredYearMaterials.length === 0 ? (
-                  <div className="text-center py-10 text-xs text-slate-400">
-                    No {manageYearTypeFilter === 'All' ? '' : manageYearTypeFilter + ' '}materials uploaded for {selectedManageYear} yet.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-100 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                          <th className="py-3 pr-4">Material</th>
-                          <th className="py-3 px-3">Branch</th>
-                          <th className="py-3 px-3">Subject</th>
-                          <th className="py-3 px-3">Type</th>
-                          <th className="py-3 pl-3 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 text-xs">
-                        {filteredYearMaterials.map((m) => (
-                          <tr key={m.id} className="hover:bg-slate-50/80">
-                            <td className="py-3 pr-4 font-bold text-slate-900 max-w-[240px] truncate">{m.fileName}</td>
-                            <td className="py-3 px-3 text-slate-600">{m.branch}</td>
-                            <td className="py-3 px-3 text-slate-600">{m.subject} {m.semester ? `(${m.semester})` : ''}</td>
-                            <td className="py-3 px-3">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                m.type === 'PYQs'
-                                  ? 'bg-amber-50 text-amber-700'
-                                  : m.type === 'Lab Manual'
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : m.type === 'Lectures'
-                                  ? 'bg-purple-50 text-purple-700'
-                                  : 'bg-blue-50 text-blue-700'
-                              }`}>
-                                {m.type}
-                              </span>
-                            </td>
-                            <td className="py-3 pl-3 text-right">
-                              <div className="inline-flex items-center space-x-1">
-                                <button type="button" onClick={() => setPreviewMaterial(m)} title="Preview" className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"><Eye className="w-3.5 h-3.5" /></button>
-                                <button type="button" onClick={() => handleDownloadSingle(m)} title="Open / Download" className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 cursor-pointer"><Download className="w-3.5 h-3.5" /></button>
-                                <button type="button" onClick={() => handleOpenEditMaterial(m)} title="Rename" className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 cursor-pointer"><Edit3 className="w-3.5 h-3.5" /></button>
-                                <button type="button" onClick={() => handleDeleteSingle(m.id, m.fileName)} title="Delete" className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
             </div>
           );
         })()}
 
         {/* =================================================================
-            VIEW 6B: MANAGE BY BRANCH (Real Branch-wise Dashboard & Materials)
+            VIEW 6B: MANAGE BY BRANCH (Branch-wise Subjects, Labs & Coordinators)
            ================================================================= */}
         {activeNav === 'Manage by Branch' && (() => {
           const allManageBranches: BranchOption[] = [...STANDARD_BRANCHES, ...FIRST_YEAR_GROUPS];
@@ -6368,25 +6407,26 @@ export default function AdminPage() {
           const relevantYears: YearOption[] = isFirstYearGroup
             ? ['1st Year']
             : ['2nd Year', '3rd Year', '4th Year'];
-
-          const branchMaterials = materials.filter((m) => isBranchMatch(m.branch, selectedManageBranch));
-          const filteredBranchMaterials = branchMaterials.filter((m) =>
-            manageBranchYearFilter === 'All'
-              ? true
-              : m.year.replace(' Year', '').trim().toLowerCase() === manageBranchYearFilter.replace(' Year', '').trim().toLowerCase()
-          );
           const branchCoords = coordinators.filter((c) => isBranchMatch(c.branch, selectedManageBranch));
+          const branchAllSubjs = relevantYears.flatMap((yr) =>
+            (YEAR_SEMESTER_MAP[yr] || []).flatMap((sem) => getSubjectsFor(yr, selectedManageBranch, sem))
+          );
+          const branchTotalReg = branchAllSubjs.filter((s) => s.category !== 'Lab').length;
+          const branchTotalLabs = branchAllSubjs.filter((s) => s.category === 'Lab').length;
 
           return (
             <div className="space-y-6 animate-in fade-in duration-200">
-              {/* Branch Selector Grid */}
+              {/* Branch Selector Grid (0 file table scans) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {allManageBranches.map((br) => {
-                  const brMats = materials.filter((m) => isBranchMatch(m.branch, br));
-                  const brNotes = brMats.filter((m) => m.type === 'Notes').length;
-                  const brPyqs = brMats.filter((m) => m.type === 'PYQs').length;
-                  const brLabs = brMats.filter((m) => m.type === 'Lab Manual').length;
-                  const brLecs = brMats.filter((m) => m.type === 'Lectures').length;
+                  const brYears: YearOption[] = FIRST_YEAR_GROUPS.includes(br as any)
+                    ? ['1st Year']
+                    : ['2nd Year', '3rd Year', '4th Year'];
+                  const brEntries = brYears.flatMap((yr) =>
+                    (YEAR_SEMESTER_MAP[yr] || []).flatMap((sem) => getSubjectsFor(yr, br, sem))
+                  );
+                  const brRegCount = brEntries.filter((s) => s.category !== 'Lab').length;
+                  const brLabCount = brEntries.filter((s) => s.category === 'Lab').length;
                   const brCoordsCount = coordinators.filter((c) => isBranchMatch(c.branch, br)).length;
                   const isSelected = selectedManageBranch === br;
 
@@ -6394,10 +6434,7 @@ export default function AdminPage() {
                     <button
                       key={br}
                       type="button"
-                      onClick={() => {
-                        setSelectedManageBranch(br);
-                        setManageBranchYearFilter('All');
-                      }}
+                      onClick={() => setSelectedManageBranch(br)}
                       className={`text-left rounded-3xl p-4 sm:p-5 border transition-all cursor-pointer space-y-2.5 ${
                         isSelected
                           ? 'bg-[#3b49df] text-white border-[#3b49df] shadow-lg shadow-indigo-200/70'
@@ -6409,16 +6446,12 @@ export default function AdminPage() {
                         <GitBranch className={`w-4 h-4 shrink-0 ${isSelected ? 'text-indigo-200' : 'text-indigo-500'}`} />
                       </div>
                       <div className={`flex flex-wrap items-center gap-1.5 text-[11px] font-bold ${isSelected ? 'text-indigo-50' : 'text-slate-600'}`}>
-                        <span>{brNotes} Notes</span>
+                        <span>{brRegCount} Subjects</span>
                         <span>•</span>
-                        <span>{brPyqs} PYQs</span>
-                        <span>•</span>
-                        <span>{brLabs} Labs</span>
-                        <span>•</span>
-                        <span>{brLecs} Videos</span>
+                        <span>{brLabCount} Labs</span>
                       </div>
                       <div className={`text-[11px] font-medium ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>
-                        {brCoordsCount} Coordinator{brCoordsCount === 1 ? '' : 's'} • {brMats.length} Total Files
+                        {brCoordsCount} Coordinator{brCoordsCount === 1 ? '' : 's'} assigned
                       </div>
                     </button>
                   );
@@ -6430,7 +6463,7 @@ export default function AdminPage() {
                 <div>
                   <h3 className="text-lg font-extrabold text-slate-900">{selectedManageBranch}</h3>
                   <p className="text-xs text-slate-500 mt-1">
-                    {branchCoords.length} Coordinator{branchCoords.length === 1 ? '' : 's'} assigned • {branchMaterials.length} Uploaded Materials across {relevantYears.join(', ')}
+                    {branchCoords.length} Coordinator{branchCoords.length === 1 ? '' : 's'} assigned • {branchTotalReg} Subjects • {branchTotalLabs} Labs across {relevantYears.join(', ')}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -6453,7 +6486,7 @@ export default function AdminPage() {
                     onClick={() => {
                       setSubjYear(relevantYears[0]);
                       setSubjBranch(selectedManageBranch);
-                      setSubjSemester(YEAR_SEMESTER_MAP[relevantYears[0]][0]);
+                      setSubjSemester('');
                       selectAdminNav('Add Subject');
                     }}
                     className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
@@ -6469,10 +6502,7 @@ export default function AdminPage() {
                 {relevantYears.map((yr) => {
                   const sems = YEAR_SEMESTER_MAP[yr] || [];
                   const normYear = (y: string) => y.replace(' Year', '').trim().toLowerCase();
-                  const coord = branchCoords.find((c) => normYear(c.year) === normYear(yr));
-                  const yrMats = branchMaterials.filter(
-                    (m) => normYear(m.year) === normYear(yr)
-                  );
+                  const yrCoords = branchCoords.filter((c) => normYear(c.year) === normYear(yr));
                   const semSubjs = sems.flatMap((sem) => getSubjectsFor(yr, selectedManageBranch, sem));
                   const regCount = semSubjs.filter((s) => s.category !== 'Lab').length;
                   const labCount = semSubjs.filter((s) => s.category === 'Lab').length;
@@ -6488,9 +6518,9 @@ export default function AdminPage() {
 
                       <div className="text-xs text-slate-600">
                         Coordinator:{' '}
-                        {coord ? (
-                          <strong className={coord.status === 'Inactive' ? 'text-rose-600' : 'text-emerald-700'}>
-                            {coord.name} ({coord.status})
+                        {yrCoords.length > 0 ? (
+                          <strong className="text-emerald-700">
+                            {yrCoords.map((c) => `${c.name} (${c.status})`).join(', ')}
                           </strong>
                         ) : (
                           <span className="text-amber-600 font-semibold">Not Assigned</span>
@@ -6498,7 +6528,7 @@ export default function AdminPage() {
                       </div>
 
                       <div className="text-xs text-slate-500">
-                        <strong>{regCount}</strong> Subjects • <strong>{labCount}</strong> Labs • <strong>{yrMats.length}</strong> Materials
+                        <strong>{regCount}</strong> Subjects • <strong>{labCount}</strong> Labs
                       </div>
 
                       {semSubjs.length > 0 && (
@@ -6525,10 +6555,17 @@ export default function AdminPage() {
                       <div className="flex items-center justify-between pt-2 border-t border-slate-100">
                         <button
                           type="button"
-                          onClick={() => setManageBranchYearFilter(yr)}
+                          onClick={() => {
+                            setYearFilter(yr);
+                            setBranchFilter(selectedManageBranch);
+                            setSemesterFilter('All');
+                            setSubjectFilter('All');
+                            setShowAllUnfiltered(false);
+                            selectAdminNav('All Materials');
+                          }}
                           className="text-[11px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
                         >
-                          Show Files ({yrMats.length})
+                          Open Materials →
                         </button>
                         <button
                           type="button"
@@ -6546,92 +6583,6 @@ export default function AdminPage() {
                     </div>
                   );
                 })}
-              </div>
-
-              {/* Materials List for Selected Branch */}
-              <div className="bg-white rounded-3xl border border-slate-100/90 p-5 sm:p-6 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <h4 className="text-sm font-bold text-slate-900">
-                    {selectedManageBranch} Materials ({filteredBranchMaterials.length})
-                  </h4>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setManageBranchYearFilter('All')}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                        manageBranchYearFilter === 'All'
-                          ? 'bg-[#3b49df] text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      All Years
-                    </button>
-                    {relevantYears.map((yr) => (
-                      <button
-                        key={yr}
-                        type="button"
-                        onClick={() => setManageBranchYearFilter(yr)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                          manageBranchYearFilter === yr
-                            ? 'bg-[#3b49df] text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {yr}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {filteredBranchMaterials.length === 0 ? (
-                  <div className="text-center py-10 text-xs text-slate-400">
-                    No materials uploaded for {selectedManageBranch} {manageBranchYearFilter !== 'All' ? `(${manageBranchYearFilter})` : ''} yet.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-100 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                          <th className="py-3 pr-4">Material</th>
-                          <th className="py-3 px-3">Year</th>
-                          <th className="py-3 px-3">Subject</th>
-                          <th className="py-3 px-3">Type</th>
-                          <th className="py-3 pl-3 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 text-xs">
-                        {filteredBranchMaterials.map((m) => (
-                          <tr key={m.id} className="hover:bg-slate-50/80">
-                            <td className="py-3 pr-4 font-bold text-slate-900 max-w-[240px] truncate">{m.fileName}</td>
-                            <td className="py-3 px-3 text-slate-600">{m.year}</td>
-                            <td className="py-3 px-3 text-slate-600">{m.subject} {m.semester ? `(${m.semester})` : ''}</td>
-                            <td className="py-3 px-3">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                m.type === 'PYQs'
-                                  ? 'bg-amber-50 text-amber-700'
-                                  : m.type === 'Lab Manual'
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : m.type === 'Lectures'
-                                  ? 'bg-purple-50 text-purple-700'
-                                  : 'bg-blue-50 text-blue-700'
-                              }`}>
-                                {m.type}
-                              </span>
-                            </td>
-                            <td className="py-3 pl-3 text-right">
-                              <div className="inline-flex items-center space-x-1">
-                                <button type="button" onClick={() => setPreviewMaterial(m)} title="Preview" className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 cursor-pointer"><Eye className="w-3.5 h-3.5" /></button>
-                                <button type="button" onClick={() => handleDownloadSingle(m)} title="Open / Download" className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 cursor-pointer"><Download className="w-3.5 h-3.5" /></button>
-                                <button type="button" onClick={() => handleOpenEditMaterial(m)} title="Rename" className="p-1.5 rounded-lg text-slate-500 hover:text-amber-600 hover:bg-amber-50 cursor-pointer"><Edit3 className="w-3.5 h-3.5" /></button>
-                                <button type="button" onClick={() => handleDeleteSingle(m.id, m.fileName)} title="Delete" className="p-1.5 rounded-lg text-red-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"><Trash2 className="w-3.5 h-3.5" /></button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
               </div>
             </div>
           );
@@ -7540,6 +7491,30 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   placeholder="e.g. Rohit Sharma"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
                 />
+              </div>
+
+              {/* Mobile Number (Admin-only private record) */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] font-bold text-slate-700">
+                    Mobile Number {(!editingCoord || Boolean(editingCoord?.mobile_number)) && <span className="text-red-500">*</span>}
+                  </label>
+                  <span className="text-[10px] text-emerald-700 font-semibold">
+                    Admin-only (hidden on Coordinator page)
+                  </span>
+                </div>
+                <div className="relative">
+                  <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="tel"
+                    inputMode="tel"
+                    required={!editingCoord || Boolean(editingCoord?.mobile_number)}
+                    value={coordForm.mobile_number}
+                    onChange={(e) => setCoordForm({ ...coordForm, mobile_number: e.target.value })}
+                    placeholder="e.g. 9876543210 or +91 9876543210"
+                    className="w-full pl-9 pr-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
+                  />
+                </div>
               </div>
 
               {/* Year & Branch */}

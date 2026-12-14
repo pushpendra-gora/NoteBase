@@ -171,12 +171,14 @@ create table if not exists public.coordinators (
   year text not null,
   password text not null default '',
   initials text default '',
+  mobile_number text default '',
   status text not null default 'Active',
   created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
 
 alter table public.coordinators add column if not exists password text not null default '';
 alter table public.coordinators add column if not exists initials text default '';
+alter table public.coordinators add column if not exists mobile_number text default '';
 alter table public.coordinators add column if not exists status text not null default 'Active';
 alter table public.coordinators add column if not exists active_session_id text;
 alter table public.coordinators add column if not exists session_expires_at timestamp with time zone;
