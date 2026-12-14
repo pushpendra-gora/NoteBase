@@ -133,7 +133,6 @@ public class PdfCacheManager {
                     || "drive.usercontent.google.com".equals(lower)
                     || "docs.google.com".equals(lower)
                     || "lh3.googleusercontent.com".equals(lower)
-                    || "notebase-sigma.vercel.app".equals(lower)
                     || lower.endsWith(".googleusercontent.com");
         } catch (Exception ignored) {
             return false;

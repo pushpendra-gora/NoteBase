@@ -79,6 +79,7 @@ import {
   fetchAllDocumentsFromSupabase,
   fetchAllLecturesFromSupabase,
   fetchAllSubjectsFromSupabase,
+  fetchLecturesFromSupabase,
   fetchSubjectsFromSupabase,
   insertSubjectToSupabase,
   updateSubjectInSupabase,
@@ -356,23 +357,26 @@ export default function AdminPage() {
       let cloudDocs: NoteDocument[] | null = null;
       let cloudLecs: any[] | null = null;
 
-      try {
-        const res = await fetch('/api/documents', { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.success && Array.isArray(data.documents)) {
-            cloudDocs = data.documents;
-          }
-        }
-      } catch {
-        // Fallback to direct Supabase query below
-      }
-
-      if (cloudDocs === null && isSupabaseConfigured()) {
+      if (isSupabaseConfigured()) {
         try {
           cloudDocs = await fetchAllDocumentsFromSupabase();
         } catch (err) {
-          console.warn('Could not load documents from Supabase:', err);
+          console.warn('Could not load documents directly from Supabase:', err);
+          cloudDocs = null;
+        }
+      }
+
+      if (cloudDocs === null) {
+        try {
+          const res = await fetch('/api/documents', { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.success && Array.isArray(data.documents)) {
+              cloudDocs = data.documents;
+            }
+          }
+        } catch {
+          cloudDocs = null;
         }
       }
 
@@ -1415,14 +1419,14 @@ export default function AdminPage() {
     syncDriveRegistry,
   ]);
 
-  // Refresh Talking Coordinator feed when Admin returns to an active visible tab (shows live Seen receipts)
+  // Refresh Talking Coordinator feed when Admin returns to an active visible tab (15s cooldown saves server hits)
   useEffect(() => {
     if (!isLoggedIn || activeNav !== 'Talking Coordinator') return;
     let lastRefreshAt = Date.now();
     const refreshIfVisible = () => {
       if (document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastRefreshAt < 4000) return;
+      if (now - lastRefreshAt < 15_000) return;
       lastRefreshAt = now;
       syncCoordinatorMessages(true);
     };
@@ -1628,59 +1632,80 @@ export default function AdminPage() {
 
       try {
         if (typeFilter === 'Lectures') {
-          const lq = new URLSearchParams();
-          if (yearFilter !== 'All') lq.set('year', yearFilter);
-          if (branchFilter !== 'All') lq.set('branch', branchFilter);
-          if (semesterFilter !== 'All') lq.set('semester', semesterFilter);
-          if (subjectFilter !== 'All') lq.set('subject', subjectFilter);
-
-          const res = await fetch(`/api/lectures${lq.toString() ? `?${lq.toString()}` : ''}`, {
-            cache: 'no-store',
-            signal: controller.signal,
-          });
-          const data = await res.json();
-          if (requestSeq !== recentMaterialsSeqRef.current) return;
-          if (res.status === 401) {
-            unauthorizedLogoutRef.current();
-            return;
+          let lecRows: any[] | null = null;
+          if (isSupabaseConfigured()) {
+            try {
+              const directRows = await fetchLecturesFromSupabase(
+                yearFilter !== 'All' ? yearFilter : undefined,
+                branchFilter !== 'All' ? branchFilter : undefined,
+                semesterFilter !== 'All' ? semesterFilter : undefined,
+                subjectFilter !== 'All' ? subjectFilter : undefined
+              );
+              if (Array.isArray(directRows)) {
+                lecRows = directRows;
+              }
+            } catch {}
           }
-          if (res.ok && data?.success && Array.isArray(data.lectures)) {
-            const qStr = searchQuery.trim().toLowerCase();
-            const allMatched: AdminMaterial[] = data.lectures
-              .filter((l: any) => {
-                if (!qStr) return true;
-                return (
-                  String(l.title || '').toLowerCase().includes(qStr) ||
-                  String(l.subject || '').toLowerCase().includes(qStr) ||
-                  String(l.faculty || '').toLowerCase().includes(qStr)
-                );
-              })
-              .map((l: any) => ({
-                id: l.id,
-                fileName: l.title,
-                year: l.year || '2nd Year',
-                branch: l.branch || 'CSE(AI&ML)',
-                semester: l.semester,
-                subject: l.subject,
-                type: 'Lectures' as const,
-                uploadedBy: l.faculty || 'Coordinator',
-                link: l.link,
-              }));
-            const nextSlice = allMatched.slice(offset, offset + 5);
-            recentServerOffsetRef.current = offset + nextSlice.length;
-            setHasMoreRecent(allMatched.length > offset + 5);
-            if (reset) {
-              setRecentMaterials(nextSlice);
-            } else {
-              setRecentMaterials((prev) => {
-                const seen = new Set(prev.map((p) => p.id));
-                return [...prev, ...nextSlice.filter((m) => !seen.has(m.id))];
-              });
+          if (requestSeq !== recentMaterialsSeqRef.current) return;
+
+          if (lecRows === null) {
+            const lq = new URLSearchParams();
+            if (yearFilter !== 'All') lq.set('year', yearFilter);
+            if (branchFilter !== 'All') lq.set('branch', branchFilter);
+            if (semesterFilter !== 'All') lq.set('semester', semesterFilter);
+            if (subjectFilter !== 'All') lq.set('subject', subjectFilter);
+
+            const res = await fetch(`/api/lectures${lq.toString() ? `?${lq.toString()}` : ''}`, {
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+            const data = await res.json();
+            if (requestSeq !== recentMaterialsSeqRef.current) return;
+            if (res.status === 401) {
+              unauthorizedLogoutRef.current();
+              return;
             }
+            if (!res.ok || !data?.success || !Array.isArray(data.lectures)) {
+              if (reset) setRecentMaterials([]);
+              setHasMoreRecent(false);
+              showToast(data?.error || 'Failed to load lectures.', 'error');
+              return;
+            }
+            lecRows = data.lectures;
+          }
+
+          const resolvedLecs = lecRows ?? [];
+          const qStr = searchQuery.trim().toLowerCase();
+          const allMatched: AdminMaterial[] = resolvedLecs
+            .filter((l: any) => {
+              if (!qStr) return true;
+              return (
+                String(l.title || '').toLowerCase().includes(qStr) ||
+                String(l.subject || '').toLowerCase().includes(qStr) ||
+                String(l.faculty || '').toLowerCase().includes(qStr)
+              );
+            })
+            .map((l: any) => ({
+              id: l.id,
+              fileName: l.title,
+              year: l.year || '2nd Year',
+              branch: l.branch || 'CSE(AI&ML)',
+              semester: l.semester,
+              subject: l.subject,
+              type: 'Lectures' as const,
+              uploadedBy: l.faculty || 'Coordinator',
+              link: l.link,
+            }));
+          const nextSlice = allMatched.slice(offset, offset + 5);
+          recentServerOffsetRef.current = offset + nextSlice.length;
+          setHasMoreRecent(allMatched.length > offset + 5);
+          if (reset) {
+            setRecentMaterials(nextSlice);
           } else {
-            if (reset) setRecentMaterials([]);
-            setHasMoreRecent(false);
-            showToast(data?.error || 'Failed to load lectures.', 'error');
+            setRecentMaterials((prev) => {
+              const seen = new Set(prev.map((p) => p.id));
+              return [...prev, ...nextSlice.filter((m) => !seen.has(m.id))];
+            });
           }
           return;
         }

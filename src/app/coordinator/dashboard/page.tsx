@@ -1075,30 +1075,7 @@ function DashboardContent() {
 
     try {
       let supaDocs: NoteDocument[] | null = null;
-      try {
-        const query = new URLSearchParams({
-          year: yearParam,
-          branch: branchParam,
-          type: docType,
-        });
-        const res = await fetch(`/api/documents?${query.toString()}`, {
-          cache: 'no-store',
-        });
-        if (res.status === 401) {
-          await performCoordinatorLogout(false);
-          return;
-        }
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.success && Array.isArray(data.documents)) {
-            supaDocs = data.documents.filter(
-              (d: any) => d.semester === sem1 || d.semester === sem2
-            );
-          }
-        }
-      } catch {}
-
-      if (supaDocs === null && isSupabaseConfigured()) {
+      if (isSupabaseConfigured()) {
         try {
           const [supa1, supa2] = await Promise.all([
             fetchDocumentsFromSupabase(yearParam, branchParam, sem1, docType),
@@ -1108,6 +1085,31 @@ function DashboardContent() {
         } catch {
           supaDocs = null;
         }
+      }
+
+      if (supaDocs === null) {
+        try {
+          const query = new URLSearchParams({
+            year: yearParam,
+            branch: branchParam,
+            type: docType,
+          });
+          const res = await fetch(`/api/documents?${query.toString()}`, {
+            cache: 'no-store',
+          });
+          if (res.status === 401) {
+            await performCoordinatorLogout(false);
+            return;
+          }
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.success && Array.isArray(data.documents)) {
+              supaDocs = data.documents.filter(
+                (d: any) => d.semester === sem1 || d.semester === sem2
+              );
+            }
+          }
+        } catch {}
       }
 
       if (supaDocs !== null) {
@@ -1403,38 +1405,71 @@ function DashboardContent() {
     ]
   );
 
-  // Per-tab loader: loads immediately on first visit and silently re-syncs fresh shared data on every tab return
+  // Per-tab loader: loads immediately on first visit and avoids redundant API hits when returning within cooldown
+  const lastSectionSyncAtRef = useRef<Record<string, number>>({});
+  const lastMessagesSyncAtRef = useRef<number>(0);
+
   useEffect(() => {
     if (!authChecked || !verifiedSession) return;
-    if (!loadedSectionsRef.current.adminMessages && activeNav !== 'Talking Admin') {
+    const now = Date.now();
+    if (
+      !loadedSectionsRef.current.adminMessages &&
+      activeNav !== 'Talking Admin' &&
+      now - lastMessagesSyncAtRef.current >= 60_000
+    ) {
+      lastMessagesSyncAtRef.current = now;
       fetchAdminMessages(false, true);
     }
-    syncActiveSection(true, true);
+    const lastSync = lastSectionSyncAtRef.current[activeNav] || 0;
+    const cooldownMs = activeNav === 'Talking Admin' ? 5_000 : 45_000;
+    const hasLoaded =
+      (activeNav === 'Dashboard' && loadedSectionsRef.current.counts) ||
+      (activeNav === 'Upload' && loadedSectionsRef.current.subjects && loadedSectionsRef.current.status) ||
+      (activeNav === 'Notes' && loadedSectionsRef.current.notes) ||
+      (activeNav === 'PYQs' && loadedSectionsRef.current.pyqs) ||
+      (activeNav === 'Lab Manual' && loadedSectionsRef.current.labManuals) ||
+      (activeNav === 'Lectures' && loadedSectionsRef.current.lectures && loadedSectionsRef.current.subjects) ||
+      (activeNav === 'Add Subject' && loadedSectionsRef.current.subjects) ||
+      (activeNav === 'Issues' && loadedSectionsRef.current.issues) ||
+      (activeNav === 'Talking Admin' && loadedSectionsRef.current.adminMessages);
+
+    if (!hasLoaded || now - lastSync >= cooldownMs) {
+      lastSectionSyncAtRef.current[activeNav] = now;
+      if (activeNav === 'Talking Admin') {
+        lastMessagesSyncAtRef.current = now;
+      }
+      syncActiveSection(true, true);
+    }
   }, [authChecked, verifiedSession, activeNav, fetchAdminMessages, syncActiveSection]);
 
-  // Live cross-coordinator & Admin synchronization: refresh active tab on window focus, 15s poll, and same-browser BroadcastChannel
+  // Live cross-coordinator & Admin synchronization: focus/visibility (20s cooldown), adaptive background poll, and same-browser BroadcastChannel
   const lastLiveSyncRef = useRef<number>(0);
   useEffect(() => {
     if (!authChecked || !verifiedSession) return;
 
-    const triggerLiveSync = (respectCooldown = true) => {
+    const triggerLiveSync = (respectCooldown = true, forceMessages = false) => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (respectCooldown && now - lastLiveSyncRef.current < 4000) return;
+      const focusCooldownMs = activeNav === 'Talking Admin' ? 12_000 : 20_000;
+      if (respectCooldown && now - lastLiveSyncRef.current < focusCooldownMs) return;
       lastLiveSyncRef.current = now;
+      lastSectionSyncAtRef.current[activeNav] = now;
       syncActiveSection(true, true);
-      if (activeNav !== 'Talking Admin') {
+      if (activeNav !== 'Talking Admin' && (forceMessages || now - lastMessagesSyncAtRef.current >= 90_000)) {
+        lastMessagesSyncAtRef.current = now;
         fetchAdminMessages(true, true);
       }
     };
 
-    const onFocusOrVisible = () => triggerLiveSync(true);
+    const onFocusOrVisible = () => triggerLiveSync(true, false);
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
 
+    // Light background interval (45s on live chat/issues tabs, 90s on document tabs) to keep Vercel invocations minimal
+    const pollIntervalMs = activeNav === 'Talking Admin' || activeNav === 'Issues' ? 45_000 : 90_000;
     const pollTimer = window.setInterval(() => {
-      triggerLiveSync(true);
-    }, 15_000);
+      triggerLiveSync(true, false);
+    }, pollIntervalMs);
 
     const unsubscribeBroadcast = subscribeCombinationSync(
       yearParam,

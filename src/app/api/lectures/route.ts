@@ -75,16 +75,23 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Failed to load lectures.' }, { status: 500 });
     }
 
+    const cacheHeaders = isStaff
+      ? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' }
+      : { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60', Vary: 'Cookie' };
+
     if (limit !== null) {
       const rows = data || [];
-      return NextResponse.json({
-        success: true,
-        lectures: rows.slice(0, limit),
-        hasMore: rows.length > limit,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          lectures: rows.slice(0, limit),
+          hasMore: rows.length > limit,
+        },
+        { headers: cacheHeaders }
+      );
     }
 
-    return NextResponse.json({ success: true, lectures: data || [] });
+    return NextResponse.json({ success: true, lectures: data || [] }, { headers: cacheHeaders });
   } catch (err: any) {
     console.error('Lectures GET exception:', err);
     return NextResponse.json(

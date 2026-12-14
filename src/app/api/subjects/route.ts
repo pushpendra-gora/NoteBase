@@ -122,7 +122,14 @@ export async function GET(req: NextRequest) {
       category: row?.category === 'Lab' ? 'Lab' : 'Subject',
     }));
 
-    return NextResponse.json({ success: true, subjects: normalizedSubjects });
+    return NextResponse.json(
+      { success: true, subjects: normalizedSubjects },
+      {
+        headers: isStaff
+          ? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' }
+          : { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60', Vary: 'Cookie' },
+      }
+    );
   } catch (err: any) {
     console.error('Subjects GET exception:', err);
     return NextResponse.json(

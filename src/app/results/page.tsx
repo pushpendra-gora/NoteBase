@@ -1355,36 +1355,30 @@ function ResultsContent() {
         setDocsFetchError(null);
       }
       try {
-        const res = await fetch(
-          `/api/documents?year=${encodeURIComponent(year)}&branch=${encodeURIComponent(branch)}&semester=${encodeURIComponent(semester)}&type=${encodeURIComponent(docTargetType)}&subject=${encodeURIComponent(subjToFetch)}`
-        );
-        const data = await res.json().catch(() => ({}));
-        if (res.ok && data.success && Array.isArray(data.documents)) {
-          fetchedDocs = data.documents;
-          fetchSucceeded = true;
-        } else {
-          errMsg = data?.error || `Server error (${res.status})`;
-          if (isSupabaseConfigured()) {
-            try {
-              fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, docTargetType, subjToFetch);
-              fetchSucceeded = true;
-              errMsg = null;
-            } catch (supaErr: any) {
-              errMsg = supaErr?.message || errMsg;
-            }
-          }
-        }
-      } catch (netErr: any) {
-        errMsg = netErr?.message || 'Unable to connect to server.';
         if (isSupabaseConfigured()) {
           try {
             fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, docTargetType, subjToFetch);
             fetchSucceeded = true;
             errMsg = null;
           } catch (supaErr: any) {
-            errMsg = supaErr?.message || errMsg;
+            errMsg = supaErr?.message || 'Unable to connect to database.';
           }
         }
+        if (!fetchSucceeded) {
+          const res = await fetch(
+            `/api/documents?year=${encodeURIComponent(year)}&branch=${encodeURIComponent(branch)}&semester=${encodeURIComponent(semester)}&type=${encodeURIComponent(docTargetType)}&subject=${encodeURIComponent(subjToFetch)}`
+          );
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success && Array.isArray(data.documents)) {
+            fetchedDocs = data.documents;
+            fetchSucceeded = true;
+            errMsg = null;
+          } else {
+            errMsg = data?.error || errMsg || `Server error (${res.status})`;
+          }
+        }
+      } catch (netErr: any) {
+        errMsg = netErr?.message || errMsg || 'Unable to connect to server.';
       } finally {
         inFlightSubjectsRef.current.delete(fetchKey);
       }

@@ -259,10 +259,18 @@ export async function middleware(req: NextRequest) {
         }
       );
     }
+    const isPublicCatalogGet =
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      (pathname === '/api/documents' || pathname === '/api/subjects' || pathname === '/api/lectures') &&
+      !req.cookies.get('notebase_admin_session')?.value &&
+      !req.cookies.get(COORDINATOR_COOKIE_NAME)?.value;
+
     const response = NextResponse.next();
-    response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-    response.headers.set('Pragma', 'no-cache');
-    response.headers.set('Expires', '0');
+    if (!isPublicCatalogGet) {
+      response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      response.headers.set('Pragma', 'no-cache');
+      response.headers.set('Expires', '0');
+    }
     return response;
   }
 

@@ -356,8 +356,13 @@ export async function deleteDocumentFromSupabase(
   }
 }
 
+const SUBJECT_SELECT_WITH_CAT = 'id, title, code, year, branch, semester, category, unit_snippets, pyq_snippets, created_at';
+const SUBJECT_SELECT_LEGACY = 'id, title, code, year, branch, semester, unit_snippets, pyq_snippets, created_at';
+const LECTURE_SELECT_COLUMNS = 'id, title, subject, semester, year, branch, faculty, link, date, created_at';
+
 /**
- * Fetches all custom subjects via server /api/subjects route.
+ * Fetches curriculum subjects directly from Supabase (read-only anon SELECT via RLS, 0 Vercel invocations).
+ * Falls back to `/api/subjects` in the browser only when direct Supabase client is unavailable.
  */
 export async function fetchSubjectsFromSupabase(
   year: YearOption,
@@ -365,6 +370,46 @@ export async function fetchSubjectsFromSupabase(
   semester: SemesterOption
 ): Promise<SubjectMeta[] | null> {
   try {
+    const client = getSupabaseClient();
+    if (client) {
+      const branchAliases = getBranchFilterAliases(branch);
+      const runQuery = (columns: string) =>
+        fetchAllRowsPaginated(() => {
+          let query = client
+            .from('subjects')
+            .select(columns)
+            .eq('year', year);
+          query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
+          return query
+            .eq('semester', semester)
+            .order('created_at', { ascending: true });
+        });
+
+      let { data, error } = await runQuery(SUBJECT_SELECT_WITH_CAT);
+      if (error && String(error.message || '').toLowerCase().includes('category')) {
+        const retry = await runQuery(SUBJECT_SELECT_LEGACY);
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && Array.isArray(data)) {
+        return (data as any[]).map((row) => ({
+          title: row.title,
+          code: row.code,
+          category: row.category === 'Lab' ? 'Lab' : 'Subject',
+          unitSnippets: row.unit_snippets || [
+            `${row.title} Unit 1 fundamental concepts.`,
+            `${row.title} Unit 2 problem solving.`,
+            `${row.title} Unit 3 practical implementations.`,
+          ],
+          pyqSnippets: row.pyq_snippets || [
+            `Explain the core mechanism of ${row.title}.`,
+            `Solve standard university numerical problem for ${row.title}.`,
+          ],
+        }));
+      }
+    }
+
     if (typeof window !== 'undefined') {
       const q = new URLSearchParams({ year, branch, semester });
       const res = await fetch(`/api/subjects?${q.toString()}`, {
@@ -390,37 +435,50 @@ export async function fetchSubjectsFromSupabase(
       }));
     }
 
-    const client = getSupabaseClient();
-    if (!client) return null;
-    const branchAliases = getBranchFilterAliases(branch);
-    const { data, error } = await fetchAllRowsPaginated(() => {
-      let query = client
-        .from('subjects')
-        .select('*')
-        .eq('year', year);
-      query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
-      return query
-        .eq('semester', semester)
-        .order('created_at', { ascending: true });
-    });
-    if (error) return null;
-    return ((data || []) as any[]).map((row) => ({
-      title: row.title,
-      code: row.code,
-      category: row.category === 'Lab' ? 'Lab' : 'Subject',
-      unitSnippets: row.unit_snippets || [],
-      pyqSnippets: row.pyq_snippets || [],
-    }));
+    return null;
   } catch {
     return null;
   }
 }
 
 /**
- * Fetches all custom subjects via server /api/subjects route across all years and branches.
+ * Fetches all custom subjects directly from Supabase across all years and branches (0 Vercel invocations).
  */
 export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption; branch: BranchOption; semester: SemesterOption; subject: SubjectMeta }[] | null> {
   try {
+    const client = getSupabaseClient();
+    if (client) {
+      const runQuery = (columns: string) =>
+        fetchAllRowsPaginated(() =>
+          client
+            .from('subjects')
+            .select(columns)
+            .order('created_at', { ascending: true })
+        );
+
+      let { data, error } = await runQuery(SUBJECT_SELECT_WITH_CAT);
+      if (error && String(error.message || '').toLowerCase().includes('category')) {
+        const retry = await runQuery(SUBJECT_SELECT_LEGACY);
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (!error && Array.isArray(data)) {
+        return (data as any[]).map((row) => ({
+          year: row.year as YearOption,
+          branch: row.branch as BranchOption,
+          semester: row.semester as SemesterOption,
+          subject: {
+            title: row.title,
+            code: row.code,
+            category: row.category === 'Lab' ? 'Lab' : 'Subject',
+            unitSnippets: row.unit_snippets || [],
+            pyqSnippets: row.pyq_snippets || [],
+          },
+        }));
+      }
+    }
+
     if (typeof window !== 'undefined') {
       const res = await fetch('/api/subjects', {
         cache: 'no-store',
@@ -443,27 +501,7 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
       }));
     }
 
-    const client = getSupabaseClient();
-    if (!client) return null;
-    const { data, error } = await fetchAllRowsPaginated(() =>
-      client
-        .from('subjects')
-        .select('*')
-        .order('created_at', { ascending: true })
-    );
-    if (error || !data) return null;
-    return (data as any[]).map((row) => ({
-      year: row.year as YearOption,
-      branch: row.branch as BranchOption,
-      semester: row.semester as SemesterOption,
-      subject: {
-        title: row.title,
-        code: row.code,
-        category: row.category === 'Lab' ? 'Lab' : 'Subject',
-        unitSnippets: row.unit_snippets || [],
-        pyqSnippets: row.pyq_snippets || [],
-      },
-    }));
+    return null;
   } catch {
     return null;
   }
@@ -589,7 +627,8 @@ export async function deleteSubjectFromSupabase(
 }
 
 /**
- * Fetches lectures via server /api/lectures route.
+ * Fetches lectures directly from Supabase (read-only anon SELECT via RLS, 0 Vercel invocations).
+ * Falls back to `/api/lectures` in the browser only when direct Supabase client is unavailable.
  */
 export async function fetchLecturesFromSupabase(
   year?: YearOption | string,
@@ -598,6 +637,24 @@ export async function fetchLecturesFromSupabase(
   subject?: string
 ): Promise<LectureRecord[] | null> {
   try {
+    const client = getSupabaseClient();
+    if (client) {
+      const branchAliases = branch && branch !== 'All' ? getBranchFilterAliases(branch) : [];
+      const { data, error } = await fetchAllRowsPaginated(() => {
+        let query = client.from('lectures').select(LECTURE_SELECT_COLUMNS);
+        if (year && year !== 'All') query = query.eq('year', year);
+        if (branch && branch !== 'All') {
+          query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
+        }
+        if (semester && semester !== 'All') query = query.eq('semester', semester);
+        if (subject && subject !== 'All') query = query.eq('subject', subject);
+        return query.order('date', { ascending: false }).order('id', { ascending: false });
+      });
+      if (!error && Array.isArray(data)) {
+        return data as LectureRecord[];
+      }
+    }
+
     if (typeof window !== 'undefined') {
       const q = new URLSearchParams();
       if (year && year !== 'All') q.set('year', year);
@@ -614,21 +671,7 @@ export async function fetchLecturesFromSupabase(
       return json.lectures as LectureRecord[];
     }
 
-    const client = getSupabaseClient();
-    if (!client) return null;
-    const branchAliases = branch && branch !== 'All' ? getBranchFilterAliases(branch) : [];
-    const { data, error } = await fetchAllRowsPaginated(() => {
-      let query = client.from('lectures').select('*');
-      if (year && year !== 'All') query = query.eq('year', year);
-      if (branch && branch !== 'All') {
-        query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
-      }
-      if (semester && semester !== 'All') query = query.eq('semester', semester);
-      if (subject && subject !== 'All') query = query.eq('subject', subject);
-      return query.order('date', { ascending: false });
-    });
-    if (error || !data) return null;
-    return data as LectureRecord[];
+    return null;
   } catch {
     return null;
   }

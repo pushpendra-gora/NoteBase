@@ -247,30 +247,43 @@ export async function GET(req: NextRequest) {
       return String(b.id || '').localeCompare(String(a.id || ''));
     });
 
+    const publicCacheHeaders = isStaff
+      ? { 'Cache-Control': 'private, no-store', Vary: 'Cookie' }
+      : { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60', Vary: 'Cookie' };
+
     if (limit !== null) {
       const isSingleTable =
         type === 'Notes' || type === 'PYQ' || type === 'PYQs' || type === 'Lab Manual';
       if (isSingleTable) {
         const hasMore = allDocs.length > limit;
-        return NextResponse.json({
-          success: true,
-          documents: allDocs.slice(0, limit),
-          hasMore,
-        });
+        return NextResponse.json(
+          {
+            success: true,
+            documents: allDocs.slice(0, limit),
+            hasMore,
+          },
+          { headers: publicCacheHeaders }
+        );
       }
       const sliced = allDocs.slice(offset, offset + limit);
       const hasMore = allDocs.length > offset + limit;
-      return NextResponse.json({
-        success: true,
-        documents: sliced,
-        hasMore,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          documents: sliced,
+          hasMore,
+        },
+        { headers: publicCacheHeaders }
+      );
     }
 
-    return NextResponse.json({
-      success: true,
-      documents: allDocs,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        documents: allDocs,
+      },
+      { headers: publicCacheHeaders }
+    );
   } catch (err: any) {
     console.error('API /api/documents GET error:', err);
     return NextResponse.json(
