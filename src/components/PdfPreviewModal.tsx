@@ -9,6 +9,11 @@ import {
   TRUSTED_DOCUMENT_EMBED_HOSTS,
   TRUSTED_LECTURE_EMBED_HOSTS,
 } from '../lib/urlSafety';
+import {
+  buildLectureEmbedUrl,
+  extractYouTubePlaylistId,
+  extractYouTubeVideoId,
+} from '../lib/youtube';
 import { detectPreviewFileCategory } from '../lib/fileValidation';
 import {
   getOfflineFileBlob,
@@ -67,23 +72,10 @@ function extractGoogleDriveId(url?: string): string | null {
   return null;
 }
 
-function extractYouTubeVideoId(url?: string): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-  const watchMatch = trimmed.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-  if (watchMatch?.[1]) return watchMatch[1];
-  const pathMatch = trimmed.match(
-    /(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:embed|shorts|live)\/)([a-zA-Z0-9_-]{11})/
-  );
-  if (pathMatch?.[1]) return pathMatch[1];
-  return null;
-}
-
 function getPdfEmbedUrl(url?: string): string {
   if (!url) return '';
-  const ytId = extractYouTubeVideoId(url);
-  if (ytId) {
-    return `https://www.youtube-nocookie.com/embed/${ytId}?rel=0&modestbranding=1`;
+  if (extractYouTubeVideoId(url) || extractYouTubePlaylistId(url)) {
+    return buildLectureEmbedUrl(url);
   }
   const driveId = extractGoogleDriveId(url);
   if (driveId) {

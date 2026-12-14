@@ -261,7 +261,10 @@ export async function middleware(req: NextRequest) {
     }
     const isPublicCatalogGet =
       (req.method === 'GET' || req.method === 'HEAD') &&
-      (pathname === '/api/documents' || pathname === '/api/subjects' || pathname === '/api/lectures') &&
+      (pathname === '/api/documents' ||
+        pathname === '/api/subjects' ||
+        pathname === '/api/lectures' ||
+        pathname === '/api/youtube-playlist') &&
       !req.cookies.get('notebase_admin_session')?.value &&
       !req.cookies.get(COORDINATOR_COOKIE_NAME)?.value;
 

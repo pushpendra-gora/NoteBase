@@ -23,6 +23,7 @@ import {
   Maximize2,
   ExternalLink,
   Video,
+  ListVideo,
   Play,
   PlayCircle,
   Loader2,
@@ -54,12 +55,16 @@ import {
 } from '../../lib/offlineCache';
 import { formatFileSize } from '../../lib/pdfMetadata';
 import {
-  normalizeSafeEmbedUrl,
   normalizeSafeExternalUrl,
-  normalizeTrustedEmbedUrl,
   openSafeExternalUrl,
-  TRUSTED_LECTURE_EMBED_HOSTS,
 } from '../../lib/urlSafety';
+import {
+  YouTubePlaylistVideo,
+  buildLectureEmbedUrl,
+  buildYouTubeWatchUrl,
+  extractYouTubePlaylistId,
+  extractYouTubeVideoId,
+} from '../../lib/youtube';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 
 function ResultsContent() {
@@ -84,6 +89,12 @@ function ResultsContent() {
   // Active document modal state (Only loaded on-demand when student clicks a PDF)
   const [activeDoc, setActiveDoc] = useState<NoteDocument | null>(null);
   const [activeLecture, setActiveLecture] = useState<LectureItem | null>(null);
+  const [playlistVideos, setPlaylistVideos] = useState<YouTubePlaylistVideo[]>([]);
+  const [playlistTitle, setPlaylistTitle] = useState<string>('');
+  const [isLoadingPlaylist, setIsLoadingPlaylist] = useState<boolean>(false);
+  const [playlistError, setPlaylistError] = useState<string | null>(null);
+  const [playlistSearch, setPlaylistSearch] = useState<string>('');
+  const [selectedPlaylistVideoId, setSelectedPlaylistVideoId] = useState<string | null>(null);
   const activeDocRef = useRef<NoteDocument | null>(null);
   const activeLectureRef = useRef<LectureItem | null>(null);
   const modalHistoryPushedRef = useRef(false);
@@ -277,7 +288,84 @@ function ResultsContent() {
           (screen.orientation as any).unlock();
         }
       } catch {}
+      setPlaylistVideos([]);
+      setPlaylistTitle('');
+      setIsLoadingPlaylist(false);
+      setPlaylistError(null);
+      setPlaylistSearch('');
+      setSelectedPlaylistVideoId(null);
+      return;
     }
+
+    const listId = extractYouTubePlaylistId(activeLecture.link);
+    const initialVideoId = extractYouTubeVideoId(activeLecture.link) || null;
+    setSelectedPlaylistVideoId(initialVideoId);
+    setPlaylistSearch('');
+    setPlaylistError(null);
+
+    if (!listId) {
+      setPlaylistVideos([]);
+      setPlaylistTitle('');
+      setIsLoadingPlaylist(false);
+      return;
+    }
+
+    const cacheKey = `notebase_yt_pl_${listId}`;
+    try {
+      const cachedRaw = sessionStorage.getItem(cacheKey);
+      if (cachedRaw) {
+        const cachedParsed = JSON.parse(cachedRaw);
+        if (cachedParsed && Array.isArray(cachedParsed.videos) && cachedParsed.videos.length > 0) {
+          setPlaylistVideos(cachedParsed.videos);
+          setPlaylistTitle(String(cachedParsed.playlistTitle || ''));
+          setIsLoadingPlaylist(false);
+          return;
+        }
+      }
+    } catch {}
+
+    const controller = new AbortController();
+    setPlaylistVideos([]);
+    setPlaylistTitle('');
+    setIsLoadingPlaylist(true);
+
+    fetch(`/api/youtube-playlist?list=${encodeURIComponent(listId)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
+      .then(({ ok, data }) => {
+        if (controller.signal.aborted) return;
+        if (ok && data?.success && Array.isArray(data.videos)) {
+          setPlaylistVideos(data.videos);
+          setPlaylistTitle(String(data.playlistTitle || ''));
+          try {
+            if (data.videos.length > 0) {
+              sessionStorage.setItem(
+                cacheKey,
+                JSON.stringify({
+                  playlistTitle: String(data.playlistTitle || ''),
+                  videos: data.videos,
+                })
+              );
+            }
+          } catch {}
+        } else {
+          setPlaylistError(data?.error || 'Could not load playlist videos.');
+        }
+      })
+      .catch((err) => {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        setPlaylistError('Could not load playlist videos. Check your connection.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingPlaylist(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
   }, [activeLecture]);
 
   const [downloadSuccess, setDownloadSuccess] = useState(false);
@@ -1461,62 +1549,33 @@ function ResultsContent() {
     return isLoadingSubjectDocs && !(activeSubject in subjectDocsCache);
   }, [type, docTargetType, displayedDocuments.length, isLoadingSubjects, subjectsList.length, activeSubject, year, branch, semester, isLoadingSubjectDocs, subjectDocsCache]);
 
-  const extractYouTubeVideoId = (url?: string): string => {
-    if (!url) return '';
-    const trimmed = url.trim();
-    const watchMatch = trimmed.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-    if (watchMatch && watchMatch[1]) return watchMatch[1];
-    const pathMatch = trimmed.match(/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:embed|shorts|live)\/)([a-zA-Z0-9_-]{11})/);
-    if (pathMatch && pathMatch[1]) return pathMatch[1];
-    return '';
-  };
-
-  // Helper to convert YouTube or Google Drive links into embeddable player URLs
-  const getYouTubeEmbedUrl = (url?: string): string => {
-    if (!url) return '';
-    const trimmed = url.trim();
-    const videoId = extractYouTubeVideoId(trimmed);
-
-    if (videoId) {
-      return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1&enablejsapi=1&fs=1`;
-    }
-
-    const embedCandidate = normalizeTrustedEmbedUrl(trimmed, TRUSTED_LECTURE_EMBED_HOSTS);
-    if (embedCandidate && embedCandidate.includes('youtube.com/embed/')) {
-      const glue = embedCandidate.includes('?') ? '&' : '?';
-      return `${embedCandidate}${glue}autoplay=1&rel=0&modestbranding=1&fs=1&enablejsapi=1`;
-    }
-
-    const driveMatch =
-      trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
-      (trimmed.includes('drive.google.com') ? trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
-    if (driveMatch && driveMatch[1]) {
-      return `https://drive.google.com/file/d/${driveMatch[1]}/preview`;
-    }
-
-    return normalizeTrustedEmbedUrl(trimmed, TRUSTED_LECTURE_EMBED_HOSTS) || '';
-  };
-
-  const handleOpenInYouTubeApp = (link?: string) => {
-    if (!link) return;
-    const safe = normalizeSafeExternalUrl(link);
-    if (!safe) return;
+  const handleOpenInYouTubeApp = (
+    link?: string,
+    overrideVideoId?: string | null,
+    overridePlaylistId?: string | null
+  ) => {
+    if (!link && !overrideVideoId && !overridePlaylistId) return;
+    const watchOrPlaylistUrl =
+      overrideVideoId || overridePlaylistId
+        ? buildYouTubeWatchUrl(overrideVideoId, overridePlaylistId, link)
+        : normalizeSafeExternalUrl(link) || '';
+    if (!watchOrPlaylistUrl) return;
 
     const bridge = getAndroidBridge();
     if (bridge?.openYouTubeVideo && isAndroidBridgeReady()) {
       try {
-        bridge.openYouTubeVideo(safe);
+        bridge.openYouTubeVideo(watchOrPlaylistUrl);
         return;
       } catch {}
     }
 
-    const videoId = extractYouTubeVideoId(safe);
+    const videoId = overrideVideoId || extractYouTubeVideoId(watchOrPlaylistUrl);
     const isAndroidUa = typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
     if (videoId && isAndroidUa) {
-      const intentUrl = `intent://www.youtube.com/watch?v=${videoId}#Intent;package=com.google.android.youtube;scheme=https;S.browser_fallback_url=${encodeURIComponent(safe)};end`;
+      const intentUrl = `intent://www.youtube.com/watch?v=${videoId}#Intent;package=com.google.android.youtube;scheme=https;S.browser_fallback_url=${encodeURIComponent(watchOrPlaylistUrl)};end`;
       window.location.href = intentUrl;
     } else {
-      openSafeExternalUrl(safe);
+      openSafeExternalUrl(watchOrPlaylistUrl);
     }
   };
 
@@ -2016,17 +2075,25 @@ function ResultsContent() {
                   </p>
                 </div>
               ) : displayedLectures.length > 0 ? (
-                displayedLectures.map((lec) => (
+                displayedLectures.map((lec) => {
+                  const isPlaylist = Boolean(extractYouTubePlaylistId(lec.link));
+                  return (
                   <div
                     key={lec.id}
                     onClick={() => lec.link && openLectureModal(lec)}
                     className="bg-white rounded-3xl border border-slate-100/90 p-4 sm:p-6 shadow-[0_2px_14px_rgba(0,0,0,0.02)] hover:shadow-[0_8px_24px_rgba(147,51,234,0.08)] hover:border-purple-200 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 sm:gap-4 group cursor-pointer"
                   >
-                    {/* Left: Video Icon & Title Only (No small subtitle text) */}
+                    {/* Left: Video / Playlist Icon & Title */}
                     <div className="flex items-center space-x-3.5 sm:space-x-4 min-w-0 flex-1">
                       <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-purple-50 text-purple-600 flex flex-col items-center justify-center font-bold text-xs tracking-wider shrink-0 border border-purple-100 group-hover:bg-purple-600 group-hover:text-white transition-colors shadow-sm">
-                        <Video className="w-4 h-4 sm:w-5 sm:h-5 mb-0.5" />
-                        <span className="text-[8px] sm:text-[9px] leading-none">VIDEO</span>
+                        {isPlaylist ? (
+                          <ListVideo className="w-4 h-4 sm:w-5 sm:h-5 mb-0.5" />
+                        ) : (
+                          <Video className="w-4 h-4 sm:w-5 sm:h-5 mb-0.5" />
+                        )}
+                        <span className="text-[7px] sm:text-[8px] leading-none">
+                          {isPlaylist ? 'PLAYLIST' : 'VIDEO'}
+                        </span>
                       </div>
 
                       <div className="min-w-0 flex-1">
@@ -2048,7 +2115,7 @@ function ResultsContent() {
                           className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs sm:text-sm font-semibold transition-all shadow-sm hover:shadow cursor-pointer"
                         >
                           <Play className="w-4 h-4 fill-current" />
-                          <span>Watch in App</span>
+                          <span>{isPlaylist ? 'Open Playlist' : 'Watch in App'}</span>
                         </button>
                       ) : (
                         <span className="px-4 py-2.5 rounded-2xl bg-slate-100 text-slate-500 text-xs font-semibold">
@@ -2057,7 +2124,8 @@ function ResultsContent() {
                       )}
                     </div>
                   </div>
-                ))
+                  );
+                })
               ) : lecturesFetchError && !isOffline ? (
                 <div className="bg-white rounded-3xl border border-rose-100 p-8 sm:p-12 text-center shadow-sm space-y-3">
                   <p className="text-base font-bold text-slate-800">
@@ -2317,8 +2385,25 @@ function ResultsContent() {
         }}
       />
 
-      {/* 4. IN-APP YOUTUBE / VIDEO LECTURE PLAYER MODAL (Adaptive Native Fullscreen in Horizontal / Landscape) */}
-      {activeLecture && (
+      {/* 4. IN-APP YOUTUBE / VIDEO LECTURE & PLAYLIST PLAYER MODAL */}
+      {activeLecture && (() => {
+        const activePlaylistId = extractYouTubePlaylistId(activeLecture.link);
+        const isPlaylistLecture = Boolean(activePlaylistId);
+        const embedSrc = buildLectureEmbedUrl(activeLecture.link, selectedPlaylistVideoId);
+        const highlightedVideoId = selectedPlaylistVideoId || playlistVideos[0]?.videoId || null;
+        const activeVideoMeta = highlightedVideoId
+          ? playlistVideos.find((v) => v.videoId === highlightedVideoId) || null
+          : null;
+        const playlistFilterLower = playlistSearch.trim().toLowerCase();
+        const filteredPlaylistVideos = playlistFilterLower
+          ? playlistVideos.filter(
+              (v) =>
+                v.title.toLowerCase().includes(playlistFilterLower) ||
+                (v.channel || '').toLowerCase().includes(playlistFilterLower)
+            )
+          : playlistVideos;
+
+        return (
         <div 
           ref={videoPlayerContainerRef}
           className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-0 sm:p-4 md:p-6 animate-in fade-in duration-150"
@@ -2327,11 +2412,13 @@ function ResultsContent() {
             className={`bg-slate-900 w-full flex flex-col overflow-hidden shadow-2xl animate-in zoom-in-95 duration-150 ${
               isPseudoFullscreen
                 ? 'fixed inset-0 h-[100dvh] w-screen max-w-none rounded-none border-0 z-50'
-                : 'h-[100dvh] sm:h-auto sm:max-h-[92vh] max-w-4xl rounded-none sm:rounded-3xl border-0 sm:border border-slate-800 landscape:fixed landscape:inset-0 landscape:h-[100dvh] landscape:w-screen landscape:max-w-none landscape:rounded-none landscape:z-50 lg:landscape:static lg:landscape:h-auto lg:landscape:max-h-[92vh] lg:landscape:w-full lg:landscape:max-w-4xl lg:landscape:rounded-3xl'
+                : `h-[100dvh] sm:h-auto sm:max-h-[92vh] ${
+                    isPlaylistLecture ? 'max-w-6xl lg:landscape:max-w-6xl' : 'max-w-4xl lg:landscape:max-w-4xl'
+                  } rounded-none sm:rounded-3xl border-0 sm:border border-slate-800 landscape:fixed landscape:inset-0 landscape:h-[100dvh] landscape:w-screen landscape:max-w-none landscape:rounded-none landscape:z-50 lg:landscape:static lg:landscape:h-auto lg:landscape:max-h-[92vh] lg:landscape:w-full lg:landscape:rounded-3xl`
             }`}
           >
             
-            {/* Modal Top Bar: Shown in portrait & large screens, auto-collapsed on mobile landscape or pseudo-fullscreen */}
+            {/* Modal Top Bar */}
             <div
               className={`pt-[max(env(safe-area-inset-top),1.5rem)] pb-2.5 px-4 sm:py-3.5 sm:px-6 border-b border-slate-800 items-center justify-between bg-slate-900 text-white gap-2 shrink-0 ${
                 isPseudoFullscreen ? 'hidden' : 'flex landscape:hidden lg:landscape:flex'
@@ -2340,19 +2427,20 @@ function ResultsContent() {
               <div className="space-y-0.5 min-w-0 flex-1">
                 <div className="flex items-center space-x-2 min-w-0">
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 shrink-0">
-                    🎬 Video Lecture
+                    {isPlaylistLecture
+                      ? `📑 Playlist${playlistVideos.length > 0 ? ` • ${playlistVideos.length} Videos` : ''}`
+                      : '🎬 Video Lecture'}
                   </span>
                   <span className="text-[11px] font-medium text-slate-400 truncate">
                     {activeLecture.subject} • {activeLecture.semester}
                   </span>
                 </div>
                 <h3 className="text-xs sm:text-base font-bold text-slate-100 truncate">
-                  {activeLecture.title}
+                  {activeVideoMeta?.title || playlistTitle || activeLecture.title}
                 </h3>
               </div>
 
               <div className="flex items-center space-x-2 shrink-0">
-                {/* Dedicated Fullscreen Toggle Button */}
                 <button
                   type="button"
                   onClick={toggleVideoFullscreen}
@@ -2374,44 +2462,192 @@ function ResultsContent() {
               </div>
             </div>
 
-            {/* Video Player Container: Expands to edge-to-edge full screen in landscape */}
-            <div className="relative w-full flex-1 aspect-video landscape:aspect-auto landscape:h-full bg-black flex items-center justify-center overflow-hidden">
-              {getYouTubeEmbedUrl(activeLecture.link) ? (
-                <iframe
-                  src={getYouTubeEmbedUrl(activeLecture.link)}
-                  title={activeLecture.title}
-                  className="w-full h-full border-0"
-                  sandbox="allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox"
-                  allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
-                  allowFullScreen
-                />
-              ) : (
-                <div className="p-6 text-center text-slate-300 text-xs sm:text-sm">
-                  Invalid or unsafe video lecture URL.
+            {/* Main Player + Optional Playlist Videos Panel */}
+            <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+              {/* Video Player Container */}
+              <div
+                className={`relative bg-black flex items-center justify-center overflow-hidden ${
+                  isPlaylistLecture && !isPseudoFullscreen
+                    ? 'w-full aspect-video shrink-0 lg:shrink lg:flex-1 lg:aspect-auto lg:min-h-[420px] landscape:h-full landscape:flex-1 landscape:aspect-auto lg:landscape:h-auto'
+                    : 'w-full flex-1 aspect-video landscape:aspect-auto landscape:h-full'
+                }`}
+              >
+                {embedSrc ? (
+                  <iframe
+                    key={embedSrc}
+                    src={embedSrc}
+                    title={activeVideoMeta?.title || activeLecture.title}
+                    className="w-full h-full border-0"
+                    sandbox="allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox"
+                    allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                    allowFullScreen
+                  />
+                ) : (
+                  <div className="p-6 text-center text-slate-300 text-xs sm:text-sm">
+                    Invalid or unsafe video lecture URL.
+                  </div>
+                )}
+
+                {/* Floating Close Button for Landscape / Pseudo-Fullscreen Mode */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const docFs = document as any;
+                    if (document.fullscreenElement || docFs.webkitFullscreenElement || isPseudoFullscreen) {
+                      toggleVideoFullscreen();
+                    } else {
+                      closeLectureModal();
+                    }
+                  }}
+                  className={`${
+                    isPseudoFullscreen ? 'flex' : 'hidden landscape:flex lg:landscape:hidden'
+                  } absolute top-[max(env(safe-area-inset-top),1rem)] right-[max(env(safe-area-inset-right),1rem)] z-30 w-10 h-10 rounded-full bg-black/60 hover:bg-black/90 text-white items-center justify-center backdrop-blur-md border border-white/20 transition-all shadow-xl cursor-pointer`}
+                  aria-label="Exit Fullscreen Video"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Playlist Videos Drawer (Shown below video on Mobile, Right sidebar on Laptop/PC) */}
+              {isPlaylistLecture && (
+                <div
+                  className={`flex-col bg-slate-950/90 border-t lg:border-t-0 lg:border-l border-slate-800 flex-1 min-h-0 lg:flex-none lg:w-80 xl:w-96 lg:max-h-[70vh] ${
+                    isPseudoFullscreen ? 'hidden' : 'flex landscape:hidden lg:landscape:flex'
+                  }`}
+                >
+                  <div className="p-3 sm:p-3.5 border-b border-slate-800/90 bg-slate-900/70 space-y-2 shrink-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center space-x-2 min-w-0">
+                        <ListVideo className="w-4 h-4 text-purple-400 shrink-0" />
+                        <span className="text-xs sm:text-sm font-bold text-slate-100 truncate">
+                          Playlist Videos {playlistVideos.length > 0 ? `(${playlistVideos.length})` : ''}
+                        </span>
+                      </div>
+                      {activeVideoMeta && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 shrink-0">
+                          #{activeVideoMeta.index}
+                        </span>
+                      )}
+                    </div>
+
+                    {playlistVideos.length > 6 && (
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={playlistSearch}
+                          onChange={(e) => setPlaylistSearch(e.target.value)}
+                          placeholder="Search videos in playlist..."
+                          className="w-full h-8 pl-8 pr-7 rounded-xl bg-slate-900 border border-slate-700/80 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-purple-500"
+                        />
+                        {playlistSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setPlaylistSearch('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
+                            aria-label="Clear search"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+                    {isLoadingPlaylist ? (
+                      <div className="py-10 px-4 flex flex-col items-center justify-center text-center space-y-2 text-slate-400">
+                        <Loader2 className="w-5 h-5 animate-spin text-purple-400" />
+                        <p className="text-xs font-semibold text-slate-300">Loading playlist videos...</p>
+                      </div>
+                    ) : filteredPlaylistVideos.length > 0 ? (
+                      filteredPlaylistVideos.map((vid) => {
+                        const isPlayingNow = highlightedVideoId === vid.videoId;
+                        return (
+                          <button
+                            key={vid.videoId}
+                            type="button"
+                            onClick={() => setSelectedPlaylistVideoId(vid.videoId)}
+                            className={`w-full p-2 rounded-2xl border text-left flex items-center gap-2.5 transition-all cursor-pointer ${
+                              isPlayingNow
+                                ? 'bg-purple-600/20 border-purple-500/60 shadow-sm'
+                                : 'bg-slate-900/60 hover:bg-slate-800/80 border-slate-800/80 hover:border-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`text-[11px] font-bold w-5 text-center shrink-0 ${
+                                isPlayingNow ? 'text-purple-300' : 'text-slate-500'
+                              }`}
+                            >
+                              {isPlayingNow ? '▶' : vid.index}
+                            </span>
+
+                            <div className="relative w-24 h-14 rounded-xl overflow-hidden bg-slate-800 shrink-0">
+                              <img
+                                src={vid.thumbnail}
+                                alt={vid.title}
+                                loading="lazy"
+                                className="w-full h-full object-cover"
+                              />
+                              {vid.duration && (
+                                <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-bold text-white leading-none">
+                                  {vid.duration}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <p
+                                className={`text-xs font-semibold leading-snug line-clamp-2 ${
+                                  isPlayingNow ? 'text-white' : 'text-slate-200'
+                                }`}
+                                title={vid.title}
+                              >
+                                {vid.title}
+                              </p>
+                              <div className="flex items-center gap-1.5">
+                                {isPlayingNow ? (
+                                  <span className="text-[10px] font-bold text-purple-300">Now Playing</span>
+                                ) : (
+                                  vid.channel && (
+                                    <span className="text-[10px] text-slate-400 truncate">{vid.channel}</span>
+                                  )
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })
+                    ) : playlistVideos.length > 0 ? (
+                      <div className="py-8 px-4 text-center text-xs text-slate-400">
+                        No videos matched &quot;{playlistSearch}&quot;.
+                      </div>
+                    ) : (
+                      <div className="py-8 px-4 text-center space-y-2.5 text-slate-400">
+                        <p className="text-xs font-semibold text-slate-300">
+                          {playlistError || 'Could not load individual videos from this playlist.'}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          You can watch directly in the player above or open the full playlist in YouTube.
+                        </p>
+                        {activeLecture.link && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenInYouTubeApp(activeLecture.link, null, activePlaylistId)}
+                            className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-red-600/80 hover:bg-red-600 text-white text-[11px] font-bold cursor-pointer"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Open Playlist in YouTube</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
-
-              {/* Floating Close Button for Landscape / Pseudo-Fullscreen Mode */}
-              <button
-                type="button"
-                onClick={() => {
-                  const docFs = document as any;
-                  if (document.fullscreenElement || docFs.webkitFullscreenElement || isPseudoFullscreen) {
-                    toggleVideoFullscreen();
-                  } else {
-                    closeLectureModal();
-                  }
-                }}
-                className={`${
-                  isPseudoFullscreen ? 'flex' : 'hidden landscape:flex lg:landscape:hidden'
-                } absolute top-[max(env(safe-area-inset-top),1rem)] right-[max(env(safe-area-inset-right),1rem)] z-30 w-10 h-10 rounded-full bg-black/60 hover:bg-black/90 text-white items-center justify-center backdrop-blur-md border border-white/20 transition-all shadow-xl cursor-pointer`}
-                aria-label="Exit Fullscreen Video"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
 
-            {/* Bottom Info Bar: Shown in portrait & large screens, auto-collapsed on mobile landscape or pseudo-fullscreen */}
+            {/* Bottom Info Bar */}
             <div
               className={`p-3.5 sm:p-5 bg-slate-900 flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400 border-t border-slate-800/80 pb-[max(env(safe-area-inset-bottom),1rem)] sm:pb-5 ${
                 isPseudoFullscreen ? 'hidden' : 'flex landscape:hidden lg:landscape:flex'
@@ -2430,7 +2666,9 @@ function ResultsContent() {
                 {activeLecture.link && (
                   <button
                     type="button"
-                    onClick={() => handleOpenInYouTubeApp(activeLecture.link)}
+                    onClick={() =>
+                      handleOpenInYouTubeApp(activeLecture.link, highlightedVideoId, activePlaylistId)
+                    }
                     className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-[#cc0000] hover:bg-[#b00] active:scale-95 text-white text-xs font-bold transition-all shadow-md shadow-red-950/40 cursor-pointer"
                     title="Open directly in YouTube App"
                   >
@@ -2452,7 +2690,8 @@ function ResultsContent() {
 
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {downloadSuccess && (
         <div className="fixed bottom-[max(env(safe-area-inset-bottom),1.25rem)] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold shadow-lg pointer-events-none animate-in fade-in duration-150">
