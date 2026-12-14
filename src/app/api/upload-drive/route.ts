@@ -33,11 +33,21 @@ function isGoogleLoginHtml(text: string): boolean {
 
 function isOldScriptError(text: string): boolean {
   const lower = text.toLowerCase();
+  if (isFolderAccessError(lower)) return false;
   return (
     lower.includes('base64') ||
-    lower.includes('invalid argument') ||
     lower.includes('cannot read properties') ||
     lower.includes('missing data')
+  );
+}
+
+function isFolderAccessError(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('getfolderbyid') ||
+    lower.includes('no item with the given id') ||
+    lower.includes('invalid argument: id') ||
+    (lower.includes('folder') && lower.includes('permission'))
   );
 }
 
@@ -69,7 +79,7 @@ export async function POST(req: NextRequest) {
     } = parsed.body;
 
     const client = getSupabaseClient();
-    const multiState = await loadMultiDriveState(client);
+    const multiState = await loadMultiDriveState(client, adminSession?.id);
 
     // For finalize (both Admin & Coordinator), honor server-registered driveId so mid-upload drive switches never break permissions
     const canPickRegisteredDrive = Boolean(driveId && (adminSession || action === 'finalize'));
@@ -160,6 +170,16 @@ export async function POST(req: NextRequest) {
 
       if (!tokenJson?.success || !tokenJson?.accessToken) {
         const errStr = String(tokenJson?.error || tokenText.slice(0, 200));
+        if (isFolderAccessError(errStr)) {
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                'Invalid or inaccessible Google Drive Folder ID for this Drive account. Leave Folder ID blank for auto-folder or use a folder owned by this Drive account.',
+            },
+            { status: 400 }
+          );
+        }
         if (isOldScriptError(errStr) || !tokenJson) {
           return NextResponse.json(
             {
@@ -172,7 +192,12 @@ export async function POST(req: NextRequest) {
           );
         }
         return NextResponse.json(
-          { success: false, error: 'Google Apps Script initialization failed.' },
+          {
+            success: false,
+            error: tokenJson?.error
+              ? `Google Apps Script error: ${String(tokenJson.error).slice(0, 180)}`
+              : 'Google Apps Script initialization failed.',
+          },
           { status: 502 }
         );
       }
@@ -228,6 +253,20 @@ export async function POST(req: NextRequest) {
       );
 
       if (!driveInitRes.ok) {
+        const driveErrJson = await driveInitRes.json().catch(() => null);
+        const driveReason = String(
+          driveErrJson?.error?.errors?.[0]?.reason || driveErrJson?.error?.message || ''
+        ).toLowerCase();
+        if (driveReason.includes('storagequotaexceeded') || driveReason.includes('quota')) {
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                'This Google Drive storage quota is full! Add or switch to a New Drive in Admin -> Statistics.',
+            },
+            { status: 507 }
+          );
+        }
         return NextResponse.json(
           {
             success: false,
@@ -578,7 +617,7 @@ export async function DELETE(req: NextRequest) {
         { status: 400 }
       );
     }
-    const { fileUrl, filePath, fileId, scriptUrl, rollbackToken } = parsed.body;
+    const { fileUrl, filePath, fileId, scriptUrl, driveId, rollbackToken } = parsed.body;
     const candidate =
       typeof fileUrl === 'string' && fileUrl.trim()
         ? fileUrl
@@ -588,6 +627,11 @@ export async function DELETE(req: NextRequest) {
             ? `gdrive://${fileId.trim()}`
             : '';
     const client = getSupabaseClient();
+    let preferredWebhook = adminSession ? scriptUrl : undefined;
+    if (adminSession && !preferredWebhook && typeof driveId === 'string' && driveId.trim()) {
+      const multiState = await loadMultiDriveState(client, adminSession.id);
+      preferredWebhook = multiState.drives.find((d) => d.id === driveId.trim())?.webhookUrl;
+    }
 
     if (!adminSession && coordSession) {
       const targetId = extractGoogleDriveFileId(candidate);
@@ -697,7 +741,7 @@ export async function DELETE(req: NextRequest) {
     const result = await deleteFileFromGoogleDriveServer(
       candidate,
       client,
-      adminSession ? scriptUrl : undefined
+      preferredWebhook
     );
     if (!result.attempted && !result.deleted) {
       return NextResponse.json(

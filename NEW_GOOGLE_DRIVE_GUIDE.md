@@ -31,7 +31,10 @@ alter table public.admin_credentials add column if not exists gdrive_drives json
 ```javascript
 function resolveTargetFolder(folderId) {
   if (folderId && String(folderId).trim() !== "") {
-    return DriveApp.getFolderById(String(folderId).trim());
+    var raw = String(folderId).trim();
+    var folderMatch = raw.match(/\/folders\/([a-zA-Z0-9_-]+)/) || raw.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    var cleanId = folderMatch && folderMatch[1] ? folderMatch[1] : raw;
+    return DriveApp.getFolderById(cleanId);
   }
   var folderName = "NoteBase Uploads";
   var folders = DriveApp.getFoldersByName(folderName);

@@ -1128,6 +1128,7 @@ export default function AdminPage() {
     setActive: true,
   });
   const [isSavingNewDrive, setIsSavingNewDrive] = useState(false);
+  const [addDriveError, setAddDriveError] = useState<string | null>(null);
   const [isGdriveTesting, setIsGdriveTesting] = useState(false);
   const [testingDriveId, setTestingDriveId] = useState<string | null>(null);
   const [gdriveTestResult, setGdriveTestResult] = useState<{ success: boolean; message: string; fileUrl?: string } | null>(null);
@@ -1210,6 +1211,7 @@ export default function AdminPage() {
 
   const handleSetActiveDrive = async (driveId: string, driveName: string) => {
     setIsSwitchingDriveId(driveId);
+    setGdriveTestResult(null);
     try {
       const res = await fetch('/api/admin/config', {
         method: 'POST',
@@ -1234,6 +1236,21 @@ export default function AdminPage() {
   const handleAddNewDriveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSavingNewDrive) return;
+    setAddDriveError(null);
+
+    const trimmedName = newDriveForm.name.trim();
+    const trimmedUrl = newDriveForm.webhookUrl.trim();
+    const trimmedFolder = newDriveForm.folderId.trim();
+
+    if (!trimmedName) {
+      setAddDriveError('Please enter a Drive Name (e.g. Drive 2).');
+      return;
+    }
+    if (!trimmedUrl.startsWith('https://script.google.com/') || trimmedUrl.includes('/edit') || trimmedUrl.endsWith('/dev') || !trimmedUrl.endsWith('/exec')) {
+      setAddDriveError('Paste the deployed Web App URL starting with https://script.google.com/ and ending with /exec (not /edit or /dev).');
+      return;
+    }
+
     setIsSavingNewDrive(true);
     try {
       const res = await fetch('/api/admin/config', {
@@ -1241,25 +1258,30 @@ export default function AdminPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'add-drive',
-          name: newDriveForm.name.trim(),
-          webhookUrl: newDriveForm.webhookUrl.trim(),
-          folderId: newDriveForm.folderId.trim(),
+          name: trimmedName,
+          webhookUrl: trimmedUrl,
+          folderId: trimmedFolder,
           setActive: newDriveForm.setActive,
         }),
       });
       const data = await res.json();
       if (res.ok && data?.success) {
-        const addedName = newDriveForm.name.trim();
         setNewDriveForm({ name: '', webhookUrl: '', folderId: '', setActive: true });
+        setAddDriveError(null);
+        setGdriveTestResult(null);
         setIsAddDriveModalOpen(false);
         await syncDriveRegistry(true);
-        showToast(`✅ "${addedName}" added securely on server!`, 'success');
+        showToast(`✅ "${trimmedName}" added securely on server!`, 'success');
       } else {
         if (data?.schemaNeedsMigration) setDriveSchemaNeedsMigration(true);
-        showToast(`⚠️ ${data?.error || 'Could not add new Google Drive.'}`, 'error');
+        const errMsg = data?.error || 'Could not add new Google Drive.';
+        setAddDriveError(errMsg);
+        showToast(`⚠️ ${errMsg}`, 'error');
       }
     } catch {
-      showToast('Network error while adding Google Drive.', 'error');
+      const netMsg = 'Network error while adding Google Drive.';
+      setAddDriveError(netMsg);
+      showToast(netMsg, 'error');
     } finally {
       setIsSavingNewDrive(false);
     }
@@ -1435,18 +1457,28 @@ export default function AdminPage() {
       const res = await uploadPdfToGoogleDrive(testFile, undefined, targetDriveId);
       if (res.success && res.fileUrl) {
         const usedLabel = res.driveUsedName || 'Active Google Drive';
-        // Clean up temporary test PDF from Drive so test runs never leave orphan files behind
+        // Clean up temporary test PDF from the exact Drive tested so test runs leave zero orphan files behind
+        let cleanedUp = false;
         if (res.fileId) {
-          fetch('/api/upload-drive', {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ fileId: res.fileId }),
-          }).catch(() => {});
+          try {
+            const delRes = await fetch('/api/upload-drive', {
+              method: 'DELETE',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                fileId: res.fileId,
+                driveId: res.driveUsedId || targetDriveId || undefined,
+              }),
+            });
+            const delData = await delRes.json().catch(() => ({}));
+            cleanedUp = Boolean(delRes.ok && delData?.deleted);
+          } catch {}
         }
         setGdriveTestResult({
           success: true,
-          message: `Connection verified! Test PDF uploaded & cleaned up cleanly on "${usedLabel}" (Direct 500 MB Ready).`,
-          fileUrl: res.fileUrl
+          message: cleanedUp
+            ? `Connection verified! Test PDF uploaded & removed cleanly on "${usedLabel}" (Direct 500 MB Ready).`
+            : `Connection verified! Test PDF uploaded to "${usedLabel}" (Direct 500 MB Ready).`,
+          ...(cleanedUp ? {} : { fileUrl: res.fileUrl }),
         });
         showToast(`Google Drive "${usedLabel}" verified successfully!`, 'success');
       } else {
@@ -5509,6 +5541,7 @@ export default function AdminPage() {
                   <button
                     type="button"
                     onClick={() => {
+                      setAddDriveError(null);
                       setNewDriveForm({
                         name: `Drive ${nextEnvSlotNumber}`,
                         webhookUrl: '',
@@ -8018,7 +8051,10 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
             <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-100 text-xs font-bold">
               <button
                 type="button"
-                onClick={() => setAddDriveMode('env')}
+                onClick={() => {
+                  setAddDriveError(null);
+                  setAddDriveMode('env');
+                }}
                 className={`py-2 rounded-xl transition-all cursor-pointer ${
                   addDriveMode === 'env'
                     ? 'bg-white text-indigo-700 shadow-sm'
@@ -8029,7 +8065,10 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               </button>
               <button
                 type="button"
-                onClick={() => setAddDriveMode('vault')}
+                onClick={() => {
+                  setAddDriveError(null);
+                  setAddDriveMode('vault');
+                }}
                 className={`py-2 rounded-xl transition-all cursor-pointer ${
                   addDriveMode === 'vault'
                     ? 'bg-white text-indigo-700 shadow-sm'
@@ -8106,11 +8145,35 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               </div>
             ) : (
               <form onSubmit={handleAddNewDriveSubmit} className="space-y-4 text-xs">
+                {driveSchemaNeedsMigration && (
+                  <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-amber-900">
+                    <span className="text-[11px] font-medium">
+                      One-time Supabase Multi-Drive SQL columns missing. Run this SQL before saving here.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyMultiDriveSql}
+                      className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy SQL</span>
+                    </button>
+                  </div>
+                )}
+
+                {addDriveError && (
+                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-red-700 font-semibold flex items-start space-x-2 text-[11px]">
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <span>{addDriveError}</span>
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
                   <label className="font-bold text-slate-700 block">Drive Name *</label>
                   <input
                     type="text"
                     required
+                    maxLength={60}
                     value={newDriveForm.name}
                     onChange={(e) => setNewDriveForm({ ...newDriveForm, name: e.target.value })}
                     placeholder={`e.g. Drive ${nextEnvSlotNumber}`}
@@ -8129,17 +8192,17 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                     className="w-full h-11 px-3.5 rounded-xl border border-slate-200 font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                   <p className="text-[11px] text-slate-400">
-                    Once saved in the server database, this URL will never be exposed in the browser UI or DevTools.
+                    Supports both personal &amp; Workspace Apps Script URLs ending in <code>/exec</code>. Stored only on server (never exposed in browser Inspect).
                   </p>
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="font-bold text-slate-700 block">Google Drive Folder ID (Optional)</label>
+                  <label className="font-bold text-slate-700 block">Google Drive Folder ID or URL (Optional)</label>
                   <input
                     type="text"
                     value={newDriveForm.folderId}
                     onChange={(e) => setNewDriveForm({ ...newDriveForm, folderId: e.target.value })}
-                    placeholder="Leave blank for auto-folder"
+                    placeholder="Paste Folder ID or drive.google.com/drive/folders/... link (or leave blank)"
                     className="w-full h-11 px-3.5 rounded-xl border border-slate-200 font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>

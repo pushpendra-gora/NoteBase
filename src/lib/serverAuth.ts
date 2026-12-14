@@ -813,10 +813,15 @@ export function getStaffSession(req: NextRequest): SessionPayload | null {
 export function isValidGoogleScriptUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname === 'script.google.com' &&
-      /^\/macros\/s\/[a-zA-Z0-9_-]+\/exec$/.test(parsed.pathname)
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'script.google.com') {
+      return false;
+    }
+    // Reject empty/dot segments; support both personal (/macros/s/<id>/exec) and Google Workspace (/a/macros/<domain>/s/<id>/exec)
+    if (parsed.pathname.includes('..')) {
+      return false;
+    }
+    return /^\/(?:a\/(?:macros\/[a-zA-Z0-9.-]+\/|[a-zA-Z0-9.-]+\/macros\/)|macros\/)s\/[a-zA-Z0-9_-]+\/exec$/.test(
+      parsed.pathname
     );
   } catch {
     return false;

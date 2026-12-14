@@ -48,7 +48,10 @@ export const GOOGLE_APPS_SCRIPT_TEMPLATE = `// =================================
 
 function resolveTargetFolder(folderId) {
   if (folderId && String(folderId).trim() !== "") {
-    return DriveApp.getFolderById(String(folderId).trim());
+    var raw = String(folderId).trim();
+    var folderMatch = raw.match(/\\/folders\\/([a-zA-Z0-9_-]+)/) || raw.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    var cleanId = folderMatch && folderMatch[1] ? folderMatch[1] : raw;
+    return DriveApp.getFolderById(cleanId);
   }
   var folderName = "NoteBase Uploads";
   var folders = DriveApp.getFoldersByName(folderName);
@@ -383,7 +386,13 @@ export async function uploadPdfToGoogleDrive(
         let errDetail = `Google Drive upload failed (HTTP ${status})`;
         try {
           const parsedErr = JSON.parse(responseText);
-          if (parsedErr?.error?.message) errDetail = parsedErr.error.message;
+          const errReason = String(parsedErr?.error?.errors?.[0]?.reason || '').toLowerCase();
+          const errMsg = String(parsedErr?.error?.message || '');
+          if (errReason.includes('storagequotaexceeded') || errMsg.toLowerCase().includes('quota')) {
+            errDetail = 'This Google Drive storage quota is full! Add or switch to a New Drive in Admin -> Statistics.';
+          } else if (errMsg) {
+            errDetail = errMsg;
+          }
         } catch {}
         throw new Error(errDetail);
       }

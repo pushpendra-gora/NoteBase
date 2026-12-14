@@ -4,6 +4,7 @@ import { getSupabaseClient } from '@/lib/supabase';
 import { safeReadJsonBody, verifyActiveAdminSession } from '@/lib/serverAuth';
 import {
   loadMultiDriveState,
+  normalizeDriveFolderId,
   normalizeValidWebhook,
   PublicDriveSummary,
 } from '@/lib/serverDrive';
@@ -145,9 +146,10 @@ export async function POST(req: NextRequest) {
 
     // 2. Add a new Google Drive directly into server database (hidden from browser inspect)
     if (action === 'add-drive') {
-      const name = String(body?.name || '').trim();
+      const name = String(body?.name || '').trim().slice(0, 60);
       const validUrl = normalizeValidWebhook(body?.webhookUrl);
-      const folderId = String(body?.folderId || '').trim();
+      const rawFolderInput = String(body?.folderId || '').trim();
+      const folderId = rawFolderInput ? normalizeDriveFolderId(rawFolderInput) || '' : '';
       const setActive = body?.setActive !== false;
 
       if (!name) {
@@ -164,6 +166,29 @@ export async function POST(req: NextRequest) {
               'Invalid Google Apps Script Web App URL. Make sure it starts with https://script.google.com/ and ends with /exec.',
           },
           { status: 400 }
+        );
+      }
+      if (rawFolderInput && !folderId) {
+        return NextResponse.json(
+          {
+            success: false,
+            error:
+              'Invalid Google Drive Folder ID or URL. Paste a valid Google Drive Folder ID, folder link, or leave it blank for auto-folder.',
+          },
+          { status: 400 }
+        );
+      }
+
+      const duplicateDrive = state.drives.find(
+        (d) => d.webhookUrl === validUrl && (d.folderId || '') === folderId
+      );
+      if (duplicateDrive) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `This Google Apps Script URL and Folder combination is already registered as "${duplicateDrive.name}".`,
+          },
+          { status: 409 }
         );
       }
 
@@ -212,8 +237,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        console.error('Admin config set-active error:', error);
-        return NextResponse.json({ success: false, error: 'Failed to update active drive.' }, { status: 500 });
+        console.error('Admin config add-drive error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to save new drive.' }, { status: 500 });
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
@@ -286,8 +311,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        console.error('Admin config set-active error:', error);
-        return NextResponse.json({ success: false, error: 'Failed to update active drive.' }, { status: 500 });
+        console.error('Admin config remove-drive error:', error);
+        return NextResponse.json({ success: false, error: 'Failed to remove drive.' }, { status: 500 });
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(

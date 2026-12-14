@@ -65,6 +65,37 @@ export function normalizeValidWebhook(raw?: string | null): string | null {
 }
 
 /**
+ * Extracts a clean Google Drive Folder ID whether the admin passed a raw ID
+ * or pasted a full `https://drive.google.com/drive/folders/...` link.
+ */
+export function normalizeDriveFolderId(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  try {
+    if (/^https?:\/\//i.test(trimmed)) {
+      const parsed = new URL(trimmed);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'drive.google.com' || host === 'docs.google.com') {
+        const folderMatch = parsed.pathname.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+        if (folderMatch?.[1]) return folderMatch[1];
+        const idParam = parsed.searchParams.get('id');
+        if (idParam && /^[a-zA-Z0-9_-]{10,}$/.test(idParam)) return idParam;
+      }
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+
+  const inlineMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+  if (inlineMatch?.[1]) return inlineMatch[1];
+
+  return /^[a-zA-Z0-9_-]{10,120}$/.test(trimmed) ? trimmed : undefined;
+}
+
+/**
  * Discovers all Google Drives configured via Vercel/server environment variables.
  * Supports primary unnumbered vars (`GOOGLE_DRIVE_WEBHOOK_URL`) and unlimited numbered slots (`GOOGLE_DRIVE_2_WEBHOOK_URL`, `GOOGLE_DRIVE_3_WEBHOOK_URL`, ...).
  */
@@ -79,16 +110,14 @@ export function getConfiguredEnvDrives(): { drives: ServerDriveEntry[]; maxSlotN
       process.env.GOOGLE_DRIVE_1_WEBHOOK_URL
   );
   if (primaryWebhook) {
-    const primaryFolder = (
-      process.env.GOOGLE_DRIVE_FOLDER_ID ||
-      process.env.GOOGLE_DRIVE_1_FOLDER_ID ||
-      ''
-    ).trim();
+    const primaryFolder = normalizeDriveFolderId(
+      process.env.GOOGLE_DRIVE_FOLDER_ID || process.env.GOOGLE_DRIVE_1_FOLDER_ID
+    );
     drives.push({
       id: 'drive_1',
-      name: (process.env.GOOGLE_DRIVE_1_NAME || 'Drive 1 (Primary)').trim(),
+      name: (process.env.GOOGLE_DRIVE_1_NAME || '').trim() || 'Drive 1 (Primary)',
       webhookUrl: primaryWebhook,
-      folderId: primaryFolder || undefined,
+      folderId: primaryFolder,
       source: 'env',
     });
   }
@@ -110,13 +139,13 @@ export function getConfiguredEnvDrives(): { drives: ServerDriveEntry[]; maxSlotN
     if (slot > maxSlotNumber) maxSlotNumber = slot;
     const url = normalizeValidWebhook(process.env[`GOOGLE_DRIVE_${slot}_WEBHOOK_URL`]);
     if (!url) continue;
-    const folderId = (process.env[`GOOGLE_DRIVE_${slot}_FOLDER_ID`] || '').trim();
-    const customName = (process.env[`GOOGLE_DRIVE_${slot}_NAME`] || `Drive ${slot}`).trim();
+    const folderId = normalizeDriveFolderId(process.env[`GOOGLE_DRIVE_${slot}_FOLDER_ID`]);
+    const customName = (process.env[`GOOGLE_DRIVE_${slot}_NAME`] || '').trim() || `Drive ${slot}`;
     drives.push({
       id: `drive_${slot}`,
       name: customName,
       webhookUrl: url,
-      folderId: folderId || undefined,
+      folderId,
       source: 'env',
     });
   }
@@ -217,9 +246,9 @@ export async function loadMultiDriveState(
             if (!id || drives.some((d) => d.id === id)) continue;
             drives.push({
               id,
-              name: String(item.name || 'Additional Drive').trim(),
+              name: String(item.name || '').trim() || 'Additional Drive',
               webhookUrl: validUrl,
-              folderId: item.folderId ? String(item.folderId).trim() : undefined,
+              folderId: normalizeDriveFolderId(item.folderId ? String(item.folderId) : undefined),
               source: 'database',
             });
           }
@@ -325,12 +354,15 @@ export async function deleteFileFromGoogleDriveServer(
       }
 
       const rawErr = parsed?.error ? String(parsed.error) : text.slice(0, 150);
+      const lowerErr = rawErr.toLowerCase();
       lastNeedsUpdate =
-        rawErr.includes('base64') ||
-        rawErr.includes('Invalid argument') ||
+        lowerErr.includes('base64') ||
+        lowerErr.includes('missing data') ||
+        lowerErr.includes('cannot read properties') ||
         text.includes('<!DOCTYPE') ||
-        text.includes('<html');
-      lastError = 'Google Drive delete failed or Apps Script requires update.';
+        text.includes('<html') ||
+        !parsed;
+      lastError = 'Google Drive delete failed or file was not found in registered Drives.';
     } catch {
       lastError = 'Network timeout or error calling Google Drive Web App.';
     }
