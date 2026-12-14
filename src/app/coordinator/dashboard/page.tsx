@@ -103,16 +103,21 @@ import {
   validateUploadFileClient,
 } from '../../../lib/fileValidation';
 import { extractPdfPageCount, formatFileSize } from '../../../lib/pdfMetadata';
+import { addNoteBaseLogoWatermark } from '../../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl } from '../../../lib/urlSafety';
 import {
   getAllOfflineBlobIds,
+  getAllOfflineBlobIdsSafe,
   getOfflineFileBlob,
   getSavedCachedIdSet,
   isAndroidBridgeReady,
   isAndroidStudentApp,
+  isDeviceOffline,
   markDocAsCachedOffline,
+  removeOfflineFileBlob,
   saveOfflineFileBlob,
   unmarkDocCachedOffline,
+  waitForAndroidBridgeReady,
 } from '../../../lib/offlineCache';
 import PdfPreviewModal from '../../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../../components/UploadProgressBar';
@@ -152,9 +157,12 @@ function DashboardContent() {
     branch: BranchOption;
   } | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const uploadedWatermarkedBlobsRef = useRef<Map<string, { blob: Blob; mime: string; title: string }>>(new Map());
+  const openingPreviewIdRef = useRef<string | null>(null);
 
   const performCoordinatorLogout = useCallback(
     async (timedOut = false) => {
+      uploadedWatermarkedBlobsRef.current.clear();
       skipNextCoordHistoryBackRef.current = true;
       setIsMobileSidebarOpen(false);
       setShowUserMenu(false);
@@ -654,6 +662,7 @@ function DashboardContent() {
   const [uploadOwner, setUploadOwner] = useState('');
   const [selectedFileObj, setSelectedFileObj] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const isUploadingRef = useRef(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
 
   // Manage Material Search State
@@ -673,6 +682,43 @@ function DashboardContent() {
       return next;
     });
   }, []);
+
+  const openCoordinatorFilePreview = useCallback(
+    async (file: CoordinatorFile) => {
+      if (!file?.id) return;
+      const pending = uploadedWatermarkedBlobsRef.current.get(file.id);
+      const fileCat = detectPreviewFileCategory(file.name, file.file_url, file.file_path);
+      const nativeBridge =
+        typeof window !== 'undefined' && isAndroidStudentApp() ? (window as any).NoteBaseAndroid : null;
+      const usesNativePdfCache = Boolean(
+        nativeBridge && fileCat === 'pdf' && typeof nativeBridge.openNativePdf === 'function'
+      );
+
+      // Persist watermarked upload blob to offline cache only when the Coordinator opens the file
+      if (pending && !usesNativePdfCache) {
+        if (openingPreviewIdRef.current === file.id) return;
+        openingPreviewIdRef.current = file.id;
+        try {
+          const savedLocal = await saveOfflineFileBlob(
+            file.id,
+            pending.blob,
+            pending.mime,
+            pending.title
+          ).catch(() => false);
+          if (savedLocal) {
+            uploadedWatermarkedBlobsRef.current.delete(file.id);
+            markCoordinatorDocCached(file.id);
+          }
+        } finally {
+          if (openingPreviewIdRef.current === file.id) {
+            openingPreviewIdRef.current = null;
+          }
+        }
+      }
+      setPreviewFile(file);
+    },
+    [markCoordinatorDocCached]
+  );
 
   useEffect(() => {
     setCachedPdfIds(getSavedCachedIdSet());
@@ -753,6 +799,13 @@ function DashboardContent() {
   const handleUploadTypeSelect = (nextType: 'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures') => {
     if ((nextType === 'Lab Manual') !== (uploadType === 'Lab Manual')) {
       setUploadSubject('');
+    }
+    if (nextType === 'Lectures' && uploadType !== 'Lectures') {
+      setSelectedFileObj(null);
+      setUploadOwner('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    } else if (nextType !== 'Lectures' && uploadType === 'Lectures') {
+      setLectureLink('');
     }
     setUploadType(nextType);
   };
@@ -971,6 +1024,7 @@ function DashboardContent() {
     inFlightSectionsRef.current.add('subjects');
     try {
       let changedAny = false;
+      let allSucceeded = true;
       await Promise.all(
         coordinatorSemesters.map((sem) =>
           fetchSubjectsFromSupabase(yearParam, branchParam, sem)
@@ -981,12 +1035,18 @@ function DashboardContent() {
                   saveSubjectsFor(yearParam, branchParam, sem, cloudSubjs);
                   changedAny = true;
                 }
+              } else {
+                allSucceeded = false;
               }
             })
-            .catch(() => {})
+            .catch(() => {
+              allSucceeded = false;
+            })
         )
       );
-      loadedSectionsRef.current.subjects = true;
+      if (allSucceeded) {
+        loadedSectionsRef.current.subjects = true;
+      }
       if (changedAny) {
         setSubjectsVersion((v) => v + 1);
       }
@@ -1105,18 +1165,46 @@ function DashboardContent() {
           file_path: d.file_path,
         }));
 
-        // Reconcile local cache state for currently loaded files of this type (detect native disk / IDB cache; never delete valid blobs)
+        // Reconcile local cache state for currently loaded files of this type (clean server-deleted IDs & sync disk/IDB cache)
+        const serverIds = new Set(mappedFiles.map((f) => f.id));
+        const deletedIdsForType = files
+          .filter((f) => f.type === docType && !serverIds.has(f.id))
+          .map((f) => f.id);
+
         try {
-          const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
-          const idbSet = new Set(await getAllOfflineBlobIds().catch(() => [] as string[]));
+          const bridge = isAndroidStudentApp()
+            ? isAndroidBridgeReady()
+              ? (window as any).NoteBaseAndroid
+              : await waitForAndroidBridgeReady(1500)
+            : null;
+          for (const delId of deletedIdsForType) {
+            uploadedWatermarkedBlobsRef.current.delete(delId);
+            unmarkDocCachedOffline(delId);
+            void removeOfflineFileBlob(delId).catch(() => {});
+            try {
+              bridge?.removeCachedPdf?.(delId);
+            } catch {}
+          }
+          const idbResult = await getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] }));
+          const idbSet = new Set(idbResult.ids);
+          const hasDiskChecker = typeof bridge?.isPdfCachedOnDisk === 'function';
           setCachedPdfIds((prev) => {
             const next = new Set(prev);
             let changed = false;
+            for (const delId of deletedIdsForType) {
+              if (next.delete(delId)) changed = true;
+            }
             for (const f of mappedFiles) {
-              const onDisk = Boolean(bridge?.isPdfCachedOnDisk?.(f.id));
-              if ((onDisk || idbSet.has(f.id)) && !next.has(f.id)) {
-                next.add(f.id);
-                changed = true;
+              const onDisk = hasDiskChecker ? Boolean(bridge.isPdfCachedOnDisk(f.id)) : false;
+              const inIdb = idbSet.has(f.id);
+              if (onDisk || inIdb) {
+                if (!next.has(f.id)) {
+                  next.add(f.id);
+                  changed = true;
+                }
+              } else if (idbResult.ok && (!isAndroidStudentApp() || hasDiskChecker)) {
+                unmarkDocCachedOffline(f.id);
+                if (next.delete(f.id)) changed = true;
               }
             }
             return changed ? next : prev;
@@ -1490,6 +1578,7 @@ function DashboardContent() {
       showToast(`⚠️ ${validation.error || 'Only valid PDF, Image, or HTML files (up to 500 MB) are allowed.'}`);
       e.target.value = '';
       setSelectedFileObj(null);
+      setUploadFileName('');
       return;
     }
     setSelectedFileObj(file);
@@ -1500,7 +1589,7 @@ function DashboardContent() {
   // Handle Upload
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isUploading) return;
+    if (isUploading || isUploadingRef.current) return;
     if (!uploadSemester) {
       showToast('⚠️ Please select Semester.');
       return;
@@ -1531,6 +1620,7 @@ function DashboardContent() {
         return;
       }
 
+      isUploadingRef.current = true;
       setIsUploading(true);
       try {
         const newLec: LectureItem = {
@@ -1564,6 +1654,7 @@ function DashboardContent() {
         console.error('Lecture upload error:', err);
         showToast('⚠️ Error publishing lecture. Please try again.');
       } finally {
+        isUploadingRef.current = false;
         setIsUploading(false);
       }
       return;
@@ -1594,7 +1685,11 @@ function DashboardContent() {
         : cleanTitle;
     const finalOwner = cleanOwner;
 
+    const isPdfUpload = Boolean(
+      selectedFileObj && (isPdfFile(selectedFileObj.name, selectedFileObj.type) || resolvedExt === 'pdf')
+    );
     const uploadStartedAt = Date.now();
+    isUploadingRef.current = true;
     setIsUploading(true);
     setUploadProgress(
       selectedFileObj
@@ -1602,7 +1697,9 @@ function DashboardContent() {
             percent: 1,
             loadedBytes: 0,
             totalBytes: selectedFileObj.size,
-            stageLabel: 'Starting upload...',
+            stageLabel: isPdfUpload
+              ? 'Applying NoteBase watermark to PDF...'
+              : 'Starting upload...',
             startedAt: uploadStartedAt,
           }
         : null
@@ -1613,10 +1710,25 @@ function DashboardContent() {
     let uploadedRollbackToken: string | undefined = undefined;
 
     try {
-      // 1. Upload validated file directly from browser to Google Drive (up to 500 MB, 0 bytes through Vercel)
-      if (selectedFileObj) {
+      let fileToUpload = selectedFileObj;
+      if (fileToUpload && isPdfUpload) {
+        const originalPdfSize = fileToUpload.size;
+        fileToUpload = await addNoteBaseLogoWatermark(fileToUpload, {
+          onProgress: (donePages, totalPages) =>
+            setUploadProgress({
+              percent: Math.max(1, Math.min(3, Math.round((donePages / Math.max(1, totalPages)) * 3))),
+              loadedBytes: 0,
+              totalBytes: originalPdfSize,
+              stageLabel: `Watermarking PDF (${donePages}/${totalPages} pages)...`,
+              startedAt: uploadStartedAt,
+            }),
+        });
+      }
+
+      // 1. Upload watermarked PDF (or untouched Image/HTML) directly from browser to Google Drive (0 bytes through Vercel)
+      if (fileToUpload) {
         showToast('☁️ Uploading file directly to Google Drive...');
-        const uploadResult = await uploadUnifiedPdf(selectedFileObj, undefined, {
+        const uploadResult = await uploadUnifiedPdf(fileToUpload, undefined, {
           title: finalDisplayName,
           year: yearParam,
           branch: branchParam,
@@ -1639,6 +1751,7 @@ function DashboardContent() {
           uploadedRollbackToken = uploadResult.rollbackToken;
           showToast('✅ Saved to Google Drive! Public link saved to database.');
         } else {
+          isUploadingRef.current = false;
           setIsUploading(false);
           setUploadProgress(null);
           const errDetail = lastGoogleDriveError || 'Google Drive Web App URL is not configured or failed to upload.';
@@ -1648,10 +1761,10 @@ function DashboardContent() {
         }
       }
 
-      const calculatedSize = selectedFileObj ? formatFileSize(selectedFileObj.size) : '';
+      const calculatedSize = fileToUpload ? formatFileSize(fileToUpload.size) : '';
       const realPageCount =
-        selectedFileObj && isPdfFile(selectedFileObj.name, selectedFileObj.type)
-          ? await extractPdfPageCount(selectedFileObj)
+        fileToUpload && isPdfUpload
+          ? await extractPdfPageCount(fileToUpload)
           : 0;
 
       const newId = `doc-${Date.now()}`;
@@ -1706,11 +1819,11 @@ function DashboardContent() {
         throw dbErr;
       }
 
-      if (selectedFileObj) {
+      if (fileToUpload) {
         setUploadProgress({
           percent: 100,
-          loadedBytes: selectedFileObj.size,
-          totalBytes: selectedFileObj.size,
+          loadedBytes: fileToUpload.size,
+          totalBytes: fileToUpload.size,
           stageLabel: 'Upload complete!',
           startedAt: uploadStartedAt,
         });
@@ -1719,15 +1832,20 @@ function DashboardContent() {
 
       saveCustomUploadedDocument(noteDoc);
 
-      // Cache the uploaded File blob locally right away so re-opening doesn't re-download it
-      if (selectedFileObj) {
+      // Keep watermarked File blob in memory only — cache to offline storage only when the Coordinator opens the file
+      if (fileToUpload) {
         const mime =
-          selectedFileObj.type ||
-          (isPdfFile(selectedFileObj.name, selectedFileObj.type) ? 'application/pdf' : 'application/octet-stream');
-        const savedLocal = await saveOfflineFileBlob(newId, selectedFileObj, mime, finalDisplayName).catch(() => false);
-        if (savedLocal) {
-          markCoordinatorDocCached(newId);
+          fileToUpload.type ||
+          (isPdfFile(fileToUpload.name, fileToUpload.type) ? 'application/pdf' : 'application/octet-stream');
+        if (uploadedWatermarkedBlobsRef.current.size >= 20) {
+          const oldestKey = uploadedWatermarkedBlobsRef.current.keys().next().value;
+          if (oldestKey) uploadedWatermarkedBlobsRef.current.delete(oldestKey);
         }
+        uploadedWatermarkedBlobsRef.current.set(newId, {
+          blob: fileToUpload,
+          mime,
+          title: finalDisplayName,
+        });
       }
 
       const countKey =
@@ -1742,6 +1860,7 @@ function DashboardContent() {
       setUploadOwner('');
       setSelectedFileObj(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      isUploadingRef.current = false;
       setIsUploading(false);
       setUploadProgress(null);
       broadcastCombinationSync(yearParam, branchParam, 'documents');
@@ -1757,6 +1876,7 @@ function DashboardContent() {
       );
     } catch (err: any) {
       console.error('Upload error:', err);
+      isUploadingRef.current = false;
       setIsUploading(false);
       setUploadProgress(null);
       showToast(`⚠️ ${err?.message || 'Error uploading document.'}`);
@@ -1801,7 +1921,9 @@ function DashboardContent() {
           }));
         }
         deleteCustomUploadedDocument(id);
+        uploadedWatermarkedBlobsRef.current.delete(id);
         unmarkDocCachedOffline(id);
+        void removeOfflineFileBlob(id).catch(() => {});
         try {
           const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
           bridge?.removeCachedPdf?.(id);
@@ -1833,7 +1955,12 @@ function DashboardContent() {
     const formatted = newEditName.trim();
     const targetId = editingFile.id;
     const targetType = editingFile.type;
-    const isOriginalPdf = isPdfFile(editingFile.file_url || editingFile.file_path || editingFile.name);
+    const originalCategory = detectPreviewFileCategory(
+      editingFile.name,
+      editingFile.file_url,
+      editingFile.file_path
+    );
+    const isOriginalPdf = originalCategory === 'pdf';
     const finalEditedName = isOriginalPdf
       ? formatted
       : resolveDocumentFilename(formatted, editingFile.name);
@@ -1989,6 +2116,13 @@ function DashboardContent() {
           );
           if (saved) {
             showToast(`📥 Saved "${filename}" from cache!`);
+            return;
+          }
+          if ((bridge as any).needsStoragePermission?.()) {
+            return;
+          }
+          if (isDeviceOffline()) {
+            showToast('⚠️ Could not export large cached file offline (browser/APK export limit reached). Connect to internet to download.');
             return;
           }
         } else {
@@ -3270,7 +3404,9 @@ function DashboardContent() {
                     >
                       {/* Left: File Type Icon + Details (Clickable to preview) */}
                       <div 
-                        onClick={() => setPreviewFile(file)}
+                        onClick={() => {
+                          void openCoordinatorFilePreview(file);
+                        }}
                         className="flex items-center space-x-3 sm:space-x-3.5 min-w-0 flex-1 cursor-pointer"
                         title="Click to preview file"
                       >
@@ -3315,7 +3451,9 @@ function DashboardContent() {
                         {/* View */}
                         <button
                           type="button"
-                          onClick={() => setPreviewFile(file)}
+                          onClick={() => {
+                            void openCoordinatorFilePreview(file);
+                          }}
                           title="View Document"
                           className="w-8 h-8 rounded-xl hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
                         >
@@ -3380,7 +3518,7 @@ function DashboardContent() {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setOpenActionMenuId(null);
-                                setPreviewFile(file);
+                                void openCoordinatorFilePreview(file);
                               }}
                               className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 active:bg-slate-100 flex items-center space-x-2.5 cursor-pointer touch-manipulation"
                             >
@@ -4531,9 +4669,13 @@ function DashboardContent() {
         isCached={previewFile ? cachedPdfIds.has(previewFile.id) : false}
         onClose={() => setPreviewFile(null)}
         onDownload={previewFile ? () => handleDownloadFile(previewFile) : undefined}
-        onNativeReady={(docId) => markCoordinatorDocCached(docId)}
+        onNativeReady={(docId) => {
+          uploadedWatermarkedBlobsRef.current.delete(docId);
+          markCoordinatorDocCached(docId);
+        }}
         onWebLoaded={(docId, isOfflineCached) => {
           if (isOfflineCached) {
+            uploadedWatermarkedBlobsRef.current.delete(docId);
             markCoordinatorDocCached(docId);
           }
         }}

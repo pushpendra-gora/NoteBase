@@ -17,10 +17,10 @@ const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 function normalizeCoordinatorMobile(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/\s+/g, ' ');
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 24 || !/^\+?[\d\s\-()]+$/.test(trimmed)) return null;
   const compact = trimmed.replace(/[\s\-()]/g, '');
   if (!/^\+?\d{10,15}$/.test(compact)) return null;
-  return trimmed;
+  return compact;
 }
 
 function isMissingMobileColumnError(error: any): boolean {
@@ -145,7 +145,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const cleanName = name.trim();
+    const cleanName = name.trim().slice(0, 80);
     const cleanYear = year.trim();
     if (!ALLOWED_YEARS.has(cleanYear)) {
       return NextResponse.json(
@@ -153,9 +153,9 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    const cleanBranch = branch.trim();
+    const cleanBranch = branch.trim().slice(0, 100);
     const cleanInitials =
-      (typeof initials === 'string' && initials.trim()) ||
+      (typeof initials === 'string' && initials.trim().toUpperCase().slice(0, 2)) ||
       cleanName
         .split(/\s+/)
         .filter(Boolean)
@@ -332,8 +332,8 @@ export async function PUT(req: NextRequest) {
     }
 
     const updatePayload: any = {};
-    if (typeof name === 'string' && name.trim()) updatePayload.name = name.trim();
-    if (typeof branch === 'string' && branch.trim()) updatePayload.branch = branch.trim();
+    if (typeof name === 'string' && name.trim()) updatePayload.name = name.trim().slice(0, 80);
+    if (typeof branch === 'string' && branch.trim()) updatePayload.branch = branch.trim().slice(0, 100);
     if (typeof year === 'string' && year.trim()) {
       const cleanYear = year.trim();
       if (!ALLOWED_YEARS.has(cleanYear)) {

@@ -1,4 +1,5 @@
 import { BranchOption, FirstYearGroup, NoteDocument, SemesterOption, YearOption, SubjectMeta } from '../types';
+import { isBranchMatch } from '../lib/coordinatorService';
 export type { SubjectMeta };
 
 export const YEARS: YearOption[] = [
@@ -198,7 +199,7 @@ export function getDocumentsFor(
       if (raw) {
         const customDocs: NoteDocument[] = JSON.parse(raw);
         return customDocs.filter(
-          (d) => d.year === year && d.branch === branch && d.semester === semester
+          (d) => d.year === year && isBranchMatch(d.branch, branch) && d.semester === semester
         );
       }
     } catch {

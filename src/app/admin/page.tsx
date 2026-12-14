@@ -114,6 +114,7 @@ import {
   validateUploadFileClient,
 } from '../../lib/fileValidation';
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
+import { addNoteBaseLogoWatermark } from '../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
@@ -1001,6 +1002,9 @@ export default function AdminPage() {
   const [uploadOwnerName, setUploadOwnerName] = useState<string>('');
   const [selectedUploadFile, setSelectedUploadFile] = useState<File | null>(null);
   const [isUploadingMaterial, setIsUploadingMaterial] = useState<boolean>(false);
+  const isUploadingMaterialRef = useRef(false);
+  const isSavingCoordRef = useRef(false);
+  const isUpdatingPasswordRef = useRef(false);
   const [adminUploadProgress, setAdminUploadProgress] = useState<UploadProgressInfo | null>(null);
   const uploadFileInputRef = useRef<HTMLInputElement>(null);
   const recentServerOffsetRef = useRef<number>(0);
@@ -1410,7 +1414,7 @@ export default function AdminPage() {
 
   // Copy SQL to create coordinators table
   const handleCopyCoordinatorsSql = () => {
-    const sql = `-- Run this in Supabase Dashboard -> SQL Editor -> New Query -> Run\ncreate table if not exists public.coordinators (\n  id text primary key,\n  name text not null,\n  branch text not null,\n  year text not null,\n  password text not null default '',\n  initials text default '',\n  status text not null default 'Active',\n  active_session_id text,\n  session_expires_at timestamp with time zone,\n  created_at timestamp with time zone default timezone('utc'::text, now()) not null\n);\n\nalter table public.coordinators add column if not exists password text not null default '';\nalter table public.coordinators add column if not exists initials text default '';\nalter table public.coordinators add column if not exists status text not null default 'Active';\nalter table public.coordinators add column if not exists active_session_id text;\nalter table public.coordinators add column if not exists session_expires_at timestamp with time zone;\n\ncreate index if not exists idx_coordinators_lookup on public.coordinators(year, branch);\n\nalter table public.coordinators enable row level security;\n\ndrop policy if exists "Allow all for coordinators" on public.coordinators;\ndrop policy if exists "Deny anon for coordinators" on public.coordinators;\ncreate policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);`;
+    const sql = `-- Run this in Supabase Dashboard -> SQL Editor -> New Query -> Run\ncreate table if not exists public.coordinators (\n  id text primary key,\n  name text not null,\n  branch text not null,\n  year text not null,\n  password text not null default '',\n  initials text default '',\n  mobile_number text default '',\n  status text not null default 'Active',\n  active_session_id text,\n  session_expires_at timestamp with time zone,\n  created_at timestamp with time zone default timezone('utc'::text, now()) not null\n);\n\nalter table public.coordinators add column if not exists password text not null default '';\nalter table public.coordinators add column if not exists initials text default '';\nalter table public.coordinators add column if not exists mobile_number text default '';\nalter table public.coordinators add column if not exists status text not null default 'Active';\nalter table public.coordinators add column if not exists active_session_id text;\nalter table public.coordinators add column if not exists session_expires_at timestamp with time zone;\n\ncreate index if not exists idx_coordinators_lookup on public.coordinators(year, branch);\n\nalter table public.coordinators enable row level security;\n\ndrop policy if exists "Allow all for coordinators" on public.coordinators;\ndrop policy if exists "Deny anon for coordinators" on public.coordinators;\ncreate policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);`;
     void copyWithToast(sql, '📋 SQL for "coordinators" table copied to clipboard!', 'success');
   };
 
@@ -2193,6 +2197,7 @@ export default function AdminPage() {
       showToast(validation.error || 'Only valid PDF, Image, or HTML files (up to 500 MB) are allowed.', 'error');
       e.target.value = '';
       setSelectedUploadFile(null);
+      setUploadDisplayTitle('');
       return;
     }
     setSelectedUploadFile(file);
@@ -2205,7 +2210,7 @@ export default function AdminPage() {
 
   const handleAdminUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isUploadingMaterial) return;
+    if (isUploadingMaterial || isUploadingMaterialRef.current) return;
 
     if (!uploadYear) {
       showToast('Please select Year.', 'error');
@@ -2245,6 +2250,7 @@ export default function AdminPage() {
         return;
       }
 
+      isUploadingMaterialRef.current = true;
       setIsUploadingMaterial(true);
       try {
         const docId = `lec-admin-${Date.now()}`;
@@ -2301,6 +2307,7 @@ export default function AdminPage() {
         console.error(err);
         showToast('Error publishing lecture. Please try again.', 'error');
       } finally {
+        isUploadingMaterialRef.current = false;
         setIsUploadingMaterial(false);
       }
       return;
@@ -2333,8 +2340,12 @@ export default function AdminPage() {
     const finalFileName = resolveDocumentFilename(cleanTitle, sourceHintName);
     const finalType: 'Notes' | 'PYQ' | 'Lab Manual' =
       uploadType === 'PYQ' ? 'PYQ' : uploadType === 'Lab Manual' ? 'Lab Manual' : 'Notes';
-    const calculatedSize = selectedUploadFile ? formatFileSize(selectedUploadFile.size) : '';
+    let calculatedSize = selectedUploadFile ? formatFileSize(selectedUploadFile.size) : '';
+    const isPdfUpload = Boolean(
+      selectedUploadFile && (isPdfFile(selectedUploadFile.name, selectedUploadFile.type) || resolvedExt === 'pdf')
+    );
     const uploadStartedAt = Date.now();
+    isUploadingMaterialRef.current = true;
     setIsUploadingMaterial(true);
     setAdminUploadProgress(
       selectedUploadFile
@@ -2342,24 +2353,41 @@ export default function AdminPage() {
             percent: 1,
             loadedBytes: 0,
             totalBytes: selectedUploadFile.size,
-            stageLabel: 'Preparing file...',
+            stageLabel: isPdfUpload
+              ? 'Applying NoteBase watermark to PDF...'
+              : 'Preparing file...',
             startedAt: uploadStartedAt,
           }
         : null
     );
 
     try {
+      let fileToUpload = selectedUploadFile;
+      if (fileToUpload && isPdfUpload) {
+        fileToUpload = await addNoteBaseLogoWatermark(fileToUpload, {
+          onProgress: (donePages, totalPages) =>
+            setAdminUploadProgress({
+              percent: Math.max(1, Math.min(3, Math.round((donePages / Math.max(1, totalPages)) * 3))),
+              loadedBytes: 0,
+              totalBytes: selectedUploadFile.size,
+              stageLabel: `Watermarking PDF (${donePages}/${totalPages} pages)...`,
+              startedAt: uploadStartedAt,
+            }),
+        });
+        calculatedSize = formatFileSize(fileToUpload.size);
+      }
+
       const realPageCount =
-        selectedUploadFile && isPdfFile(selectedUploadFile.name, selectedUploadFile.type)
-          ? await extractPdfPageCount(selectedUploadFile)
+        fileToUpload && isPdfUpload
+          ? await extractPdfPageCount(fileToUpload)
           : 0;
       let uploadedFileUrl: string | undefined = undefined;
       let uploadedFilePath: string | undefined = undefined;
 
-      // 1. Upload validated file directly from browser to Google Drive (up to 500 MB, 0 bytes through Vercel)
-      if (selectedUploadFile) {
+      // 1. Upload watermarked PDF (or untouched Image/HTML) directly from browser to Google Drive (0 bytes through Vercel)
+      if (fileToUpload) {
         showToast('Uploading file directly to Google Drive...', 'info');
-        const uploadResult = await uploadUnifiedPdf(selectedUploadFile, undefined, {
+        const uploadResult = await uploadUnifiedPdf(fileToUpload, undefined, {
           title: resolvedDocTitle,
           year: uploadYear,
           branch: uploadBranch,
@@ -2431,11 +2459,11 @@ export default function AdminPage() {
         throw dbErr;
       }
 
-      if (selectedUploadFile) {
+      if (fileToUpload) {
         setAdminUploadProgress({
           percent: 100,
-          loadedBytes: selectedUploadFile.size,
-          totalBytes: selectedUploadFile.size,
+          loadedBytes: fileToUpload.size,
+          totalBytes: fileToUpload.size,
           stageLabel: 'Upload complete!',
           startedAt: uploadStartedAt,
         });
@@ -2477,6 +2505,7 @@ export default function AdminPage() {
       console.error(err);
       showToast(err?.message || 'Error uploading document. Please try again.', 'error');
     } finally {
+      isUploadingMaterialRef.current = false;
       setIsUploadingMaterial(false);
       setAdminUploadProgress(null);
     }
@@ -2731,6 +2760,7 @@ export default function AdminPage() {
 
   const handleSaveCoordinator = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingCoord || isSavingCoordRef.current) return;
     setCoordModalError(null);
 
     if (!coordForm.name.trim()) {
@@ -2781,6 +2811,7 @@ export default function AdminPage() {
       .toUpperCase()
       .slice(0, 2) || 'CO';
 
+    isSavingCoordRef.current = true;
     setIsSavingCoord(true);
 
     const headers: Record<string, string> = {
@@ -2895,6 +2926,7 @@ export default function AdminPage() {
 
       setIsAddCoordOpen(false);
       setEditingCoord(null);
+      setShowCoordPassword(false);
       setCoordModalError(null);
       setCoordForm({
         name: '',
@@ -2908,6 +2940,7 @@ export default function AdminPage() {
       setCoordModalError(err?.message || 'An unexpected error occurred.');
       showToast('⚠️ Error saving coordinator.', 'error');
     } finally {
+      isSavingCoordRef.current = false;
       setIsSavingCoord(false);
     }
   };
@@ -3036,6 +3069,32 @@ export default function AdminPage() {
         localStorage.removeItem('notehub_gdrive_webhook_url');
         localStorage.removeItem('notehub_gdrive_folder_id');
       } catch {}
+    }
+    setEditingCoord(null);
+    setShowCoordPassword(false);
+    setCoordModalError(null);
+    setCoordForm({
+      name: '',
+      mobile_number: '',
+      branch: 'CSE(AI&ML)',
+      year: '2nd Year',
+      password: '',
+      status: 'Active',
+    });
+    setSubjYear('');
+    setSubjBranch('');
+    setSubjSemester('');
+    setUploadYear('');
+    setUploadBranch('');
+    setUploadSemester('');
+    setUploadType('');
+    setUploadSubject('');
+    setUploadDisplayTitle('');
+    setUploadLectureLink('');
+    setUploadOwnerName('');
+    setSelectedUploadFile(null);
+    if (uploadFileInputRef.current) {
+      uploadFileInputRef.current.value = '';
     }
     loadedResourcesRef.current = {
       summary: false,
@@ -3224,6 +3283,7 @@ export default function AdminPage() {
   // Handle Admin ID & Password Change Submit (Processed securely on server without client password storage)
   const handleAdminPasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUpdatingPassword || isUpdatingPasswordRef.current) return;
     setPasswordChangeError('');
 
     const cleanNewId = changePasswordForm.newAdminId.trim();
@@ -3260,6 +3320,7 @@ export default function AdminPage() {
       }
     }
 
+    isUpdatingPasswordRef.current = true;
     setIsUpdatingPassword(true);
 
     try {
@@ -3303,6 +3364,7 @@ export default function AdminPage() {
       console.error('Error updating admin credentials:', err);
       setPasswordChangeError(err?.message || 'Failed to update credentials in database.');
     } finally {
+      isUpdatingPasswordRef.current = false;
       setIsUpdatingPassword(false);
     }
   };
@@ -4787,6 +4849,7 @@ export default function AdminPage() {
                   type="button"
                   onClick={() => {
                     setEditingCoord(null);
+                    setShowCoordPassword(false);
                     setCoordForm({ 
                       name: '', 
                       mobile_number: '',
@@ -4865,6 +4928,7 @@ export default function AdminPage() {
                         type="button"
                         onClick={() => {
                           setEditingCoord(coord);
+                          setShowCoordPassword(false);
                           setCoordForm({ 
                             name: coord.name, 
                             mobile_number: coord.mobile_number || '',
@@ -5021,6 +5085,13 @@ export default function AdminPage() {
                           (nextType === 'Lab Manual') !== (uploadType === 'Lab Manual')
                         ) {
                           setUploadSubject('');
+                        }
+                        if (nextType === 'Lectures' && uploadType !== 'Lectures') {
+                          setSelectedUploadFile(null);
+                          setUploadOwnerName('');
+                          if (uploadFileInputRef.current) uploadFileInputRef.current.value = '';
+                        } else if (nextType !== 'Lectures' && uploadType === 'Lectures') {
+                          setUploadLectureLink('');
                         }
                         setUploadType(nextType);
                       }}
@@ -7469,7 +7540,10 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
               </div>
               <button
                 type="button"
-                onClick={() => setIsAddCoordOpen(false)}
+                onClick={() => {
+                  setIsAddCoordOpen(false);
+                  setShowCoordPassword(false);
+                }}
                 className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center cursor-pointer transition-colors"
               >
                 <X className="w-4 h-4" />
@@ -7619,7 +7693,10 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                 <button
                   type="button"
                   disabled={isSavingCoord}
-                  onClick={() => setIsAddCoordOpen(false)}
+                  onClick={() => {
+                    setIsAddCoordOpen(false);
+                    setShowCoordPassword(false);
+                  }}
                   className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
                 >
                   Cancel

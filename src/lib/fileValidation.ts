@@ -82,7 +82,10 @@ export function hasAllowedFileExtension(fileName?: string): boolean {
 
 export function isPdfFile(fileName?: string, mimeType?: string): boolean {
   const ext = getFileExtension(fileName || '');
-  return ext === 'pdf' || (ext === '' && (mimeType || '').toLowerCase() === 'application/pdf');
+  if (ext === 'pdf') return true;
+  const normalizedMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  const isPdfMime = normalizedMime === 'application/pdf' || normalizedMime === 'application/x-pdf';
+  return isPdfMime && !hasAllowedFileExtension(fileName);
 }
 
 export function resolveDocumentFilename(title: string, sourceFileName?: string): string {
@@ -136,10 +139,11 @@ export function validateFileMetadataOnly(
   const normalizedMime = (mimeType || '').toLowerCase().split(';')[0].trim();
   let ext = getFileExtension(cleanName);
 
-  // Treat non-extension dot fragments (e.g. "Ch.1 Notes" or "v1.0") as extensionless when a valid MIME is provided
-  const isNonExtensionToken =
-    Boolean(ext) && (!/^[a-z0-9]{1,8}$/.test(ext) || /^\d+$/.test(ext) || ext.length > 6);
-  if (isNonExtensionToken && normalizedMime) {
+  // Treat non-extension dot fragments (e.g. "Ch.1 Notes", "B.Tech", "v1.0") as extensionless when a valid allowed MIME is provided
+  const hasAllowedMime =
+    Boolean(normalizedMime) &&
+    Object.values(EXTENSION_MIME_MAP).some((entry) => entry.allowedMimes.includes(normalizedMime));
+  if (ext && !ALLOWED_EXTENSIONS.has(ext) && hasAllowedMime) {
     ext = '';
   }
 
@@ -367,16 +371,7 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
     const buf = await slice.arrayBuffer();
     const headBytes = new Uint8Array(buf);
     const inspected = inspectFileSignatureAndContent(file.name, file.type, headBytes, file.size);
-    if (!inspected.valid) {
-      return inspected;
-    }
-
-    let binary = '';
-    for (let i = 0; i < headBytes.length; i++) {
-      binary += String.fromCharCode(headBytes[i]);
-    }
-    const headBase64 = typeof btoa !== 'undefined' ? btoa(binary) : '';
-    return { ...inspected, headBase64 };
+    return inspected;
   } catch {
     return { valid: false, error: 'Failed to read and verify selected file.' };
   }

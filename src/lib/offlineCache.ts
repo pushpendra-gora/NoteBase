@@ -86,6 +86,7 @@ function openOfflineDb(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -103,6 +104,13 @@ export async function saveOfflineFileBlob(
   if (!db) return false;
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve(ok);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
@@ -114,10 +122,11 @@ export async function saveOfflineFileBlob(
         cachedAt: Date.now(),
       };
       store.put(record);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
+      tx.oncomplete = () => finish(true);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
     } catch {
-      resolve(false);
+      finish(false);
     }
   });
 }
@@ -130,43 +139,67 @@ export async function getOfflineFileBlob(
   if (!db) return null;
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: { blob: Blob; mimeType: string; cachedAt: number } | null) => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve(res);
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(docId);
+      let found: { blob: Blob; mimeType: string; cachedAt: number } | null = null;
       req.onsuccess = () => {
         const res = req.result as StoredOfflineFileRecord | undefined;
         if (res && res.blob instanceof Blob && res.blob.size > 0) {
-          resolve({ blob: res.blob, mimeType: res.mimeType, cachedAt: res.cachedAt });
-        } else {
-          resolve(null);
+          found = { blob: res.blob, mimeType: res.mimeType, cachedAt: res.cachedAt };
         }
       };
-      req.onerror = () => resolve(null);
+      req.onerror = () => finish(null);
+      tx.oncomplete = () => finish(found);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
+    }
+  });
+}
+
+export async function getAllOfflineBlobIdsSafe(): Promise<{ ok: boolean; ids: string[] }> {
+  const db = await openOfflineDb();
+  if (!db) return { ok: false, ids: [] };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean, ids: string[]) => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve({ ok, ids });
+    };
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.getAllKeys();
+      let keys: string[] = [];
+      req.onsuccess = () => {
+        keys = Array.isArray(req.result) ? req.result.map((k) => String(k)) : [];
+      };
+      req.onerror = () => finish(false, []);
+      tx.oncomplete = () => finish(true, keys);
+      tx.onerror = () => finish(false, []);
+      tx.onabort = () => finish(false, []);
+    } catch {
+      finish(false, []);
     }
   });
 }
 
 export async function getAllOfflineBlobIds(): Promise<string[]> {
-  const db = await openOfflineDb();
-  if (!db) return [];
-
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const req = store.getAllKeys();
-      req.onsuccess = () => {
-        const keys = Array.isArray(req.result) ? req.result.map((k) => String(k)) : [];
-        resolve(keys);
-      };
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
-  });
+  const { ids } = await getAllOfflineBlobIdsSafe();
+  return ids;
 }
 
 export async function removeOfflineFileBlob(docId: string): Promise<void> {
@@ -175,13 +208,21 @@ export async function removeOfflineFileBlob(docId: string): Promise<void> {
   if (!db) return;
 
   await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve();
+    };
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).delete(docId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
     } catch {
-      resolve();
+      finish();
     }
   });
 }

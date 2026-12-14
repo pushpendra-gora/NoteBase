@@ -35,13 +35,15 @@ import {
   Sigma,
   Atom
 } from 'lucide-react';
-import { getDocumentsFor, getSubjectsFor, saveSubjectsFor, deleteCustomUploadedDocument, SubjectMeta } from '../../data/notesData';
+import { getSubjectsFor, saveSubjectsFor, deleteCustomUploadedDocument, SubjectMeta } from '../../data/notesData';
 import { BranchOption, NoteDocument, SemesterOption, YearOption, LectureItem } from '../../types';
 import { isSupabaseConfigured } from '../../lib/supabase';
+import { isBranchMatch } from '../../lib/coordinatorService';
 import { fetchDocumentsFromSupabase, fetchLecturesFromSupabase, fetchSubjectsFromSupabase } from '../../lib/supabaseService';
 import { detectPreviewFileCategory, resolveDocumentFilename } from '../../lib/fileValidation';
 import {
   getAllOfflineBlobIds,
+  getAllOfflineBlobIdsSafe,
   getOfflineFileBlob,
   getSavedOfflineDocsMap,
   isAndroidBridgeReady,
@@ -393,8 +395,10 @@ function ResultsContent() {
   const [isAndroidApp, setIsAndroidApp] = useState(false);
   const [bridgeReadyTick, setBridgeReadyTick] = useState(0);
 
-  // Local device storage cache for already-opened files (ONLY inside Android Student App)
+  // Local device storage cache for already-opened files
   const [cachedPdfIds, setCachedPdfIds] = useState<Set<string>>(() => new Set<string>());
+  const cachedPdfIdsRef = useRef<Set<string>>(cachedPdfIds);
+  cachedPdfIdsRef.current = cachedPdfIds;
 
   useEffect(() => {
     if (!isAndroidApp || isAndroidBridgeReady()) return;
@@ -533,23 +537,38 @@ function ResultsContent() {
       setSelectedSubject(savedActive || '');
 
       if (type === 'Lectures') {
-        const rawLecs = localStorage.getItem('notehub_custom_lectures');
+        const lecsKey = `notebase_lectures_${year}_${branch}_${semester}`;
         const grouped: Record<string, LectureItem[]> = {};
-        if (rawLecs) {
-          const parsedLecs: any[] = JSON.parse(rawLecs);
-          if (Array.isArray(parsedLecs)) {
-            for (const item of parsedLecs) {
-              if (item && item.year === year && item.branch === branch && item.semester === semester && item.subject) {
-                if (!grouped[item.subject]) grouped[item.subject] = [];
-                grouped[item.subject].push({
-                  id: item.id,
-                  title: item.title,
-                  subject: item.subject,
-                  semester: item.semester,
-                  faculty: item.faculty,
-                  link: item.link,
-                  date: item.date,
-                });
+        const savedLecs = localStorage.getItem(lecsKey);
+        if (savedLecs !== null) {
+          const parsedSaved = JSON.parse(savedLecs);
+          if (parsedSaved && typeof parsedSaved === 'object') {
+            Object.assign(grouped, parsedSaved);
+          }
+        } else {
+          const rawLecs = localStorage.getItem('notehub_custom_lectures');
+          if (rawLecs) {
+            const parsedLecs: any[] = JSON.parse(rawLecs);
+            if (Array.isArray(parsedLecs)) {
+              for (const item of parsedLecs) {
+                if (
+                  item &&
+                  item.year === year &&
+                  isBranchMatch(item.branch || '', branch) &&
+                  item.semester === semester &&
+                  item.subject
+                ) {
+                  if (!grouped[item.subject]) grouped[item.subject] = [];
+                  grouped[item.subject].push({
+                    id: item.id,
+                    title: item.title,
+                    subject: item.subject,
+                    semester: item.semester,
+                    faculty: item.faculty,
+                    link: item.link,
+                    date: item.date,
+                  });
+                }
               }
             }
           }
@@ -564,16 +583,6 @@ function ResultsContent() {
           const parsedSaved = JSON.parse(savedDocs);
           if (parsedSaved && typeof parsedSaved === 'object') {
             Object.assign(initial, parsedSaved);
-          }
-        } else {
-          const localDocs = getDocumentsFor(year, branch, semester).filter((d) => d.type === docTargetType);
-          for (const doc of localDocs) {
-            if (doc.subject) {
-              const existing = initial[doc.subject] || [];
-              if (!existing.some((d) => d.id === doc.id)) {
-                initial[doc.subject] = [...existing, doc];
-              }
-            }
           }
         }
         setScopedDocsState({ scope: restoredScope, data: initial });
@@ -604,13 +613,14 @@ function ResultsContent() {
         }
       } catch {}
     }
-    if (!hasCached && !isOffline) {
+    const offlineNow = isOffline || isDeviceOffline();
+    if (!hasCached && !offlineNow) {
       setIsLoadingSubjects(true);
     } else {
       setIsLoadingSubjects(false);
     }
 
-    if (isOffline) {
+    if (offlineNow) {
       setIsLoadingSubjects(false);
       return () => {
         isMounted = false;
@@ -698,26 +708,102 @@ function ResultsContent() {
               }
             }
 
-            // Prune deleted subject items from notehub_custom_documents & notehub_custom_lectures in this scope
+            // Prune deleted subject lecture snapshots in this scope
+            const lecSnapKey = `notebase_lectures_${year}_${branch}_${semester}`;
+            const rawLecSnap = localStorage.getItem(lecSnapKey);
+            if (rawLecSnap) {
+              try {
+                const parsedLecSnap = JSON.parse(rawLecSnap);
+                if (parsedLecSnap && typeof parsedLecSnap === 'object' && !Array.isArray(parsedLecSnap)) {
+                  let lecSnapChanged = false;
+                  const nextLecSnap: Record<string, LectureItem[]> = {};
+                  for (const [subjKey, subjItems] of Object.entries(parsedLecSnap)) {
+                    if (validAllLower.has(subjKey.trim().toLowerCase())) {
+                      nextLecSnap[subjKey] = Array.isArray(subjItems) ? (subjItems as LectureItem[]) : [];
+                    } else {
+                      lecSnapChanged = true;
+                    }
+                  }
+                  if (lecSnapChanged) {
+                    if (Object.keys(nextLecSnap).length > 0) {
+                      localStorage.setItem(lecSnapKey, JSON.stringify(nextLecSnap));
+                    } else {
+                      localStorage.removeItem(lecSnapKey);
+                    }
+                  }
+                }
+              } catch {}
+            }
+
+            // Prune deleted subject items from notehub_custom_documents, cached offline docs, & notehub_custom_lectures in this scope
+            const deletedSubjDocIds = new Set<string>();
             const rawCustomDocs = localStorage.getItem('notehub_custom_documents');
             if (rawCustomDocs) {
               const parsedCustomDocs: NoteDocument[] = JSON.parse(rawCustomDocs);
               if (Array.isArray(parsedCustomDocs)) {
-                const prunedDocs = parsedCustomDocs.filter(
-                  (d) =>
-                    !(
-                      d &&
-                      d.year === year &&
-                      d.branch === branch &&
-                      d.semester === semester &&
-                      d.subject &&
-                      !validAllLower.has(d.subject.trim().toLowerCase())
-                    )
-                );
+                const prunedDocs = parsedCustomDocs.filter((d) => {
+                  const shouldDelete =
+                    d &&
+                    d.year === year &&
+                    isBranchMatch(d.branch, branch) &&
+                    d.semester === semester &&
+                    d.subject &&
+                    !validAllLower.has(d.subject.trim().toLowerCase());
+                  if (shouldDelete && d.id) {
+                    deletedSubjDocIds.add(d.id);
+                  }
+                  return !shouldDelete;
+                });
                 if (prunedDocs.length !== parsedCustomDocs.length) {
                   localStorage.setItem('notehub_custom_documents', JSON.stringify(prunedDocs));
                 }
               }
+            }
+
+            const cachedDocsMap = getSavedOfflineDocsMap();
+            let cachedDocsChanged = false;
+            for (const [docId, cachedDoc] of Object.entries(cachedDocsMap)) {
+              if (
+                cachedDoc &&
+                cachedDoc.year === year &&
+                isBranchMatch(cachedDoc.branch, branch) &&
+                cachedDoc.semester === semester &&
+                cachedDoc.subject &&
+                !validAllLower.has(cachedDoc.subject.trim().toLowerCase())
+              ) {
+                delete cachedDocsMap[docId];
+                deletedSubjDocIds.add(docId);
+                cachedDocsChanged = true;
+              }
+            }
+            if (cachedDocsChanged) {
+              try {
+                localStorage.setItem('notebase_cached_pdf_docs', JSON.stringify(cachedDocsMap));
+              } catch {}
+            }
+
+            if (deletedSubjDocIds.size > 0) {
+              const bridge = isAndroidApp && isAndroidBridgeReady() ? getAndroidBridge() : null;
+              deletedSubjDocIds.forEach((delId) => {
+                void removeOfflineFileBlob(delId).catch(() => {});
+                try {
+                  bridge?.removeCachedPdf?.(delId);
+                } catch {}
+              });
+              setCachedPdfIds((prev) => {
+                const next = new Set(prev);
+                let changed = false;
+                deletedSubjDocIds.forEach((delId) => {
+                  if (next.delete(delId)) changed = true;
+                });
+                if (changed) {
+                  try {
+                    localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+                  } catch {}
+                  return next;
+                }
+                return prev;
+              });
             }
 
             const rawCustomLecs = localStorage.getItem('notehub_custom_lectures');
@@ -729,7 +815,7 @@ function ResultsContent() {
                     !(
                       l &&
                       l.year === year &&
-                      l.branch === branch &&
+                      isBranchMatch(l.branch || '', branch) &&
                       l.semester === semester &&
                       l.subject &&
                       !validAllLower.has(l.subject.trim().toLowerCase())
@@ -872,15 +958,12 @@ function ResultsContent() {
         const lecKey = `${year}___${branch}___${semester}___Lectures___${subjTitle}`;
         const hasCachedLectures =
           fetchedLecturesRef.current.has(lecKey) || subjTitle in subjectLecturesCacheRef.current;
-        setIsLoadingLectures(!hasCachedLectures);
+        setIsLoadingLectures(!hasCachedLectures && !isOffline && !isDeviceOffline());
       } else {
         const docKey = `${year}___${branch}___${semester}___${docTargetType}___${subjTitle}`;
-        const hasLocalDocs = getDocumentsFor(year, branch, semester).some(
-          (d) => d.type === docTargetType && d.subject === subjTitle
-        );
         const hasCachedDocs =
-          fetchedSubjectsRef.current.has(docKey) || subjTitle in subjectDocsCacheRef.current || hasLocalDocs;
-        setIsLoadingSubjectDocs(!hasCachedDocs);
+          fetchedSubjectsRef.current.has(docKey) || subjTitle in subjectDocsCacheRef.current;
+        setIsLoadingSubjectDocs(!hasCachedDocs && !isOffline && !isDeviceOffline());
       }
       try {
         localStorage.setItem(`notebase_active_subj_${year}_${branch}_${semester}_${type}`, subjTitle);
@@ -960,12 +1043,21 @@ function ResultsContent() {
   }, [isOffline]);
 
   // Shared helper to reconcile server docs with localStorage + Android disk & IndexedDB cache
-  const reconcileServerDocsWithLocal = async (fetchedDocs: NoteDocument[], scopedSubject?: string) => {
+  const reconcileServerDocsWithLocal = async (
+    fetchedDocs: NoteDocument[],
+    scopedSubject?: string,
+    isScopeStale?: () => boolean
+  ) => {
     if (!year || !branch || !semester || !type) return;
+    if (isScopeStale?.()) return;
+
+    const initialCachedSnapshot = new Set(cachedPdfIdsRef.current);
     const fetchedIds = new Set(fetchedDocs.map((d) => d.id));
     const deletedIds = new Set<string>();
     const bridge = getAndroidBridge();
-    const idbBlobSet = new Set(await getAllOfflineBlobIds().catch(() => [] as string[]));
+    const idbRes = await getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] }));
+    if (isScopeStale?.()) return;
+    const idbBlobSet = new Set(idbRes.ids);
 
     try {
       const currentCache = subjectDocsCacheRef.current;
@@ -990,7 +1082,7 @@ function ResultsContent() {
           if (
             matchesScope &&
             doc.year === year &&
-            doc.branch === branch &&
+            isBranchMatch(doc.branch, branch) &&
             doc.semester === semester &&
             doc.type === docTargetType &&
             !fetchedIds.has(id)
@@ -1011,6 +1103,7 @@ function ResultsContent() {
             ? bridge
             : await waitForAndroidBridgeReady(1500)
           : bridge;
+        if (isScopeStale?.()) return;
         for (const deletedId of Array.from(deletedIds)) {
           deleteCustomUploadedDocument(deletedId);
           removeOfflineFileBlob(deletedId).catch(() => {});
@@ -1032,6 +1125,7 @@ function ResultsContent() {
           ? bridge
           : await waitForAndroidBridgeReady(1500)
         : bridge;
+      if (isScopeStale?.()) return;
       const hasNativeDiskChecker = typeof diskBridge?.isPdfCachedOnDisk === 'function';
 
       for (const doc of fetchedDocs) {
@@ -1051,7 +1145,7 @@ function ResultsContent() {
                 });
               }
             }
-          } else if (!isAndroidStudentApp() || hasNativeDiskChecker) {
+          } else if (idbRes.ok && (!isAndroidStudentApp() || hasNativeDiskChecker)) {
             absentDiskOrIdbIds.add(doc.id);
           }
         } catch {}
@@ -1060,7 +1154,8 @@ function ResultsContent() {
       setCachedPdfIds((prev) => {
         const next = new Set<string>();
         for (const id of Array.from(prev)) {
-          if (deletedIds.has(id) || absentDiskOrIdbIds.has(id)) continue;
+          const wasPreExisting = initialCachedSnapshot.has(id);
+          if (deletedIds.has(id) || (wasPreExisting && absentDiskOrIdbIds.has(id))) continue;
           next.add(id);
         }
         for (const id of Array.from(detectedDiskOrIdbIds)) {
@@ -1079,7 +1174,8 @@ function ResultsContent() {
             const cachedDocsMap: Record<string, NoteDocument> = JSON.parse(cachedDocsRaw);
             let docsPruned = false;
             for (const evictedId of Array.from(absentDiskOrIdbIds)) {
-              if (evictedId in cachedDocsMap) {
+              // Keep docs opened concurrently during reconcile
+              if (evictedId in cachedDocsMap && initialCachedSnapshot.has(evictedId)) {
                 delete cachedDocsMap[evictedId];
                 docsPruned = true;
               }
@@ -1097,7 +1193,7 @@ function ResultsContent() {
     } catch {}
   };
 
-  // Sync subject documents to localStorage only when state belongs to the active Notes/PYQ scope
+  // Sync subject documents & lectures snapshots to localStorage when state belongs to the active scope
   useEffect(() => {
     if (
       typeof window !== 'undefined' &&
@@ -1113,6 +1209,21 @@ function ResultsContent() {
       } catch {}
     }
   }, [scopedDocsState, activeScope, year, branch, semester, type]);
+
+  useEffect(() => {
+    if (
+      typeof window !== 'undefined' &&
+      activeScope &&
+      type === 'Lectures' &&
+      scopedLecturesState.scope === activeScope &&
+      Object.keys(scopedLecturesState.data).length > 0
+    ) {
+      try {
+        const key = `notebase_lectures_${year}_${branch}_${semester}`;
+        localStorage.setItem(key, JSON.stringify(scopedLecturesState.data));
+      } catch {}
+    }
+  }, [scopedLecturesState, activeScope, year, branch, semester, type]);
 
   // Lazy per-subject Lectures fetch: loads ONLY the selected subject once and caches it for instant back-switching
   useEffect(() => {
@@ -1179,7 +1290,7 @@ function ResultsContent() {
               (item) =>
                 !(
                   item.year === year &&
-                  item.branch === branch &&
+                  isBranchMatch(item.branch || '', branch) &&
                   item.semester === semester &&
                   item.subject === subjToFetch
                 )
@@ -1221,40 +1332,17 @@ function ResultsContent() {
     }
 
     if (inFlightSubjectsRef.current.has(fetchKey)) {
-      const hasLocalDocs = getDocumentsFor(year, branch, semester).some(
-        (d) => d.type === docTargetType && d.subject === subjToFetch
-      );
-      setIsLoadingSubjectDocs(!(subjToFetch in subjectDocsCacheRef.current) && !hasLocalDocs);
+      setIsLoadingSubjectDocs(!(subjToFetch in subjectDocsCacheRef.current));
       return;
     }
 
-    // Seed from local documents ONLY if no snapshot exists yet for this scope/subject
-    const docsKey = `notebase_docs_${year}_${branch}_${semester}_${type}`;
-    const hasDocsSnapshot =
-      subjToFetch in subjectDocsCacheRef.current ||
-      (typeof window !== 'undefined' && localStorage.getItem(docsKey) !== null);
-    const localDocs = hasDocsSnapshot
-      ? []
-      : getDocumentsFor(year, branch, semester).filter(
-          (d) => d.type === docTargetType && d.subject === subjToFetch
-        );
-    if (localDocs.length > 0) {
-      setScopedDocsState((prev) => ({
-        scope: capturedScope,
-        data: {
-          ...(prev.scope === capturedScope ? prev.data : {}),
-          [subjToFetch]: localDocs,
-        },
-      }));
-    }
-
-    if (isOffline) {
+    if (isOffline || isDeviceOffline()) {
       setIsLoadingSubjectDocs(false);
       return;
     }
 
     inFlightSubjectsRef.current.add(fetchKey);
-    const alreadyHasEntry = subjToFetch in subjectDocsCacheRef.current || localDocs.length > 0;
+    const alreadyHasEntry = subjToFetch in subjectDocsCacheRef.current;
     if (!alreadyHasEntry) {
       setIsLoadingSubjectDocs(true);
     }
@@ -1308,7 +1396,14 @@ function ResultsContent() {
       if (fetchSucceeded) {
         fetchedSubjectsRef.current.add(fetchKey);
         setDocsFetchError(null);
-        await reconcileServerDocsWithLocal(fetchedDocs, subjToFetch);
+        await reconcileServerDocsWithLocal(
+          fetchedDocs,
+          subjToFetch,
+          () => unmountedRef.current || scopeSeqRef.current !== capturedSeq
+        );
+        if (unmountedRef.current || scopeSeqRef.current !== capturedSeq) {
+          return;
+        }
 
         // Overwrite notehub_custom_documents slice for this exact subject so deleted docs never linger
         try {
@@ -1320,7 +1415,7 @@ function ResultsContent() {
                 !(
                   d &&
                   d.year === year &&
-                  d.branch === branch &&
+                  isBranchMatch(d.branch, branch) &&
                   d.semester === semester &&
                   d.type === docTargetType &&
                   d.subject?.toLowerCase() === subjToFetch.toLowerCase()
@@ -1330,15 +1425,13 @@ function ResultsContent() {
           }
         } catch {}
 
-        if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
-          setScopedDocsState((prev) => ({
-            scope: capturedScope,
-            data: {
-              ...(prev.scope === capturedScope ? prev.data : {}),
-              [subjToFetch]: fetchedDocs,
-            },
-          }));
-        }
+        setScopedDocsState((prev) => ({
+          scope: capturedScope,
+          data: {
+            ...(prev.scope === capturedScope ? prev.data : {}),
+            [subjToFetch]: fetchedDocs,
+          },
+        }));
       } else {
         setDocsFetchError(errMsg || 'Failed to load documents. Please try again.');
       }
@@ -1441,7 +1534,8 @@ function ResultsContent() {
       await waitForAndroidBridgeReady(1200);
     }
 
-    if (isDeviceOffline()) {
+    // Check IndexedDB cache first (both online & offline) so cached files save locally without re-downloading
+    {
       const localCached = await getOfflineFileBlob(doc.id);
       if (localCached) {
         const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? getAndroidBridge() : null;
@@ -1468,23 +1562,26 @@ function ResultsContent() {
               return;
             }
           } catch {}
-          alert('Unable to save offline file to Downloads. Please allow Storage permission or try again.');
+          if (isDeviceOffline()) {
+            alert('Unable to save offline file to Downloads. Please allow Storage permission or reconnect to download.');
+            return;
+          }
+        } else {
+          const blobUrl = URL.createObjectURL(localCached.blob);
+          const link = document.createElement('a');
+          link.href = blobUrl;
+          link.setAttribute('download', filename);
+          document.body.appendChild(link);
+          link.click();
+          setTimeout(() => {
+            URL.revokeObjectURL(blobUrl);
+            try {
+              document.body.removeChild(link);
+            } catch {}
+          }, 1000);
+          triggerDownloadSuccessToast();
           return;
         }
-        const blobUrl = URL.createObjectURL(localCached.blob);
-        const link = document.createElement('a');
-        link.href = blobUrl;
-        link.setAttribute('download', filename);
-        document.body.appendChild(link);
-        link.click();
-        setTimeout(() => {
-          URL.revokeObjectURL(blobUrl);
-          try {
-            document.body.removeChild(link);
-          } catch {}
-        }, 1000);
-        triggerDownloadSuccessToast();
-        return;
       }
     }
 
@@ -1989,10 +2086,14 @@ function ResultsContent() {
                     <Video className="w-6 h-6" />
                   </div>
                   <h4 className="text-base font-bold text-slate-800">
-                    No Video Lectures Uploaded Yet for {activeSubject}
+                    {isOffline && !(activeSubject in subjectLecturesCache)
+                      ? `Connect to Internet to Load ${activeSubject} Lectures`
+                      : `No Video Lectures Uploaded Yet for ${activeSubject}`}
                   </h4>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                    Please check back soon or browse notes &amp; PYQs for this subject.
+                    {isOffline && !(activeSubject in subjectLecturesCache)
+                      ? 'This subject has not been opened online on this device yet. Connect once to load its lectures list.'
+                      : 'Please check back soon or browse notes & PYQs for this subject.'}
                   </p>
                 </div>
               )}

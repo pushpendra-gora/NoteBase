@@ -209,6 +209,7 @@ function uploadChunkWithProgress(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', uploadUrl, true);
+    xhr.timeout = 120_000;
     xhr.setRequestHeader('Content-Type', mimeType || 'application/pdf');
     xhr.setRequestHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
 
@@ -228,6 +229,14 @@ function uploadChunkWithProgress(
 
     xhr.onerror = () => {
       reject(new Error('Network/CORS error while uploading directly to Google Drive.'));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('Upload chunk timed out while transferring to Google Drive. Please check your connection and retry.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Google Drive upload was aborted.'));
     };
 
     xhr.send(chunk);
@@ -316,6 +325,7 @@ export async function uploadPdfToGoogleDrive(
       // Step 2: Upload binary chunks directly to Google Drive (bypasses Vercel completely!)
       let uploadedDriveFileId = '';
       let offset = 0;
+      let stalled308Count = 0;
 
       while (offset < totalSize) {
         const end = Math.min(offset + RESUMABLE_CHUNK_BYTES - 1, totalSize - 1);
@@ -339,10 +349,26 @@ export async function uploadPdfToGoogleDrive(
         if (status === 308) {
           const rangeMatch = rangeHeader?.match(/bytes=0-(\d+)/i);
           const committedEnd = rangeMatch?.[1] ? parseInt(rangeMatch[1], 10) : NaN;
-          offset = Number.isFinite(committedEnd) && committedEnd >= offset ? committedEnd + 1 : end + 1;
-          const pct = Math.min(96, Math.round((offset / totalSize) * 92) + 4);
-          emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
-          continue;
+          if (Number.isFinite(committedEnd) && committedEnd >= offset) {
+            offset = committedEnd + 1;
+            stalled308Count = 0;
+            const pct = Math.min(96, Math.round((offset / totalSize) * 92) + 4);
+            emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
+            continue;
+          }
+          if (rangeHeader === null && stalled308Count < 2) {
+            stalled308Count += 1;
+            continue;
+          }
+          if (rangeHeader === null) {
+            // Browser CORS hid Range on 308 after retries; assume chunk committed when no error occurred
+            offset = end + 1;
+            stalled308Count = 0;
+            const pct = Math.min(96, Math.round((offset / totalSize) * 92) + 4);
+            emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
+            continue;
+          }
+          throw new Error('Google Drive did not commit upload chunk cleanly. Please try again.');
         }
 
         if (status === 200 || status === 201) {

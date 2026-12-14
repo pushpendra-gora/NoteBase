@@ -107,6 +107,7 @@ export default function PdfPreviewModal({
   const [panPosition, setPanPosition] = useState({ x: 0, y: 0 });
   const [imageFallbackStep, setImageFallbackStep] = useState(0);
   const [htmlContent, setHtmlContent] = useState<string | null>(null);
+  const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [offlineBlobUrl, setOfflineBlobUrl] = useState<string | null>(null);
 
@@ -311,6 +312,7 @@ export default function PdfPreviewModal({
       setNativePdfProgress(0);
       setImageFallbackStep(0);
       setHtmlContent(null);
+      setIsHtmlOfflineCached(false);
       setPreviewError(null);
       setOfflineBlobUrl(null);
       setUseWebPdfFallback(false);
@@ -324,6 +326,7 @@ export default function PdfPreviewModal({
     setNativePdfProgress(0);
     setImageFallbackStep(0);
     setHtmlContent(null);
+    setIsHtmlOfflineCached(false);
     setPreviewError(null);
 
     let cancelled = false;
@@ -560,6 +563,7 @@ export default function PdfPreviewModal({
           if (cancelled) return;
           if (text) {
             markDocAsCachedOffline(doc.id);
+            setIsHtmlOfflineCached(true);
             setHtmlContent(text);
             setIsIframeLoading(false);
             onWebLoadedRef.current?.(doc.id, true);
@@ -584,12 +588,13 @@ export default function PdfPreviewModal({
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
             if (htmlText && !cancelled) {
-              setHtmlContent(htmlText);
-              setIsIframeLoading(false);
               const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
               }
+              setIsHtmlOfflineCached(Boolean(saved));
+              setHtmlContent(htmlText);
+              setIsIframeLoading(false);
               onWebLoadedRef.current?.(doc.id, Boolean(saved));
               return;
             }
@@ -599,12 +604,13 @@ export default function PdfPreviewModal({
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
             if (htmlText && !cancelled) {
-              setHtmlContent(htmlText);
-              setIsIframeLoading(false);
               const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
               }
+              setIsHtmlOfflineCached(Boolean(saved));
+              setHtmlContent(htmlText);
+              setIsIframeLoading(false);
               onWebLoadedRef.current?.(doc.id, Boolean(saved));
               return;
             }
@@ -1107,7 +1113,7 @@ export default function PdfPreviewModal({
                       sandbox=""
                       onLoad={() => {
                         setIsIframeLoading(false);
-                        onWebLoadedRef.current?.(doc.id, true);
+                        onWebLoadedRef.current?.(doc.id, isHtmlOfflineCached);
                       }}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
