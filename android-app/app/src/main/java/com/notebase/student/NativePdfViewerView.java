@@ -576,6 +576,9 @@ public class NativePdfViewerView extends View {
             cachePressureRetries = 0;
         }
         int desiredTier = downgradeTierOnSmallCache ? Math.min(rawDesiredTier, 2) : rawDesiredTier;
+        if (desiredTier != currentDesiredTier) {
+            cachePressureRetries = 0;
+        }
         currentDesiredTier = desiredTier;
 
         // Visible vertical range in unscaled base coordinates
@@ -794,8 +797,10 @@ public class NativePdfViewerView extends View {
 
     private void scheduleCachePressureRetry(int desiredTier) {
         if (cachePressureRetries >= 2) {
-            if (desiredTier >= 3) {
+            if (desiredTier >= 3 && bitmapCache.maxSize() < 48 * 1024) {
                 downgradeTierOnSmallCache = true;
+                cachePressureRetries = 0;
+                invalidate();
             }
             return;
         }

@@ -90,7 +90,8 @@ export function isPdfFile(fileName?: string, mimeType?: string): boolean {
 
 export function resolveDocumentFilename(title: string, sourceFileName?: string): string {
   const cleanTitle = (title || 'document').trim() || 'document';
-  const sourceExt = getFileExtension(sourceFileName || '');
+  const cleanSourceName = (sourceFileName || '').split(/[?#]/)[0].trim();
+  const sourceExt = getFileExtension(cleanSourceName);
   const validSourceExt = sourceExt && ALLOWED_EXTENSIONS.has(sourceExt) ? sourceExt : null;
   if (validSourceExt) {
     const titleExt = getFileExtension(cleanTitle);
@@ -332,7 +333,7 @@ export function inspectFileSignatureAndContent(
         text
       );
     const hasActiveScriptContent =
-      /<script[\s>/]|<\/script[\s>]|(?:href|src|action|formaction|poster|data)\s*=\s*['"]?\s*(?:javascript|vbscript):|(?:href|src|action|formaction|data)\s*=\s*['"]?\s*data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)|<\s*(?:iframe|object|embed|base)\b|<[^>]+\son[a-z]{2,}\s*=|<meta[^>]+http-equiv\s*=\s*['"]?\s*(?:refresh|set-cookie|content-security-policy)\b/i.test(
+      /<script[\s>/]|<\/script[\s>]|(?:href|xlink:href|src|action|formaction|poster|data)\s*=\s*['"]?\s*(?:javascript|vbscript):|(?:href|xlink:href|src|action|formaction|poster|data)\s*=\s*['"]?\s*data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)|<\s*(?:iframe|object|embed|base)\b|<[^>]+[\s/]on[a-z]{2,}\s*=|<meta[^>]+http-equiv\s*=\s*['"]?\s*(?:refresh|set-cookie|content-security-policy)\b/i.test(
         text
       );
     if (!hasHtmlTag) {

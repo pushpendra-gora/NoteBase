@@ -289,6 +289,7 @@ export async function uploadPdfToGoogleDrive(
     });
   };
 
+  let uploadedDriveFileId = '';
   try {
     emitProgress(1, 0, 'validating', 'Verifying file format & security signature...');
     const validation = await validateUploadFileClient(file);
@@ -326,7 +327,7 @@ export async function uploadPdfToGoogleDrive(
       const totalSize = file.size;
 
       // Step 2: Upload binary chunks directly to Google Drive (bypasses Vercel completely!)
-      let uploadedDriveFileId = '';
+      uploadedDriveFileId = '';
       let offset = 0;
       let stalled308Count = 0;
 
@@ -359,17 +360,21 @@ export async function uploadPdfToGoogleDrive(
             emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
             continue;
           }
-          if (rangeHeader === null && stalled308Count < 2) {
-            stalled308Count += 1;
-            continue;
-          }
           if (rangeHeader === null) {
-            // Browser CORS hid Range on 308 after retries; assume chunk committed when no error occurred
-            offset = end + 1;
-            stalled308Count = 0;
-            const pct = Math.min(96, Math.round((offset / totalSize) * 92) + 4);
-            emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
-            continue;
+            if (end < totalSize - 1) {
+              // Browser CORS hides the Range header on 308 responses for intermediate chunks.
+              // Advance once on HTTP 308 instead of re-uploading every chunk 3 times.
+              offset = end + 1;
+              stalled308Count = 0;
+              const pct = Math.min(96, Math.round((offset / totalSize) * 92) + 4);
+              emitProgress(pct, offset, 'uploading', 'Uploading directly to Google Drive...');
+              continue;
+            }
+            if (stalled308Count < 2) {
+              stalled308Count += 1;
+              continue;
+            }
+            throw new Error('Google Drive did not finalize the final upload chunk. Please try again.');
           }
           throw new Error('Google Drive did not commit upload chunk cleanly. Please try again.');
         }
@@ -449,7 +454,7 @@ export async function uploadPdfToGoogleDrive(
       success: false,
       fileUrl: '',
       downloadUrl: '',
-      fileId: '',
+      fileId: uploadedDriveFileId || '',
       error: msg,
     };
   }

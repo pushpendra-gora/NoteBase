@@ -154,7 +154,7 @@ public class MainActivity extends AppCompatActivity {
             });
 
     private void enqueueStoragePermissionAndRun(Runnable action) {
-        if (action == null) return;
+        if (action == null || isFinishing() || isDestroyed()) return;
         boolean shouldLaunch = pendingStorageActions.isEmpty();
         pendingStorageActions.add(action);
         if (shouldLaunch) {
@@ -410,6 +410,7 @@ public class MainActivity extends AppCompatActivity {
                     }
                     if (url != null && !isTrustedAppUrl(url)) {
                         pdfSessionToken++;
+                        wasPdfOverlayVisibleBeforeFullscreen = false;
                         if (pdfNativeContainer != null) {
                             pdfNativeContainer.setVisibility(View.GONE);
                         }
@@ -1383,10 +1384,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isBridgeOriginTrusted() {
-        if (webView == null || isFinishing() || isDestroyed()) return false;
+        if (webView == null || isFinishing() || isDestroyed() || hasMainFrameError) return false;
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             String liveUrl = webView.getUrl();
-            if (liveUrl != null && !liveUrl.startsWith("chrome-error:") && !liveUrl.startsWith("about:blank")) {
+            if (liveUrl != null && liveUrl.startsWith("chrome-error:")) {
+                return false;
+            }
+            if (liveUrl != null && !liveUrl.startsWith("about:blank")) {
                 lastMainFrameUrl = liveUrl;
             }
             return isTrustedAppUrl(liveUrl != null ? liveUrl : lastMainFrameUrl);
@@ -1483,6 +1487,7 @@ public class MainActivity extends AppCompatActivity {
                                 if (pdfCacheManager != null) {
                                     runIoSafe(() -> pdfCacheManager.removePdf(docId));
                                 }
+                                wasPdfOverlayVisibleBeforeFullscreen = false;
                                 pdfNativeContainer.setVisibility(View.GONE);
                                 if (webView != null && isTrustedAppUrl(webView.getUrl())) {
                                     webView.evaluateJavascript(
@@ -1498,6 +1503,7 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onFallbackToWeb(String reason) {
                         if (token != pdfSessionToken || isFinishing() || isDestroyed()) return;
+                        wasPdfOverlayVisibleBeforeFullscreen = false;
                         pdfNativeContainer.setVisibility(View.GONE);
                         if (webView != null && isTrustedAppUrl(webView.getUrl())) {
                             webView.evaluateJavascript(
@@ -1534,6 +1540,7 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
                 pdfSessionToken++;
+                wasPdfOverlayVisibleBeforeFullscreen = false;
                 if (pdfNativeContainer != null) {
                     pdfNativeContainer.setVisibility(View.GONE);
                 }
@@ -1565,7 +1572,7 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean needsStoragePermission() {
-            return !hasLegacyWritePermission();
+            return isBridgeOriginTrusted() && !hasLegacyWritePermission();
         }
 
         @JavascriptInterface
@@ -1576,7 +1583,11 @@ public class MainActivity extends AppCompatActivity {
 
         private void downloadPdfInternal(String docId, String url, String filename) {
             if (!hasLegacyWritePermission()) {
-                runOnUiThread(() -> enqueueStoragePermissionAndRun(() -> downloadPdfInternal(docId, url, filename)));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        enqueueStoragePermissionAndRun(() -> downloadPdfInternal(docId, url, filename));
+                    }
+                });
                 return;
             }
             runIoSafe(() -> {
@@ -1585,6 +1596,7 @@ public class MainActivity extends AppCompatActivity {
                         && pdfCacheManager.copyCachedToDownloads(docId, filename);
 
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     if (exportedOffline) {
                         String safeName = PdfCacheManager.sanitizeDownloadFilename(filename);
                         Toast.makeText(MainActivity.this, "Saved " + safeName + " to Downloads", Toast.LENGTH_LONG).show();
@@ -1611,9 +1623,13 @@ public class MainActivity extends AppCompatActivity {
             if (base64Data.length() > 35 * 1024 * 1024) return false;
             if ("application/vnd.android.package-archive".equalsIgnoreCase(mimeType)) return false;
             if (!hasLegacyWritePermission()) {
-                runOnUiThread(() -> enqueueStoragePermissionAndRun(
-                        () -> saveBase64ToDownloadsInternal(base64Data, filename, mimeType)
-                ));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        enqueueStoragePermissionAndRun(
+                                () -> saveBase64ToDownloadsInternal(base64Data, filename, mimeType)
+                        );
+                    }
+                });
                 return false;
             }
             final String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
@@ -1624,11 +1640,14 @@ public class MainActivity extends AppCompatActivity {
                     ok = pdfCacheManager.saveBytesToDownloads(decoded, filename, mimeType);
                 } catch (Exception ignored) {}
                 final boolean saved = ok;
-                runOnUiThread(() -> Toast.makeText(
-                        MainActivity.this,
-                        saved ? ("Saved " + safeName + " to Downloads") : ("Unable to save " + safeName),
-                        Toast.LENGTH_LONG
-                ).show());
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    Toast.makeText(
+                            MainActivity.this,
+                            saved ? ("Saved " + safeName + " to Downloads") : ("Unable to save " + safeName),
+                            Toast.LENGTH_LONG
+                    ).show();
+                });
             });
             return true;
         }

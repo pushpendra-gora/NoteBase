@@ -757,7 +757,7 @@ function ResultsContent() {
             }
 
             // Also prune scopedDocsState in memory for active type if it holds deleted subject keys
-            const activeAllowedSet = isLabManual ? validLabLower : type === 'Lectures' ? validAllLower : validRegularLower;
+            const activeAllowedSet = isLabManual ? validLabLower : validRegularLower;
             if (type !== 'Lectures') {
               setScopedDocsState((prev) => {
                 if (prev.scope !== `${year}___${branch}___${semester}___${type}`) return prev;
@@ -1345,7 +1345,7 @@ function ResultsContent() {
     }
 
     const loadSubjectLectures = async () => {
-      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
         setLecturesFetchError(null);
       }
       try {
@@ -1385,15 +1385,17 @@ function ResultsContent() {
             );
             localStorage.setItem('notehub_custom_lectures', JSON.stringify([...cloudData, ...others]));
           } catch {}
-        } else {
+        } else if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
           setLecturesFetchError('Unable to load video lectures right now.');
         }
       } catch (err: any) {
-        if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+        if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
           setLecturesFetchError(err?.message || 'Unable to load video lectures right now.');
         }
       } finally {
-        inFlightLecturesRef.current.delete(fetchKey);
+        if (scopeSeqRef.current === capturedSeq) {
+          inFlightLecturesRef.current.delete(fetchKey);
+        }
         if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
           setIsLoadingLectures(false);
         }
@@ -1439,7 +1441,7 @@ function ResultsContent() {
       let fetchedDocs: NoteDocument[] = [];
       let fetchSucceeded = false;
       let errMsg: string | null = null;
-      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq) {
+      if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
         setDocsFetchError(null);
       }
       try {
@@ -1468,7 +1470,9 @@ function ResultsContent() {
       } catch (netErr: any) {
         errMsg = netErr?.message || errMsg || 'Unable to connect to server.';
       } finally {
-        inFlightSubjectsRef.current.delete(fetchKey);
+        if (scopeSeqRef.current === capturedSeq) {
+          inFlightSubjectsRef.current.delete(fetchKey);
+        }
       }
 
       if (unmountedRef.current || scopeSeqRef.current !== capturedSeq) {
@@ -1477,7 +1481,9 @@ function ResultsContent() {
 
       if (fetchSucceeded) {
         fetchedSubjectsRef.current.add(fetchKey);
-        setDocsFetchError(null);
+        if (activeSubjectRef.current === subjToFetch) {
+          setDocsFetchError(null);
+        }
         await reconcileServerDocsWithLocal(
           fetchedDocs,
           subjToFetch,
@@ -1514,7 +1520,7 @@ function ResultsContent() {
             [subjToFetch]: fetchedDocs,
           },
         }));
-      } else {
+      } else if (activeSubjectRef.current === subjToFetch) {
         setDocsFetchError(errMsg || 'Failed to load documents. Please try again.');
       }
 

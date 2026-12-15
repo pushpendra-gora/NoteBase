@@ -971,6 +971,10 @@ function DashboardContent() {
 
   // Initial files generated corresponding to coordinator's year & branch
   const [files, setFiles] = useState<CoordinatorFile[]>([]);
+  const filesRef = useRef<CoordinatorFile[]>([]);
+  useEffect(() => {
+    filesRef.current = files;
+  }, [files]);
 
   // 1. Lightweight Dashboard KPI counts only (0 full document/lecture/issue scans on login)
   const syncDashboardCounts = useCallback(async (force = false, silent = false) => {
@@ -1169,7 +1173,7 @@ function DashboardContent() {
 
         // Reconcile local cache state for currently loaded files of this type (clean server-deleted IDs & sync disk/IDB cache)
         const serverIds = new Set(mappedFiles.map((f) => f.id));
-        const deletedIdsForType = files
+        const deletedIdsForType = filesRef.current
           .filter((f) => f.type === docType && !serverIds.has(f.id))
           .map((f) => f.id);
 

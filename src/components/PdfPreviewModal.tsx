@@ -608,9 +608,6 @@ export default function PdfPreviewModal({
             }
           }
         }
-
-        // Browser / Direct Google Drive embed: only wait for iframe onLoad when trusted iframe is mounted
-        setIsIframeLoading(Boolean(htmlEmbedCheck));
       })();
 
       return cleanupEffect;
@@ -679,7 +676,7 @@ export default function PdfPreviewModal({
           );
           return;
         }
-        if (!trustedEmbedUrl && rawUrl) {
+        if (!trustedEmbedUrl && rawUrl && isApp) {
           setIsIframeLoading(false);
           setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
         }
@@ -687,11 +684,21 @@ export default function PdfPreviewModal({
           // Cache PDF directly from Google Drive in browser IndexedDB when CORS permits (zero Vercel traffic)
           const direct = await fetchViaBrowserDirectDrive(rawUrl, 'pdf');
           if (direct && !cancelled && direct.blob.size > 0) {
+            if (!trustedEmbedUrl) {
+              const objUrl = URL.createObjectURL(direct.blob);
+              activeObjectUrl = objUrl;
+              setOfflineBlobUrl(objUrl);
+              setPreviewError(null);
+              setIsIframeLoading(false);
+            }
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, true);
             }
+          } else if (!trustedEmbedUrl && !cancelled) {
+            setIsIframeLoading(false);
+            setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
           }
           return;
         }

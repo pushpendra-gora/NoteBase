@@ -447,54 +447,52 @@ export async function POST(req: NextRequest) {
         ).catch(() => null);
       };
 
-      // Validate strictly via Google Drive JSON metadata (0 file bytes transferred through Vercel)
-      const resolvedDriveName = String(driveMeta?.name || fileName || 'document.pdf');
-      const isHtmlUpload =
-        Boolean(driveMeta?.mimeType && driveMeta.mimeType.toLowerCase().includes('html')) ||
-        /\.(?:html|htm)$/i.test(resolvedDriveName);
-      const driveSize =
-        driveMeta?.size !== undefined && driveMeta?.size !== null && driveMeta?.size !== ''
-          ? Number(driveMeta.size)
-          : undefined;
+      try {
+        // Validate strictly via Google Drive JSON metadata (0 file bytes transferred through Vercel)
+        const resolvedDriveName = String(driveMeta?.name || fileName || 'document.pdf');
+        const isHtmlUpload =
+          Boolean(driveMeta?.mimeType && driveMeta.mimeType.toLowerCase().includes('html')) ||
+          /\.(?:html|htm)$/i.test(resolvedDriveName);
+        const driveSize =
+          driveMeta?.size !== undefined && driveMeta?.size !== null && driveMeta?.size !== ''
+            ? Number(driveMeta.size)
+            : undefined;
 
-      if (isHtmlUpload && typeof driveSize === 'number' && driveSize > 5 * 1024 * 1024) {
-        await deleteOrphanDriveFile();
-        return NextResponse.json(
-          { success: false, error: 'HTML study notes must be 5 MB or smaller.' },
-          { status: 400 }
-        );
-      }
-
-      const metaCheck = validateFileMetadataOnly(
-        resolvedDriveName,
-        driveMeta?.mimeType || undefined,
-        driveSize
-      );
-      if (!metaCheck.valid) {
-        await deleteOrphanDriveFile();
-        return NextResponse.json(
-          {
-            success: false,
-            error: metaCheck.error || 'Uploaded file failed metadata validation and was removed.',
-          },
-          { status: 400 }
-        );
-      }
-
-      if (!adminSession && coordSession && initPayload?.jti) {
-        const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
-        if (!jtiFresh) {
+        if (isHtmlUpload && typeof driveSize === 'number' && driveSize > 5 * 1024 * 1024) {
+          await deleteOrphanDriveFile();
           return NextResponse.json(
-            { success: false, error: 'Upload session token has already been used.' },
-            { status: 403 }
+            { success: false, error: 'HTML study notes must be 5 MB or smaller.' },
+            { status: 400 }
           );
         }
-      }
 
-      let finRes: Response;
-      let finText = '';
-      try {
-        finRes = await fetch(targetScriptUrl, {
+        const metaCheck = validateFileMetadataOnly(
+          resolvedDriveName,
+          driveMeta?.mimeType || undefined,
+          driveSize
+        );
+        if (!metaCheck.valid) {
+          await deleteOrphanDriveFile();
+          return NextResponse.json(
+            {
+              success: false,
+              error: metaCheck.error || 'Uploaded file failed metadata validation and was removed.',
+            },
+            { status: 400 }
+          );
+        }
+
+        if (!adminSession && coordSession && initPayload?.jti) {
+          const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
+          if (!jtiFresh) {
+            return NextResponse.json(
+              { success: false, error: 'Upload session token has already been used.' },
+              { status: 403 }
+            );
+          }
+        }
+
+        const finRes = await fetch(targetScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
@@ -504,58 +502,58 @@ export async function POST(req: NextRequest) {
           redirect: 'follow',
           signal: AbortSignal.timeout(12_000),
         });
-        finText = await finRes.text();
-      } catch (finErr) {
+        const finText = await finRes.text();
+        if (isGoogleLoginHtml(finText)) {
+          await deleteOrphanDriveFile();
+          return NextResponse.json(
+            {
+              success: false,
+              error:
+                'Google Apps Script requires authorization: set "Who has access" to "Anyone" and deploy.',
+            },
+            { status: 403 }
+          );
+        }
+
+        let finJson: any = null;
+        try {
+          finJson = JSON.parse(finText);
+        } catch {}
+
+        if (!finRes.ok || !finJson || finJson.success !== true) {
+          await deleteOrphanDriveFile();
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Google Drive finalize failed on Apps Script.',
+            },
+            { status: 502 }
+          );
+        }
+
+        const rollbackToken =
+          !adminSession && coordSession
+            ? createSignedSessionToken(
+                'coordinator',
+                { id: `rollback:${coordSession.id}:${cleanFileId}` },
+                600
+              )
+            : undefined;
+
+        return NextResponse.json({
+          success: true,
+          fileId: finJson.fileId || cleanFileId,
+          fileName: finJson.fileName,
+          fileUrl: finJson.fileUrl || `https://drive.google.com/file/d/${cleanFileId}/view?usp=sharing`,
+          downloadUrl: finJson.downloadUrl || `https://drive.google.com/uc?export=download&id=${cleanFileId}`,
+          driveUsedId: selectedDrive?.id || null,
+          driveUsedName: selectedDrive?.name || 'Active Drive',
+          ...(rollbackToken ? { rollbackToken } : {}),
+        });
+      } catch (finalizeErr) {
         await deleteOrphanDriveFile();
-        throw finErr;
+        throw finalizeErr;
       }
-      if (isGoogleLoginHtml(finText)) {
-        await deleteOrphanDriveFile();
-        return NextResponse.json(
-          {
-            success: false,
-            error:
-              'Google Apps Script requires authorization: set "Who has access" to "Anyone" and deploy.',
-          },
-          { status: 403 }
-        );
-      }
-
-      let finJson: any = null;
-      try {
-        finJson = JSON.parse(finText);
-      } catch {}
-
-      if (!finRes.ok || !finJson || finJson.success !== true) {
-        await deleteOrphanDriveFile();
-        return NextResponse.json(
-          {
-            success: false,
-            error: 'Google Drive finalize failed on Apps Script.',
-          },
-          { status: 502 }
-        );
-      }
-
-      const rollbackToken =
-        !adminSession && coordSession
-          ? createSignedSessionToken(
-              'coordinator',
-              { id: `rollback:${coordSession.id}:${cleanFileId}` },
-              600
-            )
-          : undefined;
-
-      return NextResponse.json({
-        success: true,
-        fileId: finJson.fileId || cleanFileId,
-        fileName: finJson.fileName,
-        fileUrl: finJson.fileUrl || `https://drive.google.com/file/d/${cleanFileId}/view?usp=sharing`,
-        downloadUrl: finJson.downloadUrl || `https://drive.google.com/uc?export=download&id=${cleanFileId}`,
-        driveUsedId: selectedDrive?.id || null,
-        driveUsedName: selectedDrive?.name || 'Active Drive',
-        ...(rollbackToken ? { rollbackToken } : {}),
-      });
     }
 
     return NextResponse.json(

@@ -86,8 +86,11 @@ export function sanitizePreviewHtml(rawHtml: string): string {
     .replace(/<(object|embed)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<(object|embed|base)\b[^>]*\/?>/gi, '')
     .replace(/<meta\b[^>]*http-equiv[^>]*>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(href|src|action|formaction)\s*=\s*(['"])\s*(?:javascript:|vbscript:|data:text\/html)[\s\S]*?\2/gi, '$1=$2#$2');
+    .replace(/[\s/]on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
+    .replace(
+      /(href|xlink:href|src|action|formaction|poster|data)\s*=\s*(?:(['"])\s*(?:javascript:|vbscript:|data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml))[\s\S]*?\2|(?:javascript:|vbscript:|data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml))[^\s>]*)/gi,
+      '$1="#"'
+    );
 }
 
 export function openSafeExternalUrl(rawUrl?: string | null): boolean {

@@ -142,17 +142,20 @@ export default function CoordinatorLoginPage() {
 
       if (response.ok && data.success && data.coordinator) {
         if (typeof window !== 'undefined') {
-          sessionStorage.setItem('notehub_active_coordinator', JSON.stringify({
-            id: data.coordinator.id,
-            name: data.coordinator.name,
-            branch: selectedBranch,
-            year: selectedYear,
-          }));
+          try {
+            sessionStorage.setItem('notehub_active_coordinator', JSON.stringify({
+              id: data.coordinator.id,
+              name: data.coordinator.name,
+              branch: selectedBranch,
+              year: selectedYear,
+            }));
+          } catch {}
           try {
             localStorage.setItem('notebase_coord_last_activity', String(Date.now()));
           } catch {}
         }
 
+        setIsLoggingIn(false);
         setLoginSuccess(true);
         router.replace('/coordinator/dashboard');
         return;
@@ -443,6 +446,7 @@ export default function CoordinatorLoginPage() {
                         localStorage.removeItem('notebase_coord_last_activity');
                       } catch {}
                     }
+                    setIsLoggingIn(false);
                     setLoginSuccess(false);
                     setPassword('');
                   }}

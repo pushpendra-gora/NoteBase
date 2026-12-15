@@ -133,7 +133,8 @@ public class PdfCacheManager {
                     || "drive.usercontent.google.com".equals(lower)
                     || "docs.google.com".equals(lower)
                     || "lh3.googleusercontent.com".equals(lower)
-                    || lower.endsWith(".googleusercontent.com");
+                    || lower.endsWith(".googleusercontent.com")
+                    || "notebase-sigma.vercel.app".equals(lower);
         } catch (Exception ignored) {
             return false;
         }
@@ -311,12 +312,21 @@ public class PdfCacheManager {
                 try {
                     File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, fanoutCallback);
                     if (result != null && result.exists() && hasPdfHeader(result)) {
-                        evictIfExceedsCap();
+                        evictIfExceedsCap(result);
+                        synchronized (pendingDownloads) {
+                            pendingDownloads.remove(cacheKey);
+                        }
                         postSuccess(fanoutCallback, result, false);
                     } else {
+                        synchronized (pendingDownloads) {
+                            pendingDownloads.remove(cacheKey);
+                        }
                         postFallback(fanoutCallback, "Remote response was not a direct PDF binary");
                     }
                 } catch (Exception e) {
+                    synchronized (pendingDownloads) {
+                        pendingDownloads.remove(cacheKey);
+                    }
                     postFallback(fanoutCallback, e.getMessage() != null ? e.getMessage() : "Download error");
                 } finally {
                     synchronized (pendingDownloads) {
@@ -335,7 +345,12 @@ public class PdfCacheManager {
     private File downloadToCacheBlocking(String docId, String originalUrl, String primaryUrl, LoadCallback callback) {
         String safeId = sanitizeDocId(docId);
         File targetFile = new File(cacheDir, safeId + ".pdf");
-        File tempFile = new File(cacheDir, safeId + ".tmp");
+        File tempFile;
+        try {
+            tempFile = File.createTempFile("nb_" + safeId + ".", ".tmp", cacheDir);
+        } catch (IOException ignored) {
+            tempFile = new File(cacheDir, "nb_" + safeId + "." + System.nanoTime() + ".tmp");
+        }
 
         String driveId = extractGoogleDriveFileId(originalUrl);
         String[] candidates = driveId != null
@@ -345,17 +360,19 @@ public class PdfCacheManager {
                 }
                 : new String[]{primaryUrl};
 
-        for (String candidateUrl : candidates) {
-            if (tryDownloadUrl(candidateUrl, tempFile, targetFile, driveId, callback)) {
-                return targetFile;
+        try {
+            for (String candidateUrl : candidates) {
+                if (tryDownloadUrl(candidateUrl, tempFile, targetFile, driveId, callback)) {
+                    return targetFile;
+                }
+            }
+            return null;
+        } finally {
+            if (tempFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tempFile.delete();
             }
         }
-
-        if (tempFile.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            tempFile.delete();
-        }
-        return null;
     }
 
     private boolean tryDownloadUrl(
@@ -473,6 +490,8 @@ public class PdfCacheManager {
 
                     synchronized (cacheLock) {
                         if (tempFile.renameTo(targetFile)) {
+                            //noinspection ResultOfMethodCallIgnored
+                            targetFile.setLastModified(System.currentTimeMillis());
                             postProgress(callback, 100);
                             return true;
                         }
@@ -480,6 +499,8 @@ public class PdfCacheManager {
                             //noinspection ResultOfMethodCallIgnored
                             targetFile.delete();
                             if (tempFile.renameTo(targetFile)) {
+                                //noinspection ResultOfMethodCallIgnored
+                                targetFile.setLastModified(System.currentTimeMillis());
                                 postProgress(callback, 100);
                                 return true;
                             }
@@ -583,6 +604,10 @@ public class PdfCacheManager {
     }
 
     private void evictIfExceedsCap() {
+        evictIfExceedsCap(null);
+    }
+
+    private void evictIfExceedsCap(File protectedFile) {
         synchronized (cacheLock) {
             File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pdf"));
             if (files == null || files.length == 0) return;
@@ -596,6 +621,7 @@ public class PdfCacheManager {
             Arrays.sort(files, Comparator.comparingLong(File::lastModified));
             for (File f : files) {
                 if (totalBytes <= MAX_CACHE_BYTES) break;
+                if (protectedFile != null && f.equals(protectedFile)) continue;
                 long len = f.length();
                 if (f.delete()) {
                     totalBytes -= len;
@@ -613,69 +639,79 @@ public class PdfCacheManager {
      * Exports an offline-cached PDF directly into the device's Downloads folder without any network request.
      */
     public boolean copyCachedToDownloads(String docId, String desiredFileName) {
-        File cached = getCachedFile(docId);
-        if (!cached.exists() || !hasPdfHeader(cached)) {
-            return false;
+        final InputStream cachedIn;
+        synchronized (cacheLock) {
+            File cached = getCachedFile(docId);
+            if (!cached.exists() || !hasPdfHeader(cached)) {
+                return false;
+            }
+            try {
+                cachedIn = new FileInputStream(cached);
+            } catch (IOException e) {
+                return false;
+            }
         }
 
         String safeName = sanitizeDownloadFilename(desiredFileName);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContentResolver resolver = appContext.getContentResolver();
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-            values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
-            values.put(MediaStore.Downloads.IS_PENDING, 1);
+        try (InputStream in = cachedIn) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver resolver = appContext.getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
 
-            Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-            if (itemUri == null) return false;
+                Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (itemUri == null) return false;
 
-            try (InputStream in = new FileInputStream(cached);
-                 OutputStream out = resolver.openOutputStream(itemUri)) {
-                if (out == null) {
-                    resolver.delete(itemUri, null, null);
+                try (OutputStream out = resolver.openOutputStream(itemUri)) {
+                    if (out == null) {
+                        resolver.delete(itemUri, null, null);
+                        return false;
+                    }
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(itemUri, values, null, null);
+                    return true;
+                } catch (Exception e) {
+                    try {
+                        resolver.delete(itemUri, null, null);
+                    } catch (Exception ignored) {}
                     return false;
                 }
-                byte[] buf = new byte[16 * 1024];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                }
-                out.flush();
-                values.clear();
-                values.put(MediaStore.Downloads.IS_PENDING, 0);
-                resolver.update(itemUri, values, null, null);
-                return true;
-            } catch (Exception e) {
-                try {
-                    resolver.delete(itemUri, null, null);
-                } catch (Exception ignored) {}
-                return false;
-            }
-        } else {
-            File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            if (!downloadsDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                downloadsDir.mkdirs();
-            }
-            File dest = resolveUniqueDownloadsFile(downloadsDir, safeName);
-            try (InputStream in = new FileInputStream(cached);
-                 OutputStream out = new FileOutputStream(dest)) {
-                byte[] buf = new byte[16 * 1024];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                }
-                out.flush();
-                MediaScannerConnection.scanFile(appContext, new String[]{dest.getAbsolutePath()}, new String[]{"application/pdf"}, null);
-                return true;
-            } catch (Exception e) {
-                if (dest.exists()) {
+            } else {
+                File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!downloadsDir.exists()) {
                     //noinspection ResultOfMethodCallIgnored
-                    dest.delete();
+                    downloadsDir.mkdirs();
                 }
-                return false;
+                File dest = resolveUniqueDownloadsFile(downloadsDir, safeName);
+                try (OutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                    MediaScannerConnection.scanFile(appContext, new String[]{dest.getAbsolutePath()}, new String[]{"application/pdf"}, null);
+                    return true;
+                } catch (Exception e) {
+                    if (dest.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        dest.delete();
+                    }
+                    return false;
+                }
             }
+        } catch (IOException e) {
+            return false;
         }
     }
 

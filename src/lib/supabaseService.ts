@@ -70,7 +70,9 @@ async function fetchFromDedicatedTable(
     if (subject && subject !== 'All') {
       query = query.eq('subject', subject);
     }
-    return query.order('created_at', { ascending: false });
+    return query
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false });
   };
 
   const { data, error } = await fetchAllRowsPaginated(buildQuery);
@@ -336,7 +338,9 @@ export async function deleteDocumentFromSupabase(
       deletedLabRows = resLab.error ? [] : (resLab.data || []);
     }
 
-    if (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || deletedLabRows.length > 0) {
+    const hasDeletedRows =
+      deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || deletedLabRows.length > 0;
+    if (hasDeletedRows) {
       const { adjustMaterialCounts } = await import('./serverCounters');
       await adjustMaterialCounts(client, {
         notes: -deletedNotesRows.length,
@@ -349,7 +353,7 @@ export async function deleteDocumentFromSupabase(
         ],
       });
     }
-    return true;
+    return hasDeletedRows;
   } catch (err) {
     console.error('Failed to delete document from Supabase:', err);
     return false;
@@ -382,7 +386,8 @@ export async function fetchSubjectsFromSupabase(
           query = branchAliases.length > 1 ? query.in('branch', branchAliases) : query.eq('branch', branch);
           return query
             .eq('semester', semester)
-            .order('created_at', { ascending: true });
+            .order('created_at', { ascending: true })
+            .order('id', { ascending: true });
         });
 
       let { data, error } = await runQuery(SUBJECT_SELECT_WITH_CAT);
@@ -454,6 +459,7 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
             .from('subjects')
             .select(columns)
             .order('created_at', { ascending: true })
+            .order('id', { ascending: true })
         );
 
       let { data, error } = await runQuery(SUBJECT_SELECT_WITH_CAT);
@@ -780,6 +786,7 @@ export async function fetchCoordinatorsFromSupabase(): Promise<CoordinatorRecord
         .from('coordinators')
         .select('id, name, branch, year, initials, mobile_number, status')
         .order('name', { ascending: true })
+        .order('id', { ascending: true })
     );
 
     if (error || !data) return [];

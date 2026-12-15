@@ -309,22 +309,26 @@ export default function AdminPage() {
 
   const unauthorizedLogoutRef = useRef<() => void>(() => {});
   const adminMainRef = useRef<HTMLElement>(null);
+  const summarySeqRef = useRef<number>(0);
 
   // 1. Lightweight Dashboard summary read from single `material_counts` DB column (0 full table scans!)
   const syncDashboardSummary = useCallback(async (force = false, recompute = false) => {
     if (!isLoggedIn) return;
     if (!force && loadedResourcesRef.current.summary) return;
+    const reqSeq = ++summarySeqRef.current;
     setIsLoadingSummary(true);
     try {
       const res = await fetch('/api/admin/summary', {
         method: recompute ? 'POST' : 'GET',
         cache: 'no-store',
       });
+      if (reqSeq !== summarySeqRef.current) return;
       if (res.status === 401) {
         unauthorizedLogoutRef.current();
         return;
       }
       const data = await res.json();
+      if (reqSeq !== summarySeqRef.current) return;
       setCounterColumnMissing(Boolean(data?.counterColumnMissing));
       if (res.ok && data?.success && data.counts) {
         loadedResourcesRef.current.summary = true;
@@ -344,7 +348,9 @@ export default function AdminPage() {
     } catch {
       // Keep UI responsive on transient error
     } finally {
-      setIsLoadingSummary(false);
+      if (reqSeq === summarySeqRef.current) {
+        setIsLoadingSummary(false);
+      }
     }
   }, [isLoggedIn]);
 
@@ -388,8 +394,10 @@ export default function AdminPage() {
 
       if (cloudDocs === null && cloudLecs === null) return;
 
-      loadedResourcesRef.current.materials = true;
-      setHasSyncedAllMaterials(true);
+      if (cloudDocs !== null && cloudLecs !== null) {
+        loadedResourcesRef.current.materials = true;
+        setHasSyncedAllMaterials(true);
+      }
 
       if (cloudDocs !== null && typeof window !== 'undefined') {
         try {
@@ -777,8 +785,8 @@ export default function AdminPage() {
     if (!force && loadedResourcesRef.current.subjects) return;
     try {
       const allSubjs = await fetchAllSubjectsFromSupabase();
-      loadedResourcesRef.current.subjects = true;
       if (Array.isArray(allSubjs)) {
+        loadedResourcesRef.current.subjects = true;
         const nextMap: Record<string, SubjectMeta[]> = {};
         allSubjs.forEach(({ year, branch, semester, subject }) => {
           const key = `${year}___${branch}___${semester}`;
@@ -2640,6 +2648,9 @@ export default function AdminPage() {
             showToast(`Failed to delete "${fileName}" from database.`, 'error');
             return;
           }
+          if (recentMaterials.some(m => m.id === id)) {
+            recentServerOffsetRef.current = Math.max(0, recentServerOffsetRef.current - 1);
+          }
           setMaterials(prev => prev.filter(m => m.id !== id));
           setRecentMaterials(prev => prev.filter(m => m.id !== id));
           setSelectedMaterialIds(prev => prev.filter(item => item !== id));
@@ -2679,6 +2690,9 @@ export default function AdminPage() {
           return;
         }
 
+        if (recentMaterials.some(m => m.id === id)) {
+          recentServerOffsetRef.current = Math.max(0, recentServerOffsetRef.current - 1);
+        }
         setMaterials(prev => prev.filter(m => m.id !== id));
         setRecentMaterials(prev => prev.filter(m => m.id !== id));
         setSelectedMaterialIds(prev => prev.filter(item => item !== id));
@@ -2777,6 +2791,10 @@ export default function AdminPage() {
         const failedCount = results.length - deletedIds.size;
 
         if (deletedIds.size > 0) {
+          const removedFromRecentCount = recentMaterials.filter(m => deletedIds.has(m.id)).length;
+          if (removedFromRecentCount > 0) {
+            recentServerOffsetRef.current = Math.max(0, recentServerOffsetRef.current - removedFromRecentCount);
+          }
           setMaterials(prev => prev.filter(m => !deletedIds.has(m.id)));
           setRecentMaterials(prev => prev.filter(m => !deletedIds.has(m.id)));
           setSelectedMaterialIds(prev => prev.filter(id => !deletedIds.has(id)));
@@ -2796,7 +2814,7 @@ export default function AdminPage() {
           }
 
           // Recompute single-column counter atomically once after bulk deletion
-          syncDashboardSummary(true, true).catch(() => {});
+          await syncDashboardSummary(true, true).catch(() => {});
         }
 
         const driveDeletedCount = results.filter((r) => r.success && r.driveDeleted).length;
@@ -3107,7 +3125,10 @@ export default function AdminPage() {
     setShowLoginPassword(false);
     setLoginError('');
     setMaterials([]);
+    setHasSyncedAllMaterials(false);
     setRecentMaterials([]);
+    recentServerOffsetRef.current = 0;
+    summarySeqRef.current += 1;
     setHasMoreRecent(false);
     setAdminIssues([]);
     setStudentIssues([]);
