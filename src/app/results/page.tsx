@@ -45,11 +45,15 @@ import { detectPreviewFileCategory, getDocumentBadgeLabel, resolveDocumentFilena
 import {
   getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
+  getDesktopCachedDocIds,
   getOfflineFileBlob,
   getSavedOfflineDocsMap,
   isAndroidBridgeReady,
   isAndroidStudentApp,
+  isDesktopCacheBridgeActive,
   isDeviceOffline,
+  isDocCachedOnDesktopDisk,
+  removeDesktopCachedFile,
   removeOfflineFileBlob,
   waitForAndroidBridgeReady,
 } from '../../lib/offlineCache';
@@ -522,13 +526,17 @@ function ResultsContent() {
     } catch {}
 
     let active = true;
-    getAllOfflineBlobIds()
-      .then((idbIds) => {
-        if (!active || idbIds.length === 0) return;
+    Promise.all([
+      getAllOfflineBlobIds().catch(() => [] as string[]),
+      getDesktopCachedDocIds().catch(() => [] as string[]),
+    ])
+      .then(([idbIds, desktopIds]) => {
+        const mergedIds = Array.from(new Set([...idbIds, ...desktopIds]));
+        if (!active || mergedIds.length === 0) return;
         setCachedPdfIds((prev) => {
           const next = new Set(prev);
           let changed = false;
-          for (const id of idbIds) {
+          for (const id of mergedIds) {
             if (!next.has(id)) {
               next.add(id);
               changed = true;
@@ -1144,9 +1152,12 @@ function ResultsContent() {
     const fetchedIds = new Set(fetchedDocs.map((d) => d.id));
     const deletedIds = new Set<string>();
     const bridge = getAndroidBridge();
-    const idbRes = await getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] }));
+    const [idbRes, desktopIds] = await Promise.all([
+      getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] })),
+      getDesktopCachedDocIds().catch(() => [] as string[]),
+    ]);
     if (isScopeStale?.()) return;
-    const idbBlobSet = new Set(idbRes.ids);
+    const idbBlobSet = new Set([...idbRes.ids, ...desktopIds]);
 
     try {
       const currentCache = subjectDocsCacheRef.current;
@@ -1196,6 +1207,7 @@ function ResultsContent() {
         for (const deletedId of Array.from(deletedIds)) {
           deleteCustomUploadedDocument(deletedId);
           removeOfflineFileBlob(deletedId).catch(() => {});
+          removeDesktopCachedFile(deletedId).catch(() => {});
           idbBlobSet.delete(deletedId);
           if (activeBridge?.removeCachedPdf) {
             try {
@@ -1216,12 +1228,14 @@ function ResultsContent() {
         : bridge;
       if (isScopeStale?.()) return;
       const hasNativeDiskChecker = typeof diskBridge?.isPdfCachedOnDisk === 'function';
+      const desktopBridgeOn = isDesktopCacheBridgeActive();
 
       for (const doc of fetchedDocs) {
         try {
           const onDisk = hasNativeDiskChecker ? Boolean(diskBridge.isPdfCachedOnDisk(doc.id)) : false;
+          const onDesktopDisk = desktopBridgeOn ? await isDocCachedOnDesktopDisk(doc.id) : false;
           const inIdb = idbBlobSet.has(doc.id);
-          if (onDisk || inIdb) {
+          if (onDisk || onDesktopDisk || inIdb) {
             detectedDiskOrIdbIds.add(doc.id);
             if (onDisk && diskBridge?.getCachedPdfMeta) {
               const rawMeta = diskBridge.getCachedPdfMeta(doc.id);
@@ -2419,15 +2433,15 @@ function ResultsContent() {
         return (
         <div 
           ref={videoPlayerContainerRef}
-          className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-0 sm:p-4 md:p-6 animate-in fade-in duration-150"
+          className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-0 sm:p-4 md:p-0 animate-in fade-in duration-150"
         >
           <div
             className={`bg-slate-900 w-full flex flex-col overflow-hidden shadow-2xl animate-in zoom-in-95 duration-150 ${
               isPseudoFullscreen
                 ? 'fixed inset-0 h-[100dvh] w-screen max-w-none rounded-none border-0 z-50'
-                : `h-[100dvh] sm:h-auto sm:max-h-[92vh] ${
-                    isPlaylistLecture ? 'max-w-6xl lg:landscape:max-w-6xl' : 'max-w-4xl lg:landscape:max-w-4xl'
-                  } rounded-none sm:rounded-3xl border-0 sm:border border-slate-800 landscape:fixed landscape:inset-0 landscape:h-[100dvh] landscape:w-screen landscape:max-w-none landscape:rounded-none landscape:z-50 lg:landscape:static lg:landscape:h-auto lg:landscape:max-h-[92vh] lg:landscape:w-full lg:landscape:rounded-3xl`
+                : `h-[100dvh] sm:h-auto sm:max-h-[92vh] md:h-[100dvh] md:max-h-none ${
+                    isPlaylistLecture ? 'max-w-6xl md:max-w-none' : 'max-w-4xl md:max-w-none'
+                  } rounded-none sm:rounded-3xl md:rounded-none border-0 sm:border md:border-0 border-slate-800 landscape:fixed landscape:inset-0 landscape:h-[100dvh] landscape:w-screen landscape:max-w-none landscape:rounded-none landscape:z-50 md:landscape:static md:landscape:h-[100dvh] md:landscape:max-h-none md:landscape:w-full md:landscape:rounded-none`
             }`}
           >
             

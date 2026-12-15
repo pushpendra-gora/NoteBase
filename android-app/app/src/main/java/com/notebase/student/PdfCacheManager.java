@@ -52,7 +52,6 @@ public class PdfCacheManager {
         void onError(String reason);
     }
 
-    private static final long MAX_CACHE_BYTES = 350L * 1024L * 1024L; // 350 MB cap
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
     private static final int MAX_REDIRECTS = 6;
@@ -312,7 +311,6 @@ public class PdfCacheManager {
                 try {
                     File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, fanoutCallback);
                     if (result != null && result.exists() && hasPdfHeader(result)) {
-                        evictIfExceedsCap(result);
                         synchronized (pendingDownloads) {
                             pendingDownloads.remove(cacheKey);
                         }
@@ -600,38 +598,6 @@ public class PdfCacheManager {
             return read >= 4 && containsPdfSignature(buf, read);
         } catch (IOException e) {
             return false;
-        }
-    }
-
-    private void evictIfExceedsCap() {
-        evictIfExceedsCap(null);
-    }
-
-    private void evictIfExceedsCap(File protectedFile) {
-        synchronized (cacheLock) {
-            File[] files = cacheDir.listFiles((dir, name) -> name.endsWith(".pdf"));
-            if (files == null || files.length == 0) return;
-
-            long totalBytes = 0;
-            for (File f : files) {
-                totalBytes += f.length();
-            }
-            if (totalBytes <= MAX_CACHE_BYTES) return;
-
-            Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-            for (File f : files) {
-                if (totalBytes <= MAX_CACHE_BYTES) break;
-                if (protectedFile != null && f.equals(protectedFile)) continue;
-                long len = f.length();
-                if (f.delete()) {
-                    totalBytes -= len;
-                    File meta = new File(f.getParentFile(), f.getName().replaceFirst("\\.pdf$", ".meta"));
-                    if (meta.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        meta.delete();
-                    }
-                }
-            }
         }
     }
 

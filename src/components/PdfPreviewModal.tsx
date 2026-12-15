@@ -31,9 +31,11 @@ import {
   getFileExtension,
 } from '../lib/fileValidation';
 import {
+  fetchViaDesktopCache,
   getOfflineFileBlob,
   isAndroidBridgeReady,
   isAndroidStudentApp,
+  isDesktopCacheBridgeActive,
   isDeviceOffline,
   markDocAsCachedOffline,
   saveOfflineFileBlob,
@@ -585,6 +587,28 @@ export default function PdfPreviewModal({
           onWebLoadedRef.current?.(doc.id, true);
           return;
         }
+        if (!isApp && isDesktopCacheBridgeActive()) {
+          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+            cacheOnly: offlineNow,
+            signal: bgController.signal,
+          });
+          if (diskCached && !cancelled && diskCached.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(
+              doc.id,
+              diskCached.blob,
+              diskCached.mimeType || 'image/png',
+              doc.title
+            );
+            markDocAsCachedOffline(doc.id);
+            const objUrl = URL.createObjectURL(diskCached.blob);
+            activeObjectUrl = objUrl;
+            setOfflineBlobUrl(objUrl);
+            setPreviewError(null);
+            setIsIframeLoading(false);
+            onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
+            return;
+          }
+        }
         if (offlineNow) {
           setIsIframeLoading(false);
           setPreviewError(
@@ -662,6 +686,24 @@ export default function PdfPreviewModal({
             return;
           }
         }
+        if (!isApp && isDesktopCacheBridgeActive()) {
+          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+            cacheOnly: offlineNow,
+            signal: bgController.signal,
+          });
+          if (diskCached && !cancelled) {
+            const htmlText = await diskCached.blob.text().catch(() => '');
+            if (htmlText && !cancelled) {
+              const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, 'text/html', doc.title);
+              markDocAsCachedOffline(doc.id);
+              setIsHtmlOfflineCached(true);
+              setHtmlContent(htmlText);
+              setIsIframeLoading(false);
+              onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
+              return;
+            }
+          }
+        }
         if (!rawUrl) {
           setIsIframeLoading(false);
           return;
@@ -736,6 +778,28 @@ export default function PdfPreviewModal({
             return;
           }
         }
+        if (!isApp && isDesktopCacheBridgeActive()) {
+          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+            cacheOnly: offlineNow,
+            signal: bgController.signal,
+          });
+          if (diskCached && !cancelled) {
+            const decodedText = await diskCached.blob.text().catch(() => null);
+            const trimmedLower = (decodedText || '').trimStart().slice(0, 128).toLowerCase();
+            const looksLikeHtmlInterstitial =
+              trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html');
+            if (decodedText !== null && !looksLikeHtmlInterstitial) {
+              const expectedMime = isCsvDoc ? 'text/csv' : 'text/plain';
+              const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, expectedMime, doc.title);
+              markDocAsCachedOffline(doc.id);
+              setIsHtmlOfflineCached(true);
+              setTextContent(decodedText);
+              setIsIframeLoading(false);
+              onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
+              return;
+            }
+          }
+        }
         if (!rawUrl) {
           setIsIframeLoading(false);
           return;
@@ -792,10 +856,26 @@ export default function PdfPreviewModal({
       (async () => {
         const cached = await getOfflineFileBlob(doc.id);
         if (cancelled) return;
-        const hasOfflineCopy = Boolean(cached);
+        let hasOfflineCopy = Boolean(cached);
         if (cached) {
           markDocAsCachedOffline(doc.id);
           onWebLoadedRef.current?.(doc.id, true);
+        } else if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
+          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+            cacheOnly: offlineNow,
+            signal: bgController.signal,
+          });
+          if (diskCached && !cancelled && diskCached.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(
+              doc.id,
+              diskCached.blob,
+              diskCached.mimeType || 'application/octet-stream',
+              doc.title
+            );
+            hasOfflineCopy = true;
+            markDocAsCachedOffline(doc.id);
+            onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
+          }
         }
         if (offlineNow) {
           setIsIframeLoading(false);
@@ -872,6 +952,29 @@ export default function PdfPreviewModal({
             return;
           }
           return;
+        }
+        if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
+          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+            cacheOnly: offlineNow,
+            signal: bgController.signal,
+          });
+          if (diskCached && !cancelled && diskCached.blob.size > 0) {
+            const headBuf = await diskCached.blob.slice(0, 16).arrayBuffer().catch(() => null);
+            const headStr = headBuf ? new TextDecoder().decode(headBuf) : '';
+            if (headStr.includes('%PDF-')) {
+              const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, 'application/pdf', doc.title);
+              markDocAsCachedOffline(doc.id);
+              onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
+              if (offlineNow || !trustedEmbedUrl) {
+                const objUrl = URL.createObjectURL(diskCached.blob);
+                activeObjectUrl = objUrl;
+                setOfflineBlobUrl(objUrl);
+                setPreviewError(null);
+                setIsIframeLoading(false);
+              }
+              return;
+            }
+          }
         }
         if (offlineNow) {
           setIsIframeLoading(false);
@@ -1074,12 +1177,12 @@ export default function PdfPreviewModal({
 
   return (
     <div
-      className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-5 md:p-8 animate-in fade-in duration-200 overflow-hidden ${
+      className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0 animate-in fade-in duration-200 overflow-hidden ${
         fileCategory === 'html' || fileCategory === 'text' || isCsvDoc ? '' : 'select-none'
       }`}
     >
-      {/* Framed Container: Continuous Solid 4-Sided Neutral Slate Border */}
-      <div className="w-full h-full max-h-full max-w-5xl rounded-2xl sm:rounded-3xl border-2 sm:border-[3px] border-slate-700 bg-white shadow-2xl overflow-hidden flex flex-col relative z-10">
+      {/* Framed Container: Card overlay on mobile/tablet, full-screen edge-to-edge reader on Laptop/PC */}
+      <div className="w-full h-full max-h-full max-w-5xl md:max-w-none rounded-2xl sm:rounded-3xl md:rounded-none border-2 sm:border-[3px] md:border-0 border-slate-700 bg-white shadow-2xl overflow-hidden flex flex-col relative z-10">
         {/* Static Header inside Framed Border */}
         <div className="bg-slate-50 border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 shrink-0 z-30 select-none">
           <div className="space-y-0.5 min-w-0 flex-1">

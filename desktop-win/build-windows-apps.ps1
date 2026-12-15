@@ -34,6 +34,7 @@ foreach ($p in $portals) {
 
   & $csc /nologo /optimize+ /target:winexe /platform:anycpu /define:$($p.Define) `
     "/win32icon:$iconPath" `
+    "/r:System.Web.Extensions.dll" `
     "/r:System.Windows.Forms.dll" `
     "/out:$launcherOut" `
     "$launcherSrc"

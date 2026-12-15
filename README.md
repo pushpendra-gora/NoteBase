@@ -41,7 +41,7 @@ Install the dedicated Android apps directly on your phone — both flavors can b
 
 | App | Flavor ID | Target Portal | Download |
 | :--- | :--- | :--- | :--- |
-| **NoteBase (Student)** | `com.notebase.student` (`v1.1.0`) | Student Portal (`/`) with native hardware PDF viewer & `350 MB` offline LRU cache | [**Download Student APK**](https://github.com/pushpendra-gora/NoteBase/raw/main/NoteBase-Student.apk) |
+| **NoteBase (Student)** | `com.notebase.student` (`v1.1.0`) | Student Portal (`/`) with native hardware PDF viewer & unlimited offline cache | [**Download Student APK**](https://github.com/pushpendra-gora/NoteBase/raw/main/NoteBase-Student.apk) |
 | **NoteBase Coordinator** | `com.notebase.coordinator` (`v1.0.0`) | Coordinator Portal (`/coordinator`) with mobile file chooser & direct uploads | [**Download Coordinator APK**](https://github.com/pushpendra-gora/NoteBase/raw/main/NoteBase-Coordinator.apk) |
 
 ---
@@ -103,7 +103,7 @@ Browser / Android App
 | **File Storage** | Google Drive v3 Resumable Uploads via Google Apps Script Web Apps |
 | **Security & Auth** | Next.js Edge Middleware, `scrypt` password hashing, HMAC-SHA256 `HttpOnly` cookies, SSRF/CSRF & URL safety guards, per-IP rate limiting |
 | **Offline & PWA** | Service Worker (`public/sw.js`) + IndexedDB snapshot/asset store |
-| **Mobile** | Native Android Java app (`minSdk 24`, `targetSdk 35`) with hardware `PdfRenderer` & `350 MB` LRU cache |
+| **Mobile** | Native Android Java app (`minSdk 24`, `targetSdk 35`) with hardware `PdfRenderer` & unlimited offline disk cache |
 
 ---
 

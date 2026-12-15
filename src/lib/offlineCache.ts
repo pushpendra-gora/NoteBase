@@ -5,6 +5,141 @@ import { NoteDocument } from '../types';
 const DB_NAME = 'notebase_offline_files_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'files';
+const DESKTOP_BRIDGE_STORAGE_KEY = 'notebase_desktop_cache_bridge_v1';
+
+export interface DesktopCacheBridgeConfig {
+  port: number;
+  token: string;
+}
+
+export function captureDesktopBridgeFromHash(): DesktopCacheBridgeConfig | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const rawHash = window.location.hash || '';
+    if (rawHash.includes('nbDesktopPort=') && rawHash.includes('nbDesktopToken=')) {
+      const hashBody = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+      const params = new URLSearchParams(hashBody);
+      const port = Number(params.get('nbDesktopPort'));
+      const token = (params.get('nbDesktopToken') || '').trim();
+      if (Number.isInteger(port) && port > 0 && port <= 65535 && token.length >= 16) {
+        const cfg = { port, token };
+        sessionStorage.setItem(DESKTOP_BRIDGE_STORAGE_KEY, JSON.stringify(cfg));
+        params.delete('nbDesktopPort');
+        params.delete('nbDesktopToken');
+        const nextHash = params.toString();
+        const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ''}`;
+        window.history.replaceState(window.history.state, '', cleanUrl);
+        return cfg;
+      }
+    }
+    const saved = sessionStorage.getItem(DESKTOP_BRIDGE_STORAGE_KEY);
+    if (!saved) return null;
+    const parsed = JSON.parse(saved);
+    if (
+      parsed &&
+      Number.isInteger(parsed.port) &&
+      parsed.port > 0 &&
+      parsed.port <= 65535 &&
+      typeof parsed.token === 'string' &&
+      parsed.token.length >= 16
+    ) {
+      return { port: parsed.port, token: parsed.token };
+    }
+  } catch {}
+  return null;
+}
+
+export function getDesktopCacheConfig(): DesktopCacheBridgeConfig | null {
+  return captureDesktopBridgeFromHash();
+}
+
+export function isDesktopCacheBridgeActive(): boolean {
+  return Boolean(getDesktopCacheConfig());
+}
+
+export async function fetchViaDesktopCache(
+  docId: string,
+  sourceUrl: string,
+  options?: { cacheOnly?: boolean; signal?: AbortSignal }
+): Promise<{ blob: Blob; mimeType: string } | null> {
+  const cfg = getDesktopCacheConfig();
+  if (!cfg || !docId) return null;
+  try {
+    const qs = new URLSearchParams({
+      docId,
+      ...(sourceUrl ? { url: sourceUrl } : {}),
+      ...(options?.cacheOnly ? { cacheOnly: '1' } : {}),
+    });
+    const res = await fetch(`http://127.0.0.1:${cfg.port}/cache/fetch?${qs.toString()}`, {
+      method: 'GET',
+      headers: { 'X-NoteBase-Token': cfg.token },
+      signal: options?.signal,
+    });
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const blob = await res.blob();
+    if (!blob || blob.size <= 0) return null;
+    return {
+      blob,
+      mimeType: blob.type || ct || 'application/octet-stream',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getDesktopCachedDocIds(): Promise<string[]> {
+  const cfg = getDesktopCacheConfig();
+  if (!cfg) return [];
+  try {
+    const res = await fetch(`http://127.0.0.1:${cfg.port}/cache/list`, {
+      method: 'GET',
+      headers: { 'X-NoteBase-Token': cfg.token },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => null);
+    return Array.isArray(data?.ids) ? data.ids.map((id: unknown) => String(id)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function isDocCachedOnDesktopDisk(docId: string): Promise<boolean> {
+  const cfg = getDesktopCacheConfig();
+  if (!cfg || !docId) return false;
+  try {
+    const res = await fetch(
+      `http://127.0.0.1:${cfg.port}/cache/check?docId=${encodeURIComponent(docId)}`,
+      {
+        method: 'GET',
+        headers: { 'X-NoteBase-Token': cfg.token },
+        signal: AbortSignal.timeout(2000),
+      }
+    );
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    return Boolean(data?.cached);
+  } catch {
+    return false;
+  }
+}
+
+export async function removeDesktopCachedFile(docId: string): Promise<void> {
+  const cfg = getDesktopCacheConfig();
+  if (!cfg || !docId) return;
+  try {
+    await fetch(`http://127.0.0.1:${cfg.port}/cache/remove?docId=${encodeURIComponent(docId)}`, {
+      method: 'POST',
+      headers: { 'X-NoteBase-Token': cfg.token },
+      signal: AbortSignal.timeout(2500),
+    });
+  } catch {}
+}
+
+export async function enforceIndexedDbCacheCap(_protectedDocId?: string): Promise<void> {
+  // Unlimited offline cache: retain all opened files until deleted on the server.
+}
 
 interface StoredOfflineFileRecord {
   id: string;
@@ -285,6 +420,7 @@ export function unmarkDocCachedOffline(docId: string) {
     }
   } catch {}
   removeOfflineFileBlob(docId).catch(() => {});
+  removeDesktopCachedFile(docId).catch(() => {});
 }
 
 export function isDeviceOffline(): boolean {
