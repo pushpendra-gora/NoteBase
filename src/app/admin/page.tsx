@@ -3877,7 +3877,7 @@ export default function AdminPage() {
                     },
                     {
                       label: 'NoteBase Web Portal',
-                      url: 'https://notebase-web-six.vercel.app',
+                      url: 'https://gecnotebase.pages.dev/',
                     },
                   ].map((portal) => (
                     <a
