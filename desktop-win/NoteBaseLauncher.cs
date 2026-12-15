@@ -236,6 +236,7 @@ namespace NoteBaseDesktop
 
                         string sourceUrl = query.ContainsKey("url") ? query["url"] : "";
                         bool cacheOnly = query.ContainsKey("cacheOnly") && query["cacheOnly"] == "1";
+                        string expectedCategory = query.ContainsKey("expected") ? (query["expected"] ?? "").Trim().ToLowerInvariant() : "";
 
                         string binPath = Path.Combine(_cacheDir, safeId + ".bin");
                         string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
@@ -252,9 +253,27 @@ namespace NoteBaseDesktop
                                 {
                                     try
                                     {
-                                        File.SetLastWriteTimeUtc(binPath, DateTime.UtcNow);
                                         cachedBytes = File.ReadAllBytes(binPath);
                                         cachedMime = ReadMimeMeta(metaPath);
+
+                                        bool corruptPdf = expectedCategory == "pdf" && !LooksLikePdf(cachedBytes);
+                                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "text" || expectedCategory == "pptx" || expectedCategory == "excel") && LooksLikeHtml(cachedBytes, cachedMime);
+                                        if (corruptPdf || corruptNonHtml)
+                                        {
+                                            cachedBytes = null;
+                                            if (File.Exists(binPath)) File.Delete(binPath);
+                                            if (File.Exists(metaPath)) File.Delete(metaPath);
+                                        }
+                                        else
+                                        {
+                                            File.SetLastWriteTimeUtc(binPath, DateTime.UtcNow);
+                                            string sniffed = SniffMimeFromBytes(cachedBytes, cachedMime, expectedCategory);
+                                            if (!string.Equals(sniffed, cachedMime, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                cachedMime = sniffed;
+                                                try { File.WriteAllText(metaPath, cachedMime, Encoding.UTF8); } catch { }
+                                            }
+                                        }
                                     }
                                     catch
                                     {
@@ -278,7 +297,7 @@ namespace NoteBaseDesktop
 
                         byte[] downloaded;
                         string resolvedMime;
-                        if (!TryDownloadAndCache(safeId, sourceUrl, out downloaded, out resolvedMime))
+                        if (!TryDownloadAndCache(safeId, sourceUrl, expectedCategory, out downloaded, out resolvedMime))
                         {
                             WriteJsonResponse(stream, 502, allowedOrigin, "{\"error\":\"Direct Drive download failed\"}");
                             return;
@@ -399,7 +418,54 @@ namespace NoteBaseDesktop
                 || h == "docs.google.com"
                 || h == "lh3.googleusercontent.com"
                 || h.EndsWith(".googleusercontent.com")
+                || h.EndsWith(".supabase.co")
+                || h.EndsWith(".supabase.in")
                 || h == "notebase-sigma.vercel.app";
+        }
+
+        private static bool LooksLikePdf(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 5) return false;
+            int len = Math.Min(bytes.Length, 1024);
+            string head = Encoding.ASCII.GetString(bytes, 0, len);
+            return head.Contains("%PDF-");
+        }
+
+        private static bool LooksLikeHtml(byte[] bytes, string mime)
+        {
+            string lowerCt = (mime ?? "").ToLowerInvariant();
+            if (lowerCt.Contains("html")) return true;
+            if (bytes == null || bytes.Length == 0) return false;
+            int len = Math.Min(bytes.Length, 512);
+            string lowerPreview = Encoding.UTF8.GetString(bytes, 0, len).TrimStart().ToLowerInvariant();
+            return lowerPreview.StartsWith("<!doctype html") || lowerPreview.StartsWith("<html");
+        }
+
+        private static string SniffMimeFromBytes(byte[] bytes, string reportedMime, string expectedCategory)
+        {
+            if (LooksLikePdf(bytes)) return "application/pdf";
+            if (bytes != null && bytes.Length >= 8)
+            {
+                if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return "image/png";
+                if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return "image/jpeg";
+                if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38) return "image/gif";
+                if (bytes.Length >= 12 &&
+                    bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+                    bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P')
+                {
+                    return "image/webp";
+                }
+            }
+
+            string clean = (reportedMime ?? "").Split(';')[0].Trim().ToLowerInvariant();
+            if (!string.IsNullOrEmpty(clean) && clean != "application/octet-stream" && clean != "binary/octet-stream")
+            {
+                return clean;
+            }
+            if (expectedCategory == "pdf") return "application/pdf";
+            if (expectedCategory == "html") return "text/html";
+            if (expectedCategory == "text") return "text/plain";
+            return "application/octet-stream";
         }
 
         private static string ExtractDriveConfirmUrl(string html, string driveId)
@@ -432,7 +498,7 @@ namespace NoteBaseDesktop
             return null;
         }
 
-        private static bool TryDownloadAndCache(string safeId, string rawUrl, out byte[] fileBytes, out string mimeType)
+        private static bool TryDownloadAndCache(string safeId, string rawUrl, string expectedCategory, out byte[] fileBytes, out string mimeType)
         {
             fileBytes = null;
             mimeType = "application/octet-stream";
@@ -480,7 +546,7 @@ namespace NoteBaseDesktop
 
                             if (code < 200 || code >= 300) break;
 
-                            string ct = (res.ContentType ?? "application/octet-stream").Split(';')[0].Trim();
+                            string rawCt = (res.ContentType ?? "application/octet-stream").Split(';')[0].Trim();
                             using (Stream respStream = res.GetResponseStream())
                             using (var ms = new MemoryStream())
                             {
@@ -489,13 +555,7 @@ namespace NoteBaseDesktop
                                 byte[] bytes = ms.ToArray();
                                 if (bytes.Length == 0) break;
 
-                                string lowerCt = ct.ToLowerInvariant();
-                                string preview = Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 4096)).TrimStart();
-                                string lowerPreview = preview.ToLowerInvariant();
-                                bool looksHtml = lowerCt.Contains("html") ||
-                                    lowerPreview.StartsWith("<!doctype html") ||
-                                    lowerPreview.StartsWith("<html");
-
+                                bool looksHtml = LooksLikeHtml(bytes, rawCt);
                                 if (looksHtml && !string.IsNullOrEmpty(driveId))
                                 {
                                     string fullHtml = Encoding.UTF8.GetString(bytes);
@@ -517,8 +577,19 @@ namespace NoteBaseDesktop
                                         || lowerHtml.Contains("you need access")
                                         || lowerHtml.Contains("request access")
                                         || lowerHtml.Contains("file you have requested does not exist");
-                                    if (isDriveError) break;
+                                    if (isDriveError || expectedCategory != "html") break;
                                 }
+
+                                if (looksHtml && !string.IsNullOrEmpty(expectedCategory) && expectedCategory != "html")
+                                {
+                                    break;
+                                }
+                                if (expectedCategory == "pdf" && !LooksLikePdf(bytes))
+                                {
+                                    break;
+                                }
+
+                                string ct = SniffMimeFromBytes(bytes, rawCt, expectedCategory);
 
                                 string binPath = Path.Combine(_cacheDir, safeId + ".bin");
                                 string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
@@ -591,12 +662,25 @@ namespace NoteBaseDesktop
         private static void WriteBinaryResponse(NetworkStream stream, int statusCode, string origin, string contentType, byte[] body)
         {
             string reason = statusCode == 200 ? "OK" : statusCode == 401 ? "Unauthorized" : statusCode == 403 ? "Forbidden" : statusCode == 404 ? "Not Found" : "Error";
+            string dispositionLine = "";
+            if (statusCode == 200 && !string.IsNullOrEmpty(contentType) && !contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+            {
+                string ext = contentType == "application/pdf" ? ".pdf"
+                    : contentType == "image/png" ? ".png"
+                    : contentType == "image/jpeg" ? ".jpg"
+                    : contentType == "image/webp" ? ".webp"
+                    : contentType == "image/gif" ? ".gif"
+                    : "";
+                dispositionLine = string.Format(CultureInfo.InvariantCulture, "Content-Disposition: inline; filename=\"document{0}\"\r\n", ext);
+            }
             string head = string.Format(
                 CultureInfo.InvariantCulture,
                 "HTTP/1.1 {0} {1}\r\n" +
                 "Content-Type: {2}\r\n" +
                 "Content-Length: {3}\r\n" +
-                "Access-Control-Allow-Origin: {4}\r\n" +
+                "{4}" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "Access-Control-Allow-Origin: {5}\r\n" +
                 "Access-Control-Allow-Private-Network: true\r\n" +
                 "Cache-Control: no-store\r\n" +
                 "Connection: close\r\n\r\n",
@@ -604,6 +688,7 @@ namespace NoteBaseDesktop
                 reason,
                 contentType,
                 body.Length,
+                dispositionLine,
                 origin
             );
             byte[] hb = Encoding.ASCII.GetBytes(head);

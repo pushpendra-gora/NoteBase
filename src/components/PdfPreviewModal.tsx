@@ -590,6 +590,7 @@ export default function PdfPreviewModal({
         if (!isApp && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
             cacheOnly: offlineNow,
+            expectedCategory: 'image',
             signal: bgController.signal,
           });
           if (diskCached && !cancelled && diskCached.blob.size > 0) {
@@ -672,7 +673,7 @@ export default function PdfPreviewModal({
       setIsIframeLoading(Boolean(htmlEmbedCheck));
 
       (async () => {
-        const cached = await getOfflineFileBlob(doc.id);
+        const cached = await getOfflineFileBlob(doc.id, 'text/html');
         if (cancelled) return;
         if (cached) {
           const text = await cached.blob.text().catch(() => '');
@@ -689,6 +690,7 @@ export default function PdfPreviewModal({
         if (!isApp && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
             cacheOnly: offlineNow,
+            expectedCategory: 'html',
             signal: bgController.signal,
           });
           if (diskCached && !cancelled) {
@@ -764,7 +766,8 @@ export default function PdfPreviewModal({
       setIsIframeLoading(Boolean(rawUrl || embedCheck));
 
       (async () => {
-        const cached = await getOfflineFileBlob(doc.id);
+        const expectedTextMime = isCsvDoc ? 'text/csv' : 'text/plain';
+        const cached = await getOfflineFileBlob(doc.id, expectedTextMime);
         if (cancelled) return;
         if (cached) {
           const text = await cached.blob.text().catch(() => null);
@@ -781,6 +784,7 @@ export default function PdfPreviewModal({
         if (!isApp && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
             cacheOnly: offlineNow,
+            expectedCategory: 'text',
             signal: bgController.signal,
           });
           if (diskCached && !cancelled) {
@@ -863,6 +867,7 @@ export default function PdfPreviewModal({
         } else if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
             cacheOnly: offlineNow,
+            expectedCategory: fileCategory,
             signal: bgController.signal,
           });
           if (diskCached && !cancelled && diskCached.blob.size > 0) {
@@ -925,12 +930,16 @@ export default function PdfPreviewModal({
           return;
         }
 
-        const cached = await getOfflineFileBlob(doc.id);
+        const cached = await getOfflineFileBlob(doc.id, 'application/pdf');
         if (cancelled) return;
         if (cached) {
           markDocAsCachedOffline(doc.id);
           if (!isApp) {
-            const objUrl = URL.createObjectURL(cached.blob);
+            const pdfBlob =
+              cached.blob.type === 'application/pdf'
+                ? cached.blob
+                : new Blob([cached.blob], { type: 'application/pdf' });
+            const objUrl = URL.createObjectURL(pdfBlob);
             activeObjectUrl = objUrl;
             setOfflineBlobUrl(objUrl);
             setPreviewError(null);
@@ -956,17 +965,22 @@ export default function PdfPreviewModal({
         if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
             cacheOnly: offlineNow,
+            expectedCategory: 'pdf',
             signal: bgController.signal,
           });
           if (diskCached && !cancelled && diskCached.blob.size > 0) {
-            const headBuf = await diskCached.blob.slice(0, 16).arrayBuffer().catch(() => null);
-            const headStr = headBuf ? new TextDecoder().decode(headBuf) : '';
+            const headBuf = await diskCached.blob.slice(0, 64).arrayBuffer().catch(() => null);
+            const headStr = headBuf ? new TextDecoder('latin1').decode(headBuf) : '';
             if (headStr.includes('%PDF-')) {
-              const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, 'application/pdf', doc.title);
+              const pdfBlob =
+                diskCached.blob.type === 'application/pdf'
+                  ? diskCached.blob
+                  : new Blob([diskCached.blob], { type: 'application/pdf' });
+              const saved = await saveOfflineFileBlob(doc.id, pdfBlob, 'application/pdf', doc.title);
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
               if (offlineNow || !trustedEmbedUrl) {
-                const objUrl = URL.createObjectURL(diskCached.blob);
+                const objUrl = URL.createObjectURL(pdfBlob);
                 activeObjectUrl = objUrl;
                 setOfflineBlobUrl(objUrl);
                 setPreviewError(null);

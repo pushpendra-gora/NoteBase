@@ -60,7 +60,7 @@ export function isDesktopCacheBridgeActive(): boolean {
 export async function fetchViaDesktopCache(
   docId: string,
   sourceUrl: string,
-  options?: { cacheOnly?: boolean; signal?: AbortSignal }
+  options?: { cacheOnly?: boolean; expectedCategory?: string; signal?: AbortSignal }
 ): Promise<{ blob: Blob; mimeType: string } | null> {
   const cfg = getDesktopCacheConfig();
   if (!cfg || !docId) return null;
@@ -69,6 +69,7 @@ export async function fetchViaDesktopCache(
       docId,
       ...(sourceUrl ? { url: sourceUrl } : {}),
       ...(options?.cacheOnly ? { cacheOnly: '1' } : {}),
+      ...(options?.expectedCategory ? { expected: options.expectedCategory } : {}),
     });
     const res = await fetch(`http://127.0.0.1:${cfg.port}/cache/fetch?${qs.toString()}`, {
       method: 'GET',
@@ -77,12 +78,19 @@ export async function fetchViaDesktopCache(
     });
     if (!res.ok) return null;
     const ct = (res.headers.get('content-type') || '').toLowerCase();
-    const blob = await res.blob();
-    if (!blob || blob.size <= 0) return null;
-    return {
-      blob,
-      mimeType: blob.type || ct || 'application/octet-stream',
-    };
+    const rawBlob = await res.blob();
+    if (!rawBlob || rawBlob.size <= 0) return null;
+    const expectedMimeHint =
+      options?.expectedCategory === 'pdf'
+        ? 'application/pdf'
+        : options?.expectedCategory === 'html'
+        ? 'text/html'
+        : options?.expectedCategory === 'text'
+        ? 'text/plain'
+        : ct;
+    const normalized = await sanitizeAndNormalizeBlob(rawBlob, expectedMimeHint);
+    if (!normalized) return null;
+    return normalized;
   } catch {
     return null;
   }
@@ -228,6 +236,75 @@ function openOfflineDb(): Promise<IDBDatabase | null> {
   });
 }
 
+function cleanMimeType(raw?: string): string {
+  const cleaned = (raw || '').split(';')[0].trim().toLowerCase();
+  if (!cleaned || cleaned === 'application/octet-stream' || cleaned === 'binary/octet-stream') {
+    return '';
+  }
+  return cleaned;
+}
+
+async function sanitizeAndNormalizeBlob(
+  blob: Blob,
+  expectedMime?: string
+): Promise<{ blob: Blob; mimeType: string } | null> {
+  if (!blob || blob.size <= 0) return null;
+  const normalizedExpected = cleanMimeType(expectedMime);
+  const currentBlobType = cleanMimeType(blob.type);
+
+  let sniffedMime = '';
+  let looksHtml = false;
+  try {
+    const headLen = Math.min(blob.size, 1024);
+    const bytes = new Uint8Array(await blob.slice(0, headLen).arrayBuffer());
+    const asciiHead = new TextDecoder('latin1').decode(bytes);
+
+    if (asciiHead.includes('%PDF-')) {
+      sniffedMime = 'application/pdf';
+    } else if (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47
+    ) {
+      sniffedMime = 'image/png';
+    } else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      sniffedMime = 'image/jpeg';
+    } else if (asciiHead.startsWith('GIF87a') || asciiHead.startsWith('GIF89a')) {
+      sniffedMime = 'image/gif';
+    } else if (
+      bytes.length >= 12 &&
+      asciiHead.startsWith('RIFF') &&
+      asciiHead.slice(8, 12) === 'WEBP'
+    ) {
+      sniffedMime = 'image/webp';
+    }
+
+    const trimmedLower = asciiHead.trimStart().slice(0, 128).toLowerCase();
+    looksHtml = trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html');
+  } catch {}
+
+  if (normalizedExpected === 'application/pdf' && sniffedMime !== 'application/pdf') {
+    return null;
+  }
+  if (
+    looksHtml &&
+    normalizedExpected &&
+    normalizedExpected !== 'text/html' &&
+    normalizedExpected !== 'application/xhtml+xml'
+  ) {
+    return null;
+  }
+
+  const finalMime =
+    sniffedMime || normalizedExpected || currentBlobType || 'application/octet-stream';
+  const typedBlob =
+    blob.type.toLowerCase() === finalMime ? blob : new Blob([blob], { type: finalMime });
+
+  return { blob: typedBlob, mimeType: finalMime };
+}
+
 export async function saveOfflineFileBlob(
   docId: string,
   blob: Blob,
@@ -235,6 +312,9 @@ export async function saveOfflineFileBlob(
   title?: string
 ): Promise<boolean> {
   if (!docId || !blob || blob.size <= 0) return false;
+  const normalized = await sanitizeAndNormalizeBlob(blob, mimeType);
+  if (!normalized) return false;
+
   const db = await openOfflineDb();
   if (!db) return false;
 
@@ -251,8 +331,8 @@ export async function saveOfflineFileBlob(
       const store = tx.objectStore(STORE_NAME);
       const record: StoredOfflineFileRecord = {
         id: docId,
-        blob,
-        mimeType: mimeType || blob.type || 'application/octet-stream',
+        blob: normalized.blob,
+        mimeType: normalized.mimeType,
         title,
         cachedAt: Date.now(),
       };
@@ -267,15 +347,16 @@ export async function saveOfflineFileBlob(
 }
 
 export async function getOfflineFileBlob(
-  docId: string
+  docId: string,
+  expectedMime?: string
 ): Promise<{ blob: Blob; mimeType: string; cachedAt: number } | null> {
   if (!docId) return null;
   const db = await openOfflineDb();
   if (!db) return null;
 
-  return new Promise((resolve) => {
+  const rawRecord = await new Promise<StoredOfflineFileRecord | null>((resolve) => {
     let settled = false;
-    const finish = (res: { blob: Blob; mimeType: string; cachedAt: number } | null) => {
+    const finish = (res: StoredOfflineFileRecord | null) => {
       if (settled) return;
       settled = true;
       try { db.close(); } catch {}
@@ -285,11 +366,11 @@ export async function getOfflineFileBlob(
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(docId);
-      let found: { blob: Blob; mimeType: string; cachedAt: number } | null = null;
+      let found: StoredOfflineFileRecord | null = null;
       req.onsuccess = () => {
         const res = req.result as StoredOfflineFileRecord | undefined;
         if (res && res.blob instanceof Blob && res.blob.size > 0) {
-          found = { blob: res.blob, mimeType: res.mimeType, cachedAt: res.cachedAt };
+          found = res;
         }
       };
       req.onerror = () => finish(null);
@@ -300,6 +381,30 @@ export async function getOfflineFileBlob(
       finish(null);
     }
   });
+
+  if (!rawRecord) return null;
+
+  const normalized = await sanitizeAndNormalizeBlob(
+    rawRecord.blob,
+    expectedMime || rawRecord.mimeType
+  );
+  if (!normalized) {
+    removeOfflineFileBlob(docId).catch(() => {});
+    return null;
+  }
+
+  if (
+    normalized.mimeType !== rawRecord.mimeType ||
+    normalized.blob.type !== rawRecord.blob.type
+  ) {
+    saveOfflineFileBlob(docId, normalized.blob, normalized.mimeType, rawRecord.title).catch(() => {});
+  }
+
+  return {
+    blob: normalized.blob,
+    mimeType: normalized.mimeType,
+    cachedAt: rawRecord.cachedAt,
+  };
 }
 
 export async function getAllOfflineBlobIdsSafe(): Promise<{ ok: boolean; ids: string[] }> {
