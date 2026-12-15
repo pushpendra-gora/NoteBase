@@ -22,6 +22,7 @@ import {
 } from '../../data/notesData';
 import { BranchOption, YearOption } from '../../types';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
+import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
 
 export default function CoordinatorLoginPage() {
   const router = useRouter();
@@ -195,25 +196,27 @@ export default function CoordinatorLoginPage() {
             }}
           />
 
-          {/* Logo Section */}
+          {/* Logo Section (Click logo to toggle Dark / Light mode) */}
           <div className="flex flex-col items-center text-center mb-8">
-            {/* NoteBase 3D App Icon */}
-            <div className="w-20 h-20 sm:w-24 sm:h-24 flex items-center justify-center mb-2 transition-transform hover:scale-105 duration-200">
-              <img 
-                src="/logo.png?v=4" 
-                alt="NoteBase Logo" 
-                className="w-full h-full object-contain"
-              />
-            </div>
+            <NoteBaseLogoToggle className="flex flex-col items-center group px-2 py-1">
+              {/* NoteBase 3D App Icon */}
+              <div className="w-20 h-20 sm:w-24 sm:h-24 flex items-center justify-center mb-2 transition-transform group-hover:scale-105 duration-200">
+                <img 
+                  src="/logo.png?v=4" 
+                  alt="NoteBase Logo" 
+                  className="w-full h-full object-contain"
+                />
+              </div>
 
-            {/* NoteBase Title */}
-            <div className="relative inline-block">
-              <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-[#111827]">
-                Note<span className="text-[#111827]">Base</span>
-              </h1>
-              {/* Bottom decorative curved swoosh */}
-              <div className="w-20 h-1.5 mx-auto mt-1 rounded-full bg-[#111827]" />
-            </div>
+              {/* NoteBase Title */}
+              <div className="relative inline-block">
+                <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-[#111827]">
+                  Note<span className="text-[#111827]">Base</span>
+                </h1>
+                {/* Bottom decorative curved swoosh */}
+                <div className="w-20 h-1.5 mx-auto mt-1 rounded-full bg-[#111827]" />
+              </div>
+            </NoteBaseLogoToggle>
 
             {/* Subtitle / Coordinator Badge */}
             <div className="mt-3 inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-semibold">

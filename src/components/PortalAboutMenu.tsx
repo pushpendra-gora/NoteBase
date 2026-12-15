@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '../data/notesData';
+import NoteBaseLogoToggle from './NoteBaseLogoToggle';
 
 interface PortalAboutMenuProps {
   onOpenMenu?: () => void;
@@ -468,7 +469,9 @@ export default function PortalAboutMenu({
             >
               <div className="flex items-center justify-between border-b border-slate-100 pb-3.5">
                 <div className="flex items-center space-x-2.5">
-                  <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+                  <NoteBaseLogoToggle className="p-0.5 hover:scale-105">
+                    <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+                  </NoteBaseLogoToggle>
                   <div>
                     <h2 className="text-base font-extrabold text-slate-900">About NoteBase</h2>
                     <p className="text-[11px] text-slate-400 font-medium">Student Notes &amp; Study Portal</p>

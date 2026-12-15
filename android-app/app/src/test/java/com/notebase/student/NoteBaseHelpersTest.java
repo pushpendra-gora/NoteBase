@@ -65,6 +65,25 @@ public class NoteBaseHelpersTest {
         assertEquals("os-pyq-2025.pdf", PdfCacheManager.sanitizeDownloadFilename("os-pyq-2025.PDF").toLowerCase().equals("os-pyq-2025.pdf") ? "os-pyq-2025.pdf" : "");
         assertEquals("diagram.png", PdfCacheManager.sanitizeDownloadFilename("diagram.png"));
         assertEquals("notes.html", PdfCacheManager.sanitizeDownloadFilename("notes.html"));
+        assertEquals("slides.pptx", PdfCacheManager.sanitizeDownloadFilename("slides.pptx"));
+        assertEquals("sheet.xlsx", PdfCacheManager.sanitizeDownloadFilename("sheet.xlsx"));
+        assertEquals("records.csv", PdfCacheManager.sanitizeDownloadFilename("records.csv"));
+        assertEquals("readme.txt", PdfCacheManager.sanitizeDownloadFilename("readme.txt"));
+        assertEquals(
+                "slides.pptx",
+                PdfCacheManager.sanitizeDownloadFilename(
+                        "slides",
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                )
+        );
+        assertEquals(
+                "sheet.xlsx",
+                PdfCacheManager.sanitizeDownloadFilename(
+                        "sheet",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                )
+        );
+        assertEquals("notes.txt", PdfCacheManager.sanitizeDownloadFilename("notes", "text/plain"));
         assertFalse(PdfCacheManager.sanitizeDownloadFilename("NoteBase-Student.apk").toLowerCase().endsWith(".apk"));
         assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("..."));
         assertEquals("NoteBase_Document.pdf", PdfCacheManager.sanitizeDownloadFilename("   "));
@@ -142,13 +161,17 @@ public class NoteBaseHelpersTest {
     @Test
     public void resolveMimeTypesFromAcceptTypes_mapsExtensionsAndPreservesMimes() {
         String[] result = MainActivity.resolveMimeTypesFromAcceptTypes(
-                new String[]{".pdf,.png,image/jpeg,.html,text/html"}
+                new String[]{".pdf,.png,image/jpeg,.html,text/html,.pptx,.xlsx,.csv,.txt"}
         );
-        assertEquals(4, result.length);
+        assertEquals(8, result.length);
         assertEquals("application/pdf", result[0]);
         assertEquals("image/png", result[1]);
         assertEquals("image/jpeg", result[2]);
         assertEquals("text/html", result[3]);
+        assertEquals("application/vnd.openxmlformats-officedocument.presentationml.presentation", result[4]);
+        assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", result[5]);
+        assertEquals("text/csv", result[6]);
+        assertEquals("text/plain", result[7]);
     }
 
     @Test

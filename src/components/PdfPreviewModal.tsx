@@ -1,10 +1,21 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Download, Loader2, X, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Loader2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import {
   normalizeSafeEmbedUrl,
   normalizeTrustedEmbedUrl,
+  openSafeExternalUrl,
   sanitizePreviewHtml,
   TRUSTED_DOCUMENT_EMBED_HOSTS,
   TRUSTED_LECTURE_EMBED_HOSTS,
@@ -14,7 +25,11 @@ import {
   extractYouTubePlaylistId,
   extractYouTubeVideoId,
 } from '../lib/youtube';
-import { detectPreviewFileCategory } from '../lib/fileValidation';
+import {
+  type AllowedFileCategory,
+  detectPreviewFileCategory,
+  getFileExtension,
+} from '../lib/fileValidation';
 import {
   getOfflineFileBlob,
   isAndroidBridgeReady,
@@ -72,7 +87,69 @@ function extractGoogleDriveId(url?: string): string | null {
   return null;
 }
 
-function getPdfEmbedUrl(url?: string): string {
+function getDocExtension(doc?: PdfPreviewDoc | null): string {
+  if (!doc) return '';
+  for (const raw of [doc.title, doc.file_url, doc.file_path]) {
+    if (!raw) continue;
+    const clean = raw.split('#')[0].split('?')[0];
+    const ext = getFileExtension(clean);
+    if (ext) return ext;
+  }
+  return '';
+}
+
+function parseCsvRows(rawCsv: string, maxRows = 1500, maxCols = 60): { rows: string[][]; truncated: boolean } {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+  let truncated = false;
+  const text = rawCsv.replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      if (row.length < maxCols) row.push(cell);
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      if (row.length < maxCols) row.push(cell);
+      cell = '';
+      rows.push(row);
+      row = [];
+      if (rows.length >= maxRows) {
+        truncated = i < text.length - 1;
+        break;
+      }
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (!truncated && (cell.length > 0 || row.length > 0)) {
+    if (row.length < maxCols) row.push(cell);
+    rows.push(row);
+  }
+  return { rows, truncated };
+}
+
+function getPdfEmbedUrl(url?: string, category?: AllowedFileCategory): string {
   if (!url) return '';
   if (extractYouTubeVideoId(url) || extractYouTubePlaylistId(url)) {
     return buildLectureEmbedUrl(url);
@@ -81,7 +158,11 @@ function getPdfEmbedUrl(url?: string): string {
   if (driveId) {
     return `https://drive.google.com/file/d/${driveId}/preview`;
   }
-  return normalizeSafeEmbedUrl(url) || '';
+  const safe = normalizeSafeEmbedUrl(url) || '';
+  if (safe && (category === 'pptx' || category === 'excel')) {
+    return `https://docs.google.com/gview?embedded=true&url=${encodeURIComponent(safe)}`;
+  }
+  return safe;
 }
 
 export default function PdfPreviewModal({
@@ -99,6 +180,8 @@ export default function PdfPreviewModal({
   const [panPosition, setPanPosition] = useState({ x: 0, y: 0 });
   const [imageFallbackStep, setImageFallbackStep] = useState(0);
   const [htmlContent, setHtmlContent] = useState<string | null>(null);
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [textCopied, setTextCopied] = useState(false);
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [offlineBlobUrl, setOfflineBlobUrl] = useState<string | null>(null);
@@ -106,6 +189,12 @@ export default function PdfPreviewModal({
   const fileCategory = useMemo(
     () => (doc ? detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path) : 'pdf'),
     [doc?.title, doc?.file_url, doc?.file_path]
+  );
+  const docExtension = useMemo(() => getDocExtension(doc), [doc]);
+  const isCsvDoc = fileCategory === 'excel' && docExtension === 'csv';
+  const parsedCsv = useMemo(
+    () => (isCsvDoc && textContent !== null ? parseCsvRows(textContent) : null),
+    [isCsvDoc, textContent]
   );
 
   const rawSourceUrl = useMemo(() => (doc ? resolveRawPdfSourceUrl(doc) : ''), [doc]);
@@ -304,6 +393,8 @@ export default function PdfPreviewModal({
       setNativePdfProgress(0);
       setImageFallbackStep(0);
       setHtmlContent(null);
+      setTextContent(null);
+      setTextCopied(false);
       setIsHtmlOfflineCached(false);
       setPreviewError(null);
       setOfflineBlobUrl(null);
@@ -318,6 +409,8 @@ export default function PdfPreviewModal({
     setNativePdfProgress(0);
     setImageFallbackStep(0);
     setHtmlContent(null);
+    setTextContent(null);
+    setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
 
@@ -420,7 +513,7 @@ export default function PdfPreviewModal({
 
     const fetchViaBrowserDirectDrive = async (
       targetUrl: string,
-      expectedCategory: 'pdf' | 'image' | 'html'
+      expectedCategory: 'pdf' | 'image' | 'html' | 'text'
     ): Promise<{ blob: Blob; mimeType: string } | null> => {
       if (!targetUrl) return null;
       const gId = extractGoogleDriveId(targetUrl);
@@ -458,6 +551,13 @@ export default function PdfPreviewModal({
             const headBuf = await blob.slice(0, 16).arrayBuffer();
             const headStr = new TextDecoder().decode(headBuf);
             if (!headStr.includes('%PDF-')) continue;
+          }
+          if (expectedCategory === 'text') {
+            const headBuf = await blob.slice(0, 512).arrayBuffer();
+            const headStr = new TextDecoder().decode(headBuf).trim().toLowerCase();
+            if (headStr.startsWith('<!doctype html') || headStr.startsWith('<html')) {
+              continue;
+            }
           }
           return {
             blob,
@@ -575,7 +675,7 @@ export default function PdfPreviewModal({
         }
 
         // Inside Android App: download HTML directly from Google Drive via native bridge (zero Vercel traffic)
-        if (isApp && bridge?.fetchDirectDriveBase64) {
+        if (isApp) {
           const direct = await fetchViaAndroidDirectDrive(rawUrl);
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
@@ -591,7 +691,7 @@ export default function PdfPreviewModal({
               return;
             }
           }
-        } else if (!isApp) {
+        } else {
           const direct = await fetchViaBrowserDirectDrive(rawUrl, 'html');
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
@@ -607,6 +707,110 @@ export default function PdfPreviewModal({
               return;
             }
           }
+        }
+      })();
+
+      return cleanupEffect;
+    }
+
+    if (fileCategory === 'text' || isCsvDoc) {
+      setUseWebPdfFallback(true);
+      const embedCheck = normalizeTrustedEmbedUrl(
+        getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory) || rawUrl,
+        TRUSTED_DOCUMENT_EMBED_HOSTS
+      );
+      setIsIframeLoading(Boolean(rawUrl || embedCheck));
+
+      (async () => {
+        const cached = await getOfflineFileBlob(doc.id);
+        if (cancelled) return;
+        if (cached) {
+          const text = await cached.blob.text().catch(() => null);
+          if (cancelled) return;
+          if (text !== null) {
+            markDocAsCachedOffline(doc.id);
+            setIsHtmlOfflineCached(true);
+            setTextContent(text);
+            setIsIframeLoading(false);
+            onWebLoadedRef.current?.(doc.id, true);
+            return;
+          }
+        }
+        if (!rawUrl) {
+          setIsIframeLoading(false);
+          return;
+        }
+        if (offlineNow) {
+          setIsIframeLoading(false);
+          setPreviewError(
+            `This ${isCsvDoc ? 'spreadsheet' : 'text file'} is not saved in your offline cache yet. Please connect once to open and cache it.`
+          );
+          return;
+        }
+
+        const expectedMime = isCsvDoc ? 'text/csv' : 'text/plain';
+        const direct = isApp
+          ? await fetchViaAndroidDirectDrive(rawUrl)
+          : await fetchViaBrowserDirectDrive(rawUrl, 'text');
+        if (direct && !cancelled) {
+          const decodedText = await direct.blob.text().catch(() => null);
+          const trimmedLower = (decodedText || '').trimStart().slice(0, 128).toLowerCase();
+          const looksLikeHtmlInterstitial =
+            trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html');
+          if (decodedText !== null && !looksLikeHtmlInterstitial) {
+            const saved = await saveOfflineFileBlob(doc.id, direct.blob, expectedMime, doc.title);
+            if (saved && !cancelled) {
+              markDocAsCachedOffline(doc.id);
+            }
+            setIsHtmlOfflineCached(Boolean(saved));
+            setTextContent(decodedText);
+            setIsIframeLoading(false);
+            onWebLoadedRef.current?.(doc.id, Boolean(saved));
+            return;
+          }
+        }
+
+        if (!embedCheck && !cancelled) {
+          setIsIframeLoading(false);
+          setPreviewError(
+            'Inline preview is restricted for this external URL. Use Download or Open externally.'
+          );
+        }
+      })();
+
+      return cleanupEffect;
+    }
+
+    if (fileCategory === 'pptx' || fileCategory === 'excel') {
+      setUseWebPdfFallback(true);
+      const officeEmbedCheck = normalizeTrustedEmbedUrl(
+        getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory),
+        TRUSTED_DOCUMENT_EMBED_HOSTS
+      );
+      setIsIframeLoading(Boolean(!offlineNow && officeEmbedCheck));
+
+      (async () => {
+        const cached = await getOfflineFileBlob(doc.id);
+        if (cancelled) return;
+        const hasOfflineCopy = Boolean(cached);
+        if (cached) {
+          markDocAsCachedOffline(doc.id);
+          onWebLoadedRef.current?.(doc.id, true);
+        }
+        if (offlineNow) {
+          setIsIframeLoading(false);
+          setPreviewError(
+            hasOfflineCopy
+              ? 'Saved offline on your device. Tap Download / Save File below to open it with your installed app (PowerPoint, Excel, WPS, or Google Slides/Sheets).'
+              : 'You are currently offline. Please connect to the internet to preview this presentation or spreadsheet.'
+          );
+          return;
+        }
+        if (!officeEmbedCheck && rawUrl) {
+          setIsIframeLoading(false);
+          setPreviewError(
+            'Inline preview is unavailable for this external URL. Use Download or Open externally.'
+          );
         }
       })();
 
@@ -818,19 +1022,43 @@ export default function PdfPreviewModal({
       cleanupEffect();
       cleanupNativeListeners?.();
     };
-  }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId]);
+  }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId, isCsvDoc]);
 
   if (!doc) return null;
 
-  const safeEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path);
+  const safeEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory);
   const isLecturePreview =
     doc.type === 'Lectures' || Boolean(extractYouTubeVideoId(doc.file_url || doc.file_path || rawSourceUrl));
   const trustedIframeAllowlist = isLecturePreview ? TRUSTED_LECTURE_EMBED_HOSTS : TRUSTED_DOCUMENT_EMBED_HOSTS;
   const trustedHtmlEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl || rawSourceUrl, trustedIframeAllowlist);
   const trustedFallbackEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl, trustedIframeAllowlist);
-  const hasPdfSource = Boolean(safeEmbedUrl || rawSourceUrl || offlineBlobUrl || htmlContent !== null);
+  const hasPdfSource = Boolean(
+    safeEmbedUrl || rawSourceUrl || offlineBlobUrl || htmlContent !== null || textContent !== null
+  );
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
   const isLabManual = doc.type === 'Lab Manual';
+  const categoryBadgeLabel =
+    fileCategory === 'pptx'
+      ? docExtension === 'ppt'
+        ? 'PPT'
+        : 'PPTX'
+      : fileCategory === 'excel'
+      ? docExtension === 'csv'
+        ? 'CSV'
+        : docExtension === 'xls'
+        ? 'XLS'
+        : 'XLSX'
+      : fileCategory === 'text'
+      ? 'TXT'
+      : fileCategory.toUpperCase();
+  const categoryBadgeClass =
+    fileCategory === 'pptx'
+      ? 'bg-orange-100 text-orange-800'
+      : fileCategory === 'excel'
+      ? 'bg-emerald-100 text-emerald-800'
+      : fileCategory === 'text'
+      ? 'bg-sky-100 text-sky-800'
+      : 'bg-indigo-100 text-indigo-700';
   const currentImageSrc = offlineBlobUrl || imageCandidates[imageFallbackStep] || '';
   const usingDriveIframeFallbackForImage =
     !offlineBlobUrl && fileCategory === 'image' && imageFallbackStep >= imageCandidates.length && Boolean(driveFileId && trustedFallbackEmbedUrl);
@@ -847,7 +1075,7 @@ export default function PdfPreviewModal({
   return (
     <div
       className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-5 md:p-8 animate-in fade-in duration-200 overflow-hidden ${
-        fileCategory === 'html' ? '' : 'select-none'
+        fileCategory === 'html' || fileCategory === 'text' || isCsvDoc ? '' : 'select-none'
       }`}
     >
       {/* Framed Container: Continuous Solid 4-Sided Neutral Slate Border */}
@@ -868,8 +1096,8 @@ export default function PdfPreviewModal({
                 {doc.type}
               </span>
               {fileCategory !== 'pdf' && (
-                <span className="text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 bg-indigo-100 text-indigo-700 uppercase">
-                  {fileCategory}
+                <span className={`text-[9px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 uppercase ${categoryBadgeClass}`}>
+                  {categoryBadgeLabel}
                 </span>
               )}
               <span className="text-[10px] sm:text-xs font-medium text-slate-500 truncate">
@@ -922,6 +1150,18 @@ export default function PdfPreviewModal({
                 </button>
               </div>
             )}
+            {rawSourceUrl &&
+              (fileCategory === 'pptx' || fileCategory === 'excel' || fileCategory === 'text') && (
+                <button
+                  type="button"
+                  onClick={() => openSafeExternalUrl(rawSourceUrl)}
+                  className="inline-flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                  title="Open in Drive / External App"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Open</span>
+                </button>
+              )}
             {hasPdfSource && onDownload && (
               <button
                 type="button"
@@ -983,6 +1223,12 @@ export default function PdfPreviewModal({
                         ? 'Loading Image Preview...'
                         : fileCategory === 'html'
                         ? 'Loading HTML Preview...'
+                        : fileCategory === 'pptx'
+                        ? 'Loading Presentation Preview...'
+                        : fileCategory === 'excel'
+                        ? 'Loading Spreadsheet Preview...'
+                        : fileCategory === 'text'
+                        ? 'Loading Text Document...'
                         : isCached
                         ? 'Opening Cached PDF...'
                         : nativePdfProgress > 0
@@ -1009,16 +1255,28 @@ export default function PdfPreviewModal({
                     </h4>
                     <p className="text-xs text-slate-500 leading-relaxed">{previewError}</p>
                   </div>
-                  {onDownload && (
-                    <button
-                      type="button"
-                      onClick={onDownload}
-                      className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Download File Instead</span>
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    {onDownload && (
+                      <button
+                        type="button"
+                        onClick={onDownload}
+                        className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download File Instead</span>
+                      </button>
+                    )}
+                    {rawSourceUrl && (
+                      <button
+                        type="button"
+                        onClick={() => openSafeExternalUrl(rawSourceUrl)}
+                        className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open in External App</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : fileCategory === 'image' ? (
                 <>
@@ -1103,6 +1361,92 @@ export default function PdfPreviewModal({
                     />
                   )}
                 </>
+              ) : isCsvDoc && parsedCsv !== null ? (
+                <div className="flex-1 w-full h-full flex flex-col bg-white min-h-0">
+                  <div className="px-4 py-2 bg-emerald-50/70 border-b border-emerald-100 flex items-center justify-between text-[11px] font-semibold text-emerald-800 shrink-0">
+                    <span>
+                      CSV Spreadsheet • {parsedCsv.rows.length} rows
+                      {parsedCsv.truncated ? ' (first 1,500 rows shown; Download for full sheet)' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (textContent === null) return;
+                        navigator.clipboard?.writeText(textContent).then(() => {
+                          setTextCopied(true);
+                          setTimeout(() => setTextCopied(false), 1800);
+                        }).catch(() => {});
+                      }}
+                      className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-emerald-700 hover:bg-emerald-100/60 cursor-pointer"
+                    >
+                      {textCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{textCopied ? 'Copied' : 'Copy CSV'}</span>
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-auto [-webkit-overflow-scrolling:touch]">
+                    <table className="min-w-full border-collapse text-xs text-slate-800">
+                      <thead className="sticky top-0 bg-slate-100 z-10 shadow-[0_1px_0_0_#e2e8f0]">
+                        {parsedCsv.rows[0] && (
+                          <tr>
+                            <th className="px-2.5 py-2 text-left text-[10px] font-bold text-slate-400 border-r border-slate-200 bg-slate-100 w-10">
+                              #
+                            </th>
+                            {parsedCsv.rows[0].map((cell, ci) => (
+                              <th
+                                key={ci}
+                                className="px-3 py-2 text-left font-bold text-slate-700 border-r border-slate-200 whitespace-nowrap"
+                              >
+                                {cell || `Col ${ci + 1}`}
+                              </th>
+                            ))}
+                          </tr>
+                        )}
+                      </thead>
+                      <tbody>
+                        {parsedCsv.rows.slice(1).map((row, ri) => (
+                          <tr key={ri} className={ri % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'}>
+                            <td className="px-2.5 py-1.5 text-[10px] font-medium text-slate-400 border-t border-r border-slate-100 tabular-nums">
+                              {ri + 2}
+                            </td>
+                            {(parsedCsv.rows[0] || row).map((_, ci) => (
+                              <td
+                                key={ci}
+                                className="px-3 py-1.5 border-t border-r border-slate-100 whitespace-nowrap max-w-[280px] truncate"
+                                title={row[ci] || ''}
+                              >
+                                {row[ci] ?? ''}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ) : fileCategory === 'text' && textContent !== null ? (
+                <div className="flex-1 w-full h-full flex flex-col bg-white min-h-0">
+                  <div className="px-4 py-2 bg-sky-50/70 border-b border-sky-100 flex items-center justify-between text-[11px] font-semibold text-sky-800 shrink-0">
+                    <span>Plain Text Viewer • {textContent.split(/\r?\n/).length} lines</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(textContent).then(() => {
+                          setTextCopied(true);
+                          setTimeout(() => setTextCopied(false), 1800);
+                        }).catch(() => {});
+                      }}
+                      className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-white border border-sky-200 text-sky-700 hover:bg-sky-100/60 cursor-pointer"
+                    >
+                      {textCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{textCopied ? 'Copied' : 'Copy Text'}</span>
+                    </button>
+                  </div>
+                  <div className="flex-1 overflow-auto [-webkit-overflow-scrolling:touch] p-4 sm:p-6 bg-white">
+                    <pre className="text-xs sm:text-sm font-mono text-slate-800 whitespace-pre-wrap break-words leading-relaxed select-text">
+                      {textContent}
+                    </pre>
+                  </div>
+                </div>
               ) : fileCategory === 'html' ? (
                 <div className="flex-1 w-full h-full flex flex-col bg-white">
                   {htmlContent !== null ? (
@@ -1171,6 +1515,8 @@ export default function PdfPreviewModal({
                         sandbox={
                           isLecturePreview
                             ? 'allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox'
+                            : fileCategory === 'pptx' || fileCategory === 'excel'
+                            ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms'
                             : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'
                         }
                         allow={

@@ -891,6 +891,18 @@ public class MainActivity extends AppCompatActivity {
                     mimes.add("image/gif");
                 } else if (".html".equals(t) || ".htm".equals(t)) {
                     mimes.add("text/html");
+                } else if (".pptx".equals(t)) {
+                    mimes.add("application/vnd.openxmlformats-officedocument.presentationml.presentation");
+                } else if (".ppt".equals(t)) {
+                    mimes.add("application/vnd.ms-powerpoint");
+                } else if (".xlsx".equals(t)) {
+                    mimes.add("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+                } else if (".xls".equals(t)) {
+                    mimes.add("application/vnd.ms-excel");
+                } else if (".csv".equals(t)) {
+                    mimes.add("text/csv");
+                } else if (".txt".equals(t)) {
+                    mimes.add("text/plain");
                 }
             }
         }
@@ -1163,6 +1175,12 @@ public class MainActivity extends AppCompatActivity {
         if (lower.endsWith(".webp")) return "image/webp";
         if (lower.endsWith(".gif")) return "image/gif";
         if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+        if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+        if (lower.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
+        if (lower.endsWith(".csv")) return "text/csv";
+        if (lower.endsWith(".txt")) return "text/plain";
         if (lower.endsWith(".pdf")) return "application/pdf";
         if (fallbackMime != null
                 && !fallbackMime.isEmpty()

@@ -37,13 +37,19 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <head>
         <link rel="icon" href="/favicon.ico?v=4" sizes="any" />
         <link rel="icon" href="/icon.png?v=4" type="image/png" />
         <link rel="apple-touch-icon" href="/icon.png?v=4" />
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              "(function(){try{var t=localStorage.getItem('notebase_theme');if(t==='dark'){var r=document.documentElement;r.classList.add('dark');r.setAttribute('data-theme','dark');r.style.colorScheme='dark';}}catch(e){}})();",
+          }}
+        />
       </head>
-      <body className="min-h-screen bg-slate-50 text-slate-800 antialiased selection:bg-slate-200">
+      <body className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-800 dark:text-slate-100 antialiased selection:bg-slate-200 dark:selection:bg-indigo-900">
         <ServiceWorkerRegistrar />
         {children}
       </body>

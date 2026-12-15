@@ -1,0 +1,88 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+
+export type NoteBaseTheme = 'light' | 'dark';
+
+export const THEME_STORAGE_KEY = 'notebase_theme';
+const THEME_EVENT_NAME = 'notebase-theme-changed';
+
+export function getStoredTheme(): NoteBaseTheme {
+  if (typeof window === 'undefined') return 'light';
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+export function applyNoteBaseTheme(theme: NoteBaseTheme): NoteBaseTheme {
+  if (typeof document === 'undefined') return theme;
+  const isDark = theme === 'dark';
+  const root = document.documentElement;
+  root.classList.toggle('dark', isDark);
+  root.setAttribute('data-theme', theme);
+  root.style.colorScheme = theme;
+
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute('content', isDark ? '#090d16' : '#ffffff');
+  }
+
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {}
+
+  try {
+    window.dispatchEvent(new CustomEvent<NoteBaseTheme>(THEME_EVENT_NAME, { detail: theme }));
+  } catch {}
+
+  return theme;
+}
+
+export function toggleNoteBaseTheme(): NoteBaseTheme {
+  const next: NoteBaseTheme =
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'light'
+      : 'dark';
+  return applyNoteBaseTheme(next);
+}
+
+export function useNoteBaseTheme(): {
+  theme: NoteBaseTheme;
+  isDark: boolean;
+  toggleTheme: () => NoteBaseTheme;
+} {
+  const [theme, setTheme] = useState<NoteBaseTheme>('light');
+
+  useEffect(() => {
+    const initial = getStoredTheme();
+    applyNoteBaseTheme(initial);
+    setTheme(initial);
+
+    const onThemeChange = (e: Event) => {
+      const detail = (e as CustomEvent<NoteBaseTheme>).detail;
+      setTheme(detail === 'dark' ? 'dark' : 'light');
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_STORAGE_KEY) {
+        const synced = e.newValue === 'dark' ? 'dark' : 'light';
+        applyNoteBaseTheme(synced);
+        setTheme(synced);
+      }
+    };
+
+    window.addEventListener(THEME_EVENT_NAME, onThemeChange);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(THEME_EVENT_NAME, onThemeChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  return {
+    theme,
+    isDark: theme === 'dark',
+    toggleTheme: toggleNoteBaseTheme,
+  };
+}

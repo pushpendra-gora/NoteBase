@@ -108,6 +108,7 @@ import {
 import {
   ALLOWED_FILE_INPUT_ACCEPT,
   detectPreviewFileCategory,
+  getDocumentBadgeLabel,
   getFileExtension,
   isPdfFile,
   resolveDocumentFilename,
@@ -121,6 +122,7 @@ import PdfPreviewModal from '../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
 import AdminIssuesPanel from '../../components/AdminIssuesPanel';
+import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
 
 interface AdminMaterial {
   id: string;
@@ -2259,7 +2261,10 @@ export default function AdminPage() {
     if (!file) return;
     const validation = await validateUploadFileClient(file);
     if (!validation.valid) {
-      showToast(validation.error || 'Only valid PDF, Image, or HTML files (up to 500 MB) are allowed.', 'error');
+      showToast(
+        validation.error || 'Only valid PDF, Image, HTML, PPTX/PPT, Excel, or TXT files (up to 500 MB) are allowed.',
+        'error'
+      );
       e.target.value = '';
       setSelectedUploadFile(null);
       setUploadDisplayTitle('');
@@ -3317,20 +3322,6 @@ export default function AdminPage() {
     });
   };
 
-  const handleAdminHomeLinkClick = (e: React.MouseEvent) => {
-    skipNextOverlayHistoryBackRef.current = true;
-    setIsMobileSidebarOpen(false);
-    setShowProfileMenu(false);
-    if (
-      typeof window !== 'undefined' &&
-      hasPushedAdminOverlayRef.current &&
-      window.history.state?.modal === 'admin-overlay'
-    ) {
-      e.preventDefault();
-      popAdminOverlayBeforeLeave().then(() => router.push('/'));
-    }
-  };
-
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (anyAdminOverlayOpen && !hasPushedAdminOverlayRef.current) {
@@ -3466,18 +3457,20 @@ export default function AdminPage() {
           {/* Top-Right 3-Dot Menu */}
           <PortalAboutMenu />
 
-          {/* Brand Header */}
+          {/* Brand Header (Click logo to toggle Dark / Light mode) */}
           <div className="text-center space-y-2">
-            <div className="w-16 h-16 flex items-center justify-center mx-auto">
-              <img 
-                src="/logo.png?v=4" 
-                alt="NoteBase Logo" 
-                className="w-full h-full object-contain"
-              />
-            </div>
-            <h1 className="text-2xl font-black text-[#111827] tracking-tight">
-              Note<span className="text-[#111827]">Base</span>
-            </h1>
+            <NoteBaseLogoToggle className="inline-flex flex-col items-center group px-3 py-1">
+              <div className="w-16 h-16 flex items-center justify-center mx-auto transition-transform group-hover:scale-105">
+                <img 
+                  src="/logo.png?v=4" 
+                  alt="NoteBase Logo" 
+                  className="w-full h-full object-contain"
+                />
+              </div>
+              <h1 className="text-2xl font-black text-[#111827] tracking-tight mt-1">
+                Note<span className="text-[#111827]">Base</span>
+              </h1>
+            </NoteBaseLogoToggle>
             <p className="text-xs sm:text-sm text-slate-500 font-medium">
               Administrator Management Sign In
             </p>
@@ -3569,16 +3562,12 @@ export default function AdminPage() {
       
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
-        <Link
-          href="/"
-          onClick={handleAdminHomeLinkClick}
-          className="flex items-center space-x-2.5"
-        >
-          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+        <NoteBaseLogoToggle className="flex items-center space-x-2.5 group px-1 py-0.5">
+          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
           <span className="text-lg font-black text-[#111827] tracking-tight">
             Note<span className="text-[#111827]">Base</span>
           </span>
-        </Link>
+        </NoteBaseLogoToggle>
         <div className="flex items-center space-x-2">
           <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
             {activeNav}
@@ -3612,11 +3601,7 @@ export default function AdminPage() {
         {/* Top: Brand Logo + Mobile Minimize Button */}
         <div className="space-y-6">
           <div className="flex items-center justify-between px-2">
-            <Link
-              href="/"
-              onClick={handleAdminHomeLinkClick}
-              className="flex items-center space-x-3 group"
-            >
+            <NoteBaseLogoToggle className="flex items-center space-x-3 group px-1 py-0.5">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
                   src="/logo.png?v=4" 
@@ -3627,7 +3612,7 @@ export default function AdminPage() {
               <span className="text-xl font-black text-[#111827] tracking-tight">
                 Note<span className="text-[#111827]">Base</span>
               </span>
-            </Link>
+            </NoteBaseLogoToggle>
             <button
               type="button"
               onClick={() => setIsMobileSidebarOpen(false)}
@@ -4684,9 +4669,17 @@ export default function AdminPage() {
                         ? 'bg-emerald-50 text-emerald-600 border-emerald-100'
                         : fileCat === 'html'
                         ? 'bg-indigo-50 text-indigo-600 border-indigo-100'
+                        : fileCat === 'pptx'
+                        ? 'bg-orange-50 text-orange-600 border-orange-100'
+                        : fileCat === 'excel'
+                        ? 'bg-teal-50 text-teal-600 border-teal-100'
+                        : fileCat === 'text'
+                        ? 'bg-sky-50 text-sky-600 border-sky-100'
                         : 'bg-red-50 text-red-600 border-red-100';
                     const badgeLabel =
-                      fileCat === 'lecture' ? 'VID' : fileCat === 'image' ? 'IMG' : fileCat === 'html' ? 'HTML' : 'PDF';
+                      fileCat === 'lecture'
+                        ? 'VID'
+                        : getDocumentBadgeLabel(m.fileName, m.file_url, m.file_path);
                     return (
                       <tr 
                         key={m.id} 
@@ -5255,7 +5248,7 @@ export default function AdminPage() {
               ) : (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    File Attachment (PDF, Image, or HTML) <span className="text-red-500">*</span>
+                    File Attachment (PDF, Image, HTML, PPTX, Excel, or TXT) <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="file"
@@ -5289,7 +5282,7 @@ export default function AdminPage() {
                           Click to Browse File from Computer
                         </p>
                         <p className="text-[11px] text-slate-400">
-                          Accepts PDF, Image (.png, .jpg, .webp, .gif), or HTML (.html, .htm) up to 500 MB (uploads directly to Google Drive)
+                          Accepts PDF, Image, HTML, PPTX/PPT, Excel (.xlsx, .xls, .csv), or TXT up to 500 MB (uploads directly to Google Drive)
                         </p>
                       </div>
                     )}
@@ -7517,15 +7510,21 @@ create policy "Allow all for coordinator_messages" on public.coordinator_message
                   ? 'bg-emerald-50 text-emerald-600 border-emerald-100'
                   : editCat === 'html'
                   ? 'bg-indigo-50 text-indigo-600 border-indigo-100'
+                  : editCat === 'pptx'
+                  ? 'bg-orange-50 text-orange-600 border-orange-100'
+                  : editCat === 'excel'
+                  ? 'bg-teal-50 text-teal-600 border-teal-100'
+                  : editCat === 'text'
+                  ? 'bg-sky-50 text-sky-600 border-sky-100'
                   : 'bg-red-50 text-red-600 border-red-100';
               const editBadgeLabel =
                 editCat === 'lecture'
                   ? 'VID'
-                  : editCat === 'image'
-                  ? 'IMG'
-                  : editCat === 'html'
-                  ? 'HTML'
-                  : 'PDF';
+                  : getDocumentBadgeLabel(
+                      editingMaterial.fileName,
+                      editingMaterial.file_url,
+                      editingMaterial.file_path
+                    );
               return (
                 <div className="p-3 rounded-2xl bg-slate-50 border border-slate-100/90 flex items-center justify-between">
                   <div className="flex items-center space-x-2.5">

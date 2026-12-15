@@ -132,7 +132,12 @@ export async function POST(req: NextRequest) {
       const metaCheck = validateFileMetadataOnly(cleanName, rawMime, sizeBytes);
       if (!metaCheck.valid) {
         return NextResponse.json(
-          { success: false, error: metaCheck.error || 'Only PDF, Image, and HTML files up to 500 MB are allowed.' },
+          {
+            success: false,
+            error:
+              metaCheck.error ||
+              'Only PDF, Image, HTML, PowerPoint, Excel, and TXT files up to 500 MB are allowed.',
+          },
           { status: Number.isFinite(sizeBytes) && sizeBytes > MAX_UPLOAD_BYTES ? 413 : 400 }
         );
       }

@@ -1,10 +1,10 @@
 export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
 export const MAX_HTML_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB max for HTML study notes
 
-export type AllowedFileCategory = 'pdf' | 'image' | 'html';
+export type AllowedFileCategory = 'pdf' | 'image' | 'html' | 'pptx' | 'excel' | 'text';
 
 export const ALLOWED_FILE_INPUT_ACCEPT =
-  '.pdf,.png,.jpg,.jpeg,.webp,.gif,.html,.htm,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/html';
+  '.pdf,.png,.jpg,.jpeg,.webp,.gif,.html,.htm,.pptx,.ppt,.xlsx,.xls,.csv,.txt,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/html,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/plain';
 
 const ALLOWED_EXTENSIONS = new Set([
   'pdf',
@@ -15,6 +15,12 @@ const ALLOWED_EXTENSIONS = new Set([
   'gif',
   'html',
   'htm',
+  'pptx',
+  'ppt',
+  'xlsx',
+  'xls',
+  'csv',
+  'txt',
 ]);
 
 const EXTENSION_MIME_MAP: Record<string, { category: AllowedFileCategory; defaultMime: string; allowedMimes: string[] }> = {
@@ -57,6 +63,61 @@ const EXTENSION_MIME_MAP: Record<string, { category: AllowedFileCategory; defaul
     category: 'html',
     defaultMime: 'text/html',
     allowedMimes: ['text/html', 'application/xhtml+xml', ''],
+  },
+  pptx: {
+    category: 'pptx',
+    defaultMime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    allowedMimes: [
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      'application/vnd.ms-powerpoint',
+      'application/zip',
+      'application/x-zip-compressed',
+      '',
+    ],
+  },
+  ppt: {
+    category: 'pptx',
+    defaultMime: 'application/vnd.ms-powerpoint',
+    allowedMimes: [
+      'application/vnd.ms-powerpoint',
+      'application/powerpoint',
+      'application/mspowerpoint',
+      'application/x-mspowerpoint',
+      '',
+    ],
+  },
+  xlsx: {
+    category: 'excel',
+    defaultMime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    allowedMimes: [
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'application/vnd.ms-excel',
+      'application/zip',
+      'application/x-zip-compressed',
+      '',
+    ],
+  },
+  xls: {
+    category: 'excel',
+    defaultMime: 'application/vnd.ms-excel',
+    allowedMimes: [
+      'application/vnd.ms-excel',
+      'application/msexcel',
+      'application/x-msexcel',
+      'application/x-ms-excel',
+      'application/xls',
+      '',
+    ],
+  },
+  csv: {
+    category: 'excel',
+    defaultMime: 'text/csv',
+    allowedMimes: ['text/csv', 'application/csv', 'text/x-csv', 'application/vnd.ms-excel', 'text/plain', ''],
+  },
+  txt: {
+    category: 'text',
+    defaultMime: 'text/plain',
+    allowedMimes: ['text/plain', ''],
   },
 };
 
@@ -127,6 +188,24 @@ export function detectPreviewFileCategory(
   return 'pdf';
 }
 
+export function getDocumentBadgeLabel(
+  title?: string,
+  fileUrl?: string,
+  filePath?: string
+): string {
+  for (const raw of [title, fileUrl, filePath]) {
+    if (!raw) continue;
+    const ext = getFileExtension(raw.split('#')[0].split('?')[0]);
+    if (ext && EXTENSION_MIME_MAP[ext]) {
+      const cat = EXTENSION_MIME_MAP[ext].category;
+      if (cat === 'image') return 'IMG';
+      if (cat === 'html') return 'HTML';
+      return ext.toUpperCase();
+    }
+  }
+  return 'PDF';
+}
+
 export function validateFileMetadataOnly(
   fileName: string,
   mimeType?: string,
@@ -162,7 +241,7 @@ export function validateFileMetadataOnly(
     return {
       valid: false,
       error:
-        'Invalid file type! Only PDF (.pdf), Image (.png, .jpg, .jpeg, .webp, .gif), and HTML (.html, .htm) files are allowed.',
+        'Invalid file type! Only PDF (.pdf), Image (.png, .jpg, .jpeg, .webp, .gif), HTML (.html, .htm), PowerPoint (.pptx, .ppt), Excel (.xlsx, .xls, .csv), and Text (.txt) files are allowed.',
     };
   }
 
@@ -176,7 +255,7 @@ export function validateFileMetadataOnly(
   if (!isGenericBinaryMime && !rule.allowedMimes.includes(normalizedMime)) {
     return {
       valid: false,
-      error: `File MIME type (${normalizedMime}) does not match .${ext}. Only genuine PDF, Image, or HTML files are allowed.`,
+      error: `File MIME type (${normalizedMime}) does not match .${ext}. Only verified PDF, Image, HTML, PPTX, Excel, or TXT files are allowed.`,
     };
   }
 
@@ -351,9 +430,59 @@ export function inspectFileSignatureAndContent(
     return metaCheck;
   }
 
+  if (ext === 'pptx' || ext === 'xlsx') {
+    const isZipContainer = startsWithBytes(headBytes, [0x50, 0x4b, 0x03, 0x04]);
+    if (!isZipContainer) {
+      return {
+        valid: false,
+        error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid Office Open XML package header.`,
+      };
+    }
+    return metaCheck;
+  }
+
+  if (ext === 'ppt' || ext === 'xls') {
+    const isOle2 = startsWithBytes(headBytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+    const isSpreadsheetXml =
+      ext === 'xls' &&
+      !looksLikeBinaryExecutableOrArchive(headBytes) &&
+      headerAsciiPreview.trimStart().startsWith('<?xml') &&
+      (headerAsciiPreview.includes('<workbook') || headerAsciiPreview.includes('spreadsheet'));
+    const hasBinaryNul = headBytes.some((b) => b === 0x00);
+    if (!isOle2 && !(isSpreadsheetXml && !hasBinaryNul)) {
+      return {
+        valid: false,
+        error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid Microsoft Office binary header.`,
+      };
+    }
+    return metaCheck;
+  }
+
+  if (ext === 'txt' || ext === 'csv') {
+    if (looksLikeBinaryExecutableOrArchive(headBytes) || startsWithAscii(headBytes, '%PDF-')) {
+      return {
+        valid: false,
+        error: `Invalid .${ext.toUpperCase()} file rejected: binary/archive content disguised as ${ext.toUpperCase()}.`,
+      };
+    }
+    const hasUtf16Bom =
+      startsWithBytes(headBytes, [0xff, 0xfe]) || startsWithBytes(headBytes, [0xfe, 0xff]);
+    if (!hasUtf16Bom) {
+      for (let i = 0; i < headBytes.length; i++) {
+        if (headBytes[i] === 0x00) {
+          return {
+            valid: false,
+            error: `Invalid .${ext.toUpperCase()} file rejected: contains binary NUL bytes.`,
+          };
+        }
+      }
+    }
+    return metaCheck;
+  }
+
   return {
     valid: false,
-    error: 'Unsupported file type. Only PDF, Image, and HTML files are allowed.',
+    error: 'Unsupported file type. Only PDF, Image, HTML, PPTX/PPT, Excel (.xlsx/.xls/.csv), and TXT files are allowed.',
   };
 }
 

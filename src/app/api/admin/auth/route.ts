@@ -22,6 +22,7 @@ import {
   verifyDummyPasswordAsync,
   verifyPasswordAsync,
 } from '@/lib/serverAuth';
+import { notifyAdminLoginAttempt } from '@/lib/telegramAlert';
 
 export const dynamic = 'force-dynamic';
 
@@ -139,6 +140,12 @@ export async function POST(req: NextRequest) {
     // 1. ACTION: LOGIN
     if (action === 'login') {
       if (!isSafeCredentialInput(id, 64) || !isSafeCredentialInput(password, 128)) {
+        await notifyAdminLoginAttempt(req, {
+          success: false,
+          adminId: typeof id === 'string' ? id : '',
+          outcome: 'invalid_input',
+          detail: 'Invalid Admin ID or Password format.',
+        });
         return NextResponse.json(
           { success: false, error: 'Please enter valid Admin ID and Password.' },
           { status: 400 }
@@ -147,6 +154,12 @@ export async function POST(req: NextRequest) {
 
       const client = getSupabaseClient();
       if (!client) {
+        await notifyAdminLoginAttempt(req, {
+          success: false,
+          adminId: id.trim(),
+          outcome: 'db_uninitialized',
+          detail: 'Database service unavailable during login.',
+        });
         return NextResponse.json(
           { success: false, error: 'Database service is unavailable. Verify server environment configuration.' },
           { status: 503 }
@@ -162,6 +175,12 @@ export async function POST(req: NextRequest) {
       ]);
       if (!ipLimit.allowed || !acctLimit.allowed) {
         const retrySec = Math.max(ipLimit.retryAfterSec, acctLimit.retryAfterSec);
+        await notifyAdminLoginAttempt(req, {
+          success: false,
+          adminId: cleanId,
+          outcome: 'rate_limited',
+          detail: `Login attempt while temporarily locked (${formatRetryDuration(retrySec)} remaining).`,
+        });
         return NextResponse.json(
           {
             success: false,
@@ -173,6 +192,12 @@ export async function POST(req: NextRequest) {
 
       const { row: creds, tableHasAnyRow } = await getAdminRowFromDb(client, cleanId);
       if (!tableHasAnyRow) {
+        await notifyAdminLoginAttempt(req, {
+          success: false,
+          adminId: cleanId,
+          outcome: 'db_uninitialized',
+          detail: 'Admin account not initialized in database.',
+        });
         return NextResponse.json(
           { success: false, error: 'Admin account is not initialized in database.' },
           { status: 503 }
@@ -192,6 +217,12 @@ export async function POST(req: NextRequest) {
         ]);
         if (ipAttempt.locked || acctAttempt.locked) {
           const retryAfter = Math.max(ipAttempt.retryAfterSec, acctAttempt.retryAfterSec);
+          await notifyAdminLoginAttempt(req, {
+            success: false,
+            adminId: cleanId,
+            outcome: 'wrong_credentials_locked',
+            detail: `Invalid Admin ID/Password triggered lockout (${formatRetryDuration(retryAfter)}).`,
+          });
           return NextResponse.json(
             {
               success: false,
@@ -201,6 +232,12 @@ export async function POST(req: NextRequest) {
           );
         }
         const remaining = Math.min(ipAttempt.attemptsRemaining, acctAttempt.attemptsRemaining);
+        await notifyAdminLoginAttempt(req, {
+          success: false,
+          adminId: cleanId,
+          outcome: 'wrong_credentials',
+          detail: `Invalid Admin ID or Password (${remaining} attempt(s) remaining before lockout).`,
+        });
         return NextResponse.json(
           {
             success: false,
@@ -230,8 +267,21 @@ export async function POST(req: NextRequest) {
         .select('id');
       if (sessErr || !updatedSessRows || updatedSessRows.length === 0) {
         console.error('Admin session persistence error:', sessErr?.message || 'Admin row not found');
+        await notifyAdminLoginAttempt(req, {
+          success: false,
+          adminId: creds.id,
+          outcome: 'session_error',
+          detail: 'Credentials matched, but database session write failed.',
+        });
         return NextResponse.json({ success: false, error: 'Failed to establish session.' }, { status: 500 });
       }
+
+      await notifyAdminLoginAttempt(req, {
+        success: true,
+        adminId: creds.id,
+        outcome: 'success',
+        detail: 'Authenticated & Admin session cookie issued.',
+      });
 
       const response = NextResponse.json({
         success: true,

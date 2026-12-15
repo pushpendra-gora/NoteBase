@@ -1,7 +1,7 @@
 /**
  * Google Drive Cloud Storage Service
  * Handles direct browser-to-Google-Drive resumable uploads (up to 500 MB) without routing file binaries through Vercel.
- * Only validated PDF, Image, and HTML files are permitted.
+ * Only validated PDF, Image, HTML, PowerPoint, Excel, and TXT files are permitted.
  * NOTE: Files are stored ONLY in Google Drive; Supabase stores only table metadata & public URLs.
  */
 

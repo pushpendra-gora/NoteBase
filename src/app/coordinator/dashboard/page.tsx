@@ -96,6 +96,7 @@ import {
 import {
   ALLOWED_FILE_INPUT_ACCEPT,
   detectPreviewFileCategory,
+  getDocumentBadgeLabel,
   getFileExtension,
   isPdfFile,
   resolveDocumentFilename,
@@ -121,6 +122,7 @@ import {
 } from '../../../lib/offlineCache';
 import PdfPreviewModal from '../../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../../components/UploadProgressBar';
+import NoteBaseLogoToggle from '../../../components/NoteBaseLogoToggle';
 
 interface CoordinatorFile {
   id: string;
@@ -855,20 +857,6 @@ function DashboardContent() {
       setTimeout(done, 150);
       window.history.back();
     });
-  };
-
-  const handleCoordHomeLinkClick = (e: React.MouseEvent) => {
-    skipNextCoordHistoryBackRef.current = true;
-    setIsMobileSidebarOpen(false);
-    setShowUserMenu(false);
-    if (
-      typeof window !== 'undefined' &&
-      hasPushedCoordOverlayRef.current &&
-      window.history.state?.modal === 'coord-overlay'
-    ) {
-      e.preventDefault();
-      popCoordOverlayBeforeLeave().then(() => router.push('/'));
-    }
   };
 
   useEffect(() => {
@@ -1614,7 +1602,9 @@ function DashboardContent() {
     if (!file) return;
     const validation = await validateUploadFileClient(file);
     if (!validation.valid) {
-      showToast(`⚠️ ${validation.error || 'Only valid PDF, Image, or HTML files (up to 500 MB) are allowed.'}`);
+      showToast(
+        `⚠️ ${validation.error || 'Only valid PDF, Image, HTML, PPTX/PPT, Excel, or TXT files (up to 500 MB) are allowed.'}`
+      );
       e.target.value = '';
       setSelectedFileObj(null);
       setUploadFileName('');
@@ -1643,7 +1633,7 @@ function DashboardContent() {
       return;
     }
     if (uploadType !== 'Lectures' && !selectedFileObj) {
-      showToast('⚠️ Please attach a valid PDF, Image, or HTML file before uploading.');
+      showToast('⚠️ Please attach a valid PDF, Image, HTML, PPTX, Excel, or TXT file before uploading.');
       return;
     }
 
@@ -2520,16 +2510,12 @@ function DashboardContent() {
 
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
-        <Link
-          href="/"
-          onClick={handleCoordHomeLinkClick}
-          className="flex items-center space-x-2.5"
-        >
-          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+        <NoteBaseLogoToggle className="flex items-center space-x-2.5 group px-1 py-0.5">
+          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
           <span className="text-lg font-extrabold tracking-tight text-[#111827]">
             Note<span className="text-[#111827]">Base</span>
           </span>
-        </Link>
+        </NoteBaseLogoToggle>
         <div className="flex items-center space-x-2">
           <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-100">
             {activeNav}
@@ -2561,11 +2547,7 @@ function DashboardContent() {
         <div className="space-y-8">
           {/* Top Logo + Mobile Close Button */}
           <div className="flex items-center justify-between">
-            <Link
-              href="/"
-              onClick={handleCoordHomeLinkClick}
-              className="flex items-center space-x-3 group"
-            >
+            <NoteBaseLogoToggle className="flex items-center space-x-3 group px-1 py-0.5">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
                 <img 
                   src="/logo.png?v=4" 
@@ -2576,7 +2558,7 @@ function DashboardContent() {
               <span className="text-2xl font-extrabold tracking-tight text-[#111827]">
                 Note<span className="text-[#111827]">Base</span>
               </span>
-            </Link>
+            </NoteBaseLogoToggle>
             <button
               type="button"
               onClick={() => setIsMobileSidebarOpen(false)}
@@ -3177,7 +3159,7 @@ function DashboardContent() {
                 ) : (
                   <div className="space-y-1.5 min-w-0 w-full">
                     <label className="text-xs font-semibold text-slate-700 block">
-                      File Attachment (PDF, Image, or HTML) <span className="text-red-500">*</span>
+                      File Attachment (PDF, Image, HTML, PPTX, Excel, or TXT) <span className="text-red-500">*</span>
                     </label>
                     
                     {/* Hidden File Input */}
@@ -3205,7 +3187,7 @@ function DashboardContent() {
                       <div className="text-[11px] text-slate-400 font-medium break-words">
                         {selectedFileObj 
                           ? `${(selectedFileObj.size / (1024 * 1024)).toFixed(2)} MB • Ready for Direct Drive Upload (Max 500 MB)` 
-                          : 'Accepts PDF, Image (.png, .jpg, .webp, .gif), or HTML (.html, .htm) up to 500 MB (uploads directly to Google Drive)'}
+                          : 'Accepts PDF, Image, HTML, PPTX/PPT, Excel (.xlsx, .xls, .csv), or TXT up to 500 MB (uploads directly to Google Drive)'}
                       </div>
                     </div>
                   </div>
@@ -3430,9 +3412,14 @@ function DashboardContent() {
                         ? 'bg-emerald-50 text-emerald-600 border-emerald-100 group-hover:bg-emerald-600 group-hover:text-white'
                         : fileCat === 'html'
                         ? 'bg-indigo-50 text-indigo-600 border-indigo-100 group-hover:bg-indigo-600 group-hover:text-white'
+                        : fileCat === 'pptx'
+                        ? 'bg-orange-50 text-orange-600 border-orange-100 group-hover:bg-orange-600 group-hover:text-white'
+                        : fileCat === 'excel'
+                        ? 'bg-teal-50 text-teal-600 border-teal-100 group-hover:bg-teal-600 group-hover:text-white'
+                        : fileCat === 'text'
+                        ? 'bg-sky-50 text-sky-600 border-sky-100 group-hover:bg-sky-600 group-hover:text-white'
                         : 'bg-red-50 text-red-600 border-red-100 group-hover:bg-red-600 group-hover:text-white';
-                    const fileBadgeText =
-                      fileCat === 'image' ? 'IMG' : fileCat === 'html' ? 'HTML' : 'PDF';
+                    const fileBadgeText = getDocumentBadgeLabel(file.name, file.file_url, file.file_path);
 
                     return (
                     <div

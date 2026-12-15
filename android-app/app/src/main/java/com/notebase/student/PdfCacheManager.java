@@ -814,11 +814,12 @@ public class PdfCacheManager {
                                 || effectiveDesiredName.equalsIgnoreCase("downloadfile.bin")
                                 || effectiveDesiredName.equalsIgnoreCase("NoteBase_Document.pdf");
                         long contentLength = conn.getContentLengthLong();
+                        String fallbackMimeForFile = inferMimeFromFilename(effectiveDesiredName, mimeType);
                         String resolvedMime = (contentType != null && !contentType.trim().isEmpty())
                                 ? contentType.split(";")[0].trim()
-                                : (mimeType != null ? mimeType : "application/pdf");
-                        if ("application/octet-stream".equalsIgnoreCase(resolvedMime) && mimeType != null) {
-                            resolvedMime = mimeType;
+                                : fallbackMimeForFile;
+                        if ("application/octet-stream".equalsIgnoreCase(resolvedMime)) {
+                            resolvedMime = fallbackMimeForFile;
                         }
 
                         try (InputStream rawIn = new BufferedInputStream(conn.getInputStream())) {
@@ -879,18 +880,36 @@ public class PdfCacheManager {
                                                 || headerLower.endsWith(".jpeg")
                                                 || headerLower.endsWith(".webp")
                                                 || headerLower.endsWith(".gif")
+                                                || headerLower.endsWith(".pptx")
+                                                || headerLower.endsWith(".ppt")
+                                                || headerLower.endsWith(".xlsx")
+                                                || headerLower.endsWith(".xls")
+                                                || headerLower.endsWith(".csv")
+                                                || headerLower.endsWith(".txt")
                                 );
-                                boolean expectsImage = origMimeLower.startsWith("image/")
+                                boolean expectsStructuredOrImage = origMimeLower.startsWith("image/")
+                                        || origMimeLower.contains("presentation")
+                                        || origMimeLower.contains("powerpoint")
+                                        || origMimeLower.contains("spreadsheet")
+                                        || origMimeLower.contains("excel")
+                                        || origMimeLower.contains("csv")
+                                        || origMimeLower.equals("text/plain")
                                         || (!isPlaceholderDesiredName && (
                                                 desiredLower.endsWith(".png")
                                                 || desiredLower.endsWith(".jpg")
                                                 || desiredLower.endsWith(".jpeg")
                                                 || desiredLower.endsWith(".webp")
                                                 || desiredLower.endsWith(".gif")
+                                                || desiredLower.endsWith(".pptx")
+                                                || desiredLower.endsWith(".ppt")
+                                                || desiredLower.endsWith(".xlsx")
+                                                || desiredLower.endsWith(".xls")
+                                                || desiredLower.endsWith(".csv")
+                                                || desiredLower.endsWith(".txt")
                                         ));
                                 // Web callers default extensionless titles to .pdf / application/pdf when Drive serves HTML notes;
-                                // abort only if it's a Drive error/interstitial OR Drive's own Content-Disposition / image expectation contradicts HTML.
-                                boolean expectsNonHtml = headerExplicitNonHtml || expectsImage;
+                                // abort only if it's a Drive error/interstitial OR Drive's own Content-Disposition / non-HTML expectation contradicts HTML.
+                                boolean expectsNonHtml = headerExplicitNonHtml || expectsStructuredOrImage;
                                 if (isDriveInterstitial || expectsNonHtml) {
                                     break;
                                 }
@@ -944,7 +963,9 @@ public class PdfCacheManager {
                                     targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 5);
                                 } else if (lowerDesired.endsWith(".htm")) {
                                     targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
-                                } else if (lowerResolved.startsWith("image/") && lowerDesired.endsWith(".pdf")) {
+                                } else if (lowerDesired.endsWith(".pdf")
+                                        && !lowerResolved.contains("pdf")
+                                        && !"application/octet-stream".equals(lowerResolved)) {
                                     targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
                                 }
                             }
@@ -1139,7 +1160,13 @@ public class PdfCacheManager {
                 || lower.endsWith(".webp")
                 || lower.endsWith(".gif")
                 || lower.endsWith(".html")
-                || lower.endsWith(".htm");
+                || lower.endsWith(".htm")
+                || lower.endsWith(".pptx")
+                || lower.endsWith(".ppt")
+                || lower.endsWith(".xlsx")
+                || lower.endsWith(".xls")
+                || lower.endsWith(".csv")
+                || lower.endsWith(".txt");
         if (!hasKnownExt) {
             String ext = inferExtensionFromMime(mimeType);
             if (lower.endsWith(".bin") && name.length() > 4) {
@@ -1157,8 +1184,36 @@ public class PdfCacheManager {
         if ("image/jpeg".equals(m) || "image/jpg".equals(m)) return ".jpg";
         if ("image/webp".equals(m)) return ".webp";
         if ("image/gif".equals(m)) return ".gif";
-        if ("text/html".equals(m)) return ".html";
+        if ("text/html".equals(m) || "application/xhtml+xml".equals(m)) return ".html";
+        if ("application/vnd.openxmlformats-officedocument.presentationml.presentation".equals(m)) return ".pptx";
+        if ("application/vnd.ms-powerpoint".equals(m)) return ".ppt";
+        if ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".equals(m)) return ".xlsx";
+        if ("application/vnd.ms-excel".equals(m)) return ".xls";
+        if ("text/csv".equals(m) || "application/csv".equals(m) || "text/x-csv".equals(m)) return ".csv";
+        if ("text/plain".equals(m)) return ".txt";
         return ".pdf";
+    }
+
+    private static String inferMimeFromFilename(String filename, String explicitFallback) {
+        if (filename != null) {
+            String lower = filename.trim().toLowerCase(Locale.US);
+            if (lower.endsWith(".png")) return "image/png";
+            if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+            if (lower.endsWith(".webp")) return "image/webp";
+            if (lower.endsWith(".gif")) return "image/gif";
+            if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+            if (lower.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+            if (lower.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
+            if (lower.endsWith(".csv")) return "text/csv";
+            if (lower.endsWith(".txt")) return "text/plain";
+            if (lower.endsWith(".pdf")) return "application/pdf";
+        }
+        if (explicitFallback != null && !explicitFallback.trim().isEmpty()) {
+            return explicitFallback.split(";")[0].trim();
+        }
+        return "application/pdf";
     }
 
     /**
@@ -1259,7 +1314,17 @@ public class PdfCacheManager {
                             final String finalMime = contentType != null ? contentType.split(";")[0].trim() : "application/octet-stream";
                             String lowerMime = finalMime.toLowerCase(Locale.US);
                             String lowerRaw = rawUrl.toLowerCase(Locale.US);
-                            boolean expectsImage = lowerRaw.contains(".png") || lowerRaw.contains(".jpg") || lowerRaw.contains(".jpeg") || lowerRaw.contains(".webp") || lowerRaw.contains(".gif");
+                            boolean expectsNonHtmlAsset = lowerRaw.contains(".png")
+                                    || lowerRaw.contains(".jpg")
+                                    || lowerRaw.contains(".jpeg")
+                                    || lowerRaw.contains(".webp")
+                                    || lowerRaw.contains(".gif")
+                                    || lowerRaw.contains(".pptx")
+                                    || lowerRaw.contains(".ppt")
+                                    || lowerRaw.contains(".xlsx")
+                                    || lowerRaw.contains(".xls")
+                                    || lowerRaw.contains(".csv")
+                                    || lowerRaw.contains(".txt");
                             boolean looksLikeHtml = lowerMime.contains("html") || startsWithHtmlTag(bytes);
 
                             if (looksLikeHtml) {
@@ -1274,7 +1339,7 @@ public class PdfCacheManager {
                                     }
                                 }
                                 String lowerHtml = htmlPreview.toLowerCase(Locale.US);
-                                boolean isDriveInterstitialOrAuth = expectsImage
+                                boolean isDriveInterstitialOrAuth = expectsNonHtmlAsset
                                         || htmlPreview.contains("accounts.google.com")
                                         || htmlPreview.contains("ServiceLogin")
                                         || htmlPreview.contains("Sign in - Google Accounts")

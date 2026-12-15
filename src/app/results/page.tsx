@@ -41,7 +41,7 @@ import { BranchOption, NoteDocument, SemesterOption, YearOption, LectureItem } f
 import { isSupabaseConfigured } from '../../lib/supabase';
 import { isBranchMatch } from '../../lib/coordinatorService';
 import { fetchDocumentsFromSupabase, fetchLecturesFromSupabase, fetchSubjectsFromSupabase } from '../../lib/supabaseService';
-import { detectPreviewFileCategory, resolveDocumentFilename } from '../../lib/fileValidation';
+import { detectPreviewFileCategory, getDocumentBadgeLabel, resolveDocumentFilename } from '../../lib/fileValidation';
 import {
   getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
@@ -66,6 +66,7 @@ import {
   extractYouTubeVideoId,
 } from '../../lib/youtube';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
+import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
 
 function ResultsContent() {
   const searchParams = useSearchParams();
@@ -1711,8 +1712,8 @@ function ResultsContent() {
       return;
     }
 
-    // No fake dummy PDF generated: alert student cleanly
-    alert(`The actual PDF for "${doc.title}" has not been uploaded to Google Drive yet. Please contact your Branch Coordinator.`);
+    // No fake dummy file generated: alert student cleanly
+    alert(`The actual file for "${doc.title}" has not been uploaded to Google Drive yet. Please contact your Branch Coordinator.`);
   };
 
   if (!year || !branch || !semester || !type || !isValidType) {
@@ -1750,15 +1751,12 @@ function ResultsContent() {
         {/* Sidebar Header: Brand + Current Filter Summary */}
         <div className="p-5 pb-4 border-b border-slate-100 space-y-4 shrink-0">
           <div className="flex items-center justify-between">
-            <Link
-              href="/"
-              className="inline-flex items-center space-x-2.5 group cursor-pointer"
-            >
+            <NoteBaseLogoToggle className="inline-flex items-center space-x-2.5 group px-1 py-0.5">
               <img src="/logo.png?v=4" alt="NoteBase" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
               <span className="text-xl font-black text-[#111827] tracking-tight">
                 Note<span className="text-[#111827]">Base</span>
               </span>
-            </Link>
+            </NoteBaseLogoToggle>
             <span
               className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
                 type === 'Lectures'
@@ -1872,14 +1870,18 @@ function ResultsContent() {
         {/* Top NoteBase Branding (Mobile/App) & Desktop Context Header */}
         <div className="space-y-2.5 pt-1 px-0.5 lg:pt-0 lg:px-0">
           <div className="flex items-center justify-between lg:hidden">
-            <Link
-              href="/"
-              className="inline-flex items-center space-x-2 group cursor-pointer"
-            >
+            <NoteBaseLogoToggle className="inline-flex items-center space-x-2 group px-1 py-0.5">
               <img src="/logo.png?v=4" alt="NoteBase" className="w-7 h-7 sm:w-8 sm:h-8 object-contain transition-transform group-hover:scale-105" />
               <span className="text-xl sm:text-2xl font-black text-[#111827] tracking-tight">
                 Note<span className="text-[#111827]">Base</span>
               </span>
+            </NoteBaseLogoToggle>
+            <Link
+              href="/"
+              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl bg-white/90 hover:bg-white border border-slate-200/80 text-slate-700 hover:text-slate-900 text-[11px] font-bold shadow-xs transition-colors"
+            >
+              <ArrowLeft className="w-3 h-3" />
+              <span>Filters</span>
             </Link>
           </div>
 
@@ -2204,9 +2206,14 @@ function ResultsContent() {
                       ? 'bg-emerald-50 text-emerald-600 border-emerald-100 group-hover:bg-emerald-600 group-hover:text-white'
                       : docCategory === 'html'
                       ? 'bg-indigo-50 text-indigo-600 border-indigo-100 group-hover:bg-indigo-600 group-hover:text-white'
+                      : docCategory === 'pptx'
+                      ? 'bg-orange-50 text-orange-600 border-orange-100 group-hover:bg-orange-600 group-hover:text-white'
+                      : docCategory === 'excel'
+                      ? 'bg-teal-50 text-teal-600 border-teal-100 group-hover:bg-teal-600 group-hover:text-white'
+                      : docCategory === 'text'
+                      ? 'bg-sky-50 text-sky-600 border-sky-100 group-hover:bg-sky-600 group-hover:text-white'
                       : 'bg-red-50 text-red-600 border-red-100 group-hover:bg-red-600 group-hover:text-white';
-                  const badgeLabel =
-                    docCategory === 'image' ? 'IMG' : docCategory === 'html' ? 'HTML' : 'PDF';
+                  const badgeLabel = getDocumentBadgeLabel(doc.title, doc.file_url, doc.file_path);
 
                   return (
                   <div

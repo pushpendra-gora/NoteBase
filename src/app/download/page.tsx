@@ -4,6 +4,7 @@ import { ArrowLeft, Calendar, Download, FileArchive, ShieldCheck, Tag } from 'lu
 import { getLatestApkRelease } from '../../lib/githubRelease';
 import ShareDownloadLinkButton from '../../components/ShareDownloadLinkButton';
 import DownloadPlatformHint from '../../components/DownloadPlatformHint';
+import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
 
 export const revalidate = 120;
 
@@ -46,13 +47,13 @@ export default async function DownloadApkPage() {
 
           {/* App Icon + Name */}
           <div className="flex flex-col items-center text-center">
-            <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-[22px] bg-slate-50 border border-slate-100 shadow-[0_8px_24px_rgba(15,23,42,0.06)] p-2.5 flex items-center justify-center mb-4">
+            <NoteBaseLogoToggle className="w-20 h-20 sm:w-24 sm:h-24 rounded-[22px] bg-slate-50 border border-slate-100 shadow-[0_8px_24px_rgba(15,23,42,0.06)] p-2.5 flex items-center justify-center mb-4 hover:scale-105">
               <img
                 src="/logo.png?v=4"
                 alt={`${release.appName} App Icon`}
                 className="w-full h-full object-contain"
               />
-            </div>
+            </NoteBaseLogoToggle>
 
             <div className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200/70 text-emerald-700 text-[11px] font-semibold mb-2.5">
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
