@@ -26,7 +26,7 @@ export function applyNoteBaseTheme(theme: NoteBaseTheme): NoteBaseTheme {
 
   const themeMeta = document.querySelector('meta[name="theme-color"]');
   if (themeMeta) {
-    themeMeta.setAttribute('content', isDark ? '#090d16' : '#ffffff');
+    themeMeta.setAttribute('content', isDark ? '#000000' : '#ffffff');
   }
 
   try {

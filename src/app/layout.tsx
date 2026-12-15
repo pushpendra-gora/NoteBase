@@ -49,7 +49,7 @@ export default function RootLayout({
           }}
         />
       </head>
-      <body className="min-h-screen bg-slate-50 dark:bg-[#090d16] text-slate-800 dark:text-slate-100 antialiased selection:bg-slate-200 dark:selection:bg-indigo-900">
+      <body className="min-h-screen bg-slate-50 dark:bg-black text-slate-800 dark:text-zinc-100 antialiased selection:bg-slate-200 dark:selection:bg-zinc-800">
         <ServiceWorkerRegistrar />
         {children}
       </body>
