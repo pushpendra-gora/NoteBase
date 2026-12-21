@@ -47,6 +47,7 @@ import {
 } from '../lib/offlineCache';
 import { copyToClipboard } from '../lib/clipboard';
 import { useNoteBaseTheme } from '../lib/theme';
+import DarkPdfCanvasViewer from './DarkPdfCanvasViewer';
 
 export interface PdfPreviewDoc {
   id: string;
@@ -195,6 +196,7 @@ export default function PdfPreviewModal({
   const [offlineBlobUrl, setOfflineBlobUrl] = useState<string | null>(null);
   const { isDark } = useNoteBaseTheme();
   const [docDarkOverride, setDocDarkOverride] = useState<boolean | null>(null);
+  const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
   const [geminiNotice, setGeminiNotice] = useState<{ text: string; blocked?: boolean } | null>(null);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
@@ -427,6 +429,7 @@ export default function PdfPreviewModal({
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
     setDocDarkOverride(null);
+    setDarkPdfCanvasFallback(false);
     setGeminiNotice(null);
     setGeminiContextCopied(false);
 
@@ -1857,7 +1860,22 @@ export default function PdfPreviewModal({
                     }}
                     className="flex-1 w-full h-full flex flex-col"
                   >
-                    {!isAndroidStudentApp() && offlineBlobUrl ? (
+                    {!isAndroidStudentApp() &&
+                    offlineBlobUrl &&
+                    docDarkActive &&
+                    fileCategory === 'pdf' &&
+                    !darkPdfCanvasFallback &&
+                    docEmbedDarkFilter ? (
+                      <DarkPdfCanvasViewer
+                        blobUrl={offlineBlobUrl}
+                        darkFilter={docEmbedDarkFilter}
+                        onReady={() => {
+                          setIsIframeLoading(false);
+                          onWebLoadedRef.current?.(doc.id, true);
+                        }}
+                        onFallback={() => setDarkPdfCanvasFallback(true)}
+                      />
+                    ) : !isAndroidStudentApp() && offlineBlobUrl ? (
                       <iframe
                         src={offlineBlobUrl}
                         title={doc.title}
@@ -1871,29 +1889,41 @@ export default function PdfPreviewModal({
                         allow="fullscreen"
                       />
                     ) : trustedFallbackEmbedUrl ? (
-                      <iframe
-                        src={trustedFallbackEmbedUrl}
-                        title={doc.title}
-                        loading="eager"
-                        onLoad={() => {
-                          setIsIframeLoading(false);
-                          onWebLoadedRef.current?.(doc.id, false);
-                        }}
-                        style={docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
-                        className="w-full h-full flex-1 border-0 bg-white"
-                        sandbox={
-                          isLecturePreview
-                            ? 'allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox'
-                            : fileCategory === 'pptx' || fileCategory === 'excel'
-                            ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms'
-                            : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'
-                        }
-                        allow={
-                          isLecturePreview
-                            ? 'accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
-                            : 'fullscreen'
-                        }
-                      />
+                      <div
+                        className={`flex-1 w-full h-full flex justify-center overflow-hidden ${
+                          docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-white'
+                        }`}
+                      >
+                        <iframe
+                          src={trustedFallbackEmbedUrl}
+                          title={doc.title}
+                          loading="eager"
+                          onLoad={() => {
+                            setIsIframeLoading(false);
+                            onWebLoadedRef.current?.(doc.id, false);
+                          }}
+                          style={docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
+                          className={`h-full border-0 bg-white ${
+                            docDarkActive && !isLecturePreview && fileCategory === 'pdf'
+                              ? 'w-full max-w-[800px]'
+                              : docDarkActive && !isLecturePreview && (fileCategory === 'pptx' || fileCategory === 'excel')
+                              ? 'w-full max-w-[1060px]'
+                              : 'w-full flex-1'
+                          }`}
+                          sandbox={
+                            isLecturePreview
+                              ? 'allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox'
+                              : fileCategory === 'pptx' || fileCategory === 'excel'
+                              ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms'
+                              : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'
+                          }
+                          allow={
+                            isLecturePreview
+                              ? 'accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen'
+                              : 'fullscreen'
+                          }
+                        />
+                      </div>
                     ) : (
                       <div className="flex-1 flex items-center justify-center p-6 text-center text-sm text-slate-500">
                         Inline preview is unavailable for this URL. Use Download to open it directly.
