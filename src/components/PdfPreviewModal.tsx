@@ -194,10 +194,10 @@ export default function PdfPreviewModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [offlineBlobUrl, setOfflineBlobUrl] = useState<string | null>(null);
   const { isDark } = useNoteBaseTheme();
-  const [overrideOriginalInDark, setOverrideOriginalInDark] = useState(false);
+  const [docDarkOverride, setDocDarkOverride] = useState<boolean | null>(null);
   const [geminiNotice, setGeminiNotice] = useState<{ text: string; blocked?: boolean } | null>(null);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
-  const docDarkActive = isDark && !overrideOriginalInDark;
+  const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
 
   const fileCategory = useMemo(
     () => (doc ? detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path) : 'pdf'),
@@ -426,7 +426,7 @@ export default function PdfPreviewModal({
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
-    setOverrideOriginalInDark(false);
+    setDocDarkOverride(null);
     setGeminiNotice(null);
     setGeminiContextCopied(false);
 
@@ -1368,15 +1368,19 @@ export default function PdfPreviewModal({
                 <span>Gemini</span>
               </button>
             )}
-            {isDark && hasPdfSource && !isLecturePreview && !previewError && (
+            {hasPdfSource && !isLecturePreview && !previewError && (
               <button
                 type="button"
-                onClick={() => setOverrideOriginalInDark((prev) => !prev)}
-                className="inline-flex items-center space-x-1 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-200/80 hover:bg-slate-300 text-slate-800 text-[11px] font-semibold transition-colors cursor-pointer"
-                title={docDarkActive ? 'Switch document pages back to Original Light colors' : 'Switch document pages back to Dark Mode'}
+                onClick={() => setDocDarkOverride(!(docDarkOverride !== null ? docDarkOverride : isDark))}
+                className={`inline-flex items-center space-x-1 px-2 sm:px-2.5 py-1.5 rounded-xl text-[11px] font-semibold transition-colors cursor-pointer ${
+                  docDarkActive
+                    ? 'bg-slate-900 hover:bg-slate-800 text-white'
+                    : 'bg-slate-200/80 hover:bg-slate-300 text-slate-800'
+                }`}
+                title={docDarkActive ? 'Switch only this file back to Original White colors' : 'Switch only this file to Dark Mode'}
               >
-                {docDarkActive ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-                <span className="hidden sm:inline">{docDarkActive ? 'Dark Pages' : 'Original'}</span>
+                {docDarkActive ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{docDarkActive ? 'White' : 'Dark'}</span>
               </button>
             )}
             {fileCategory === 'image' && hasPdfSource && (
