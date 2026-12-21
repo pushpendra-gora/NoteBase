@@ -2,7 +2,6 @@
 
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import Link from 'next/link';
 import { 
   Home, 
   UploadCloud, 
@@ -11,7 +10,6 @@ import {
   HelpCircle, 
   User, 
   Key,
-  Lock,
   ChevronDown, 
   Layers, 
   Check, 
@@ -21,9 +19,6 @@ import {
   Edit3, 
   Trash2, 
   Plus, 
-  Package, 
-  FileCheck, 
-  ArrowLeft, 
   X, 
   LogOut,
   Upload,
@@ -33,15 +28,10 @@ import {
   AlertCircle,
   ExternalLink,
   Sparkles,
-  ArrowRight,
   Video,
-  Play,
   PlayCircle,
   BookOpen,
-  Database,
-  Cloud,
   RefreshCw,
-  Settings,
   Menu,
   MoreVertical,
   Send,
@@ -65,7 +55,6 @@ import {
 import { BranchOption, NoteDocument, SemesterOption, YearOption, CoordinatorIssue, CoordinatorMessage } from '../../../types';
 import { isSupabaseConfigured } from '../../../lib/supabase';
 import { 
-  insertDocumentToSupabase, 
   deleteDocumentFromSupabase, 
   fetchDocumentsFromSupabase,
   insertSubjectToSupabase,
@@ -79,8 +68,6 @@ import {
   fetchLecturesFromSupabase
 } from '../../../lib/supabaseService';
 import {
-  getStoredCoordinators,
-  saveStoredCoordinators,
   isBranchMatch,
   broadcastCombinationSync,
   subscribeCombinationSync,
@@ -88,7 +75,6 @@ import {
 } from '../../../lib/coordinatorService';
 import { 
   uploadUnifiedPdf, 
-  isGoogleDriveConfigured, 
   lastGoogleDriveError,
   deleteDocumentEverywhere,
   rollbackOrphanDriveUpload
@@ -812,9 +798,6 @@ function DashboardContent() {
     setUploadType(nextType);
   };
 
-  // Supabase Cloud State
-  const [supabaseConnected, setSupabaseConnected] = useState(false);
-
   // Handle mobile native back button / gestures to close open modals & drawer smoothly
   const hasPushedCoordOverlayRef = useRef(false);
   const skipNextCoordHistoryBackRef = useRef(false);
@@ -926,7 +909,6 @@ function DashboardContent() {
       const res = await fetch('/api/status', { cache: 'no-store' });
       const data = await res.json();
       loadedSectionsRef.current.status = true;
-      setSupabaseConnected(Boolean(data?.connected));
       if (typeof window !== 'undefined' && data?.googleDrive?.configured !== undefined) {
         localStorage.setItem(
           'notebase_gdrive_server_configured',
@@ -934,7 +916,6 @@ function DashboardContent() {
         );
       }
     } catch {
-      setSupabaseConnected(isSupabaseConfigured());
     } finally {
       inFlightSectionsRef.current.delete('status');
     }

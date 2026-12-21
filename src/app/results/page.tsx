@@ -1,31 +1,22 @@
 'use client';
 
 import React, { Suspense, useState, useMemo, useEffect, useRef } from 'react';
-import { useSearchParams, useRouter } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { 
   ArrowLeft, 
   Eye, 
   Download, 
-  Check, 
-  ShieldCheck, 
   FileText, 
   FlaskConical,
-  HelpCircle, 
   X, 
-  Calendar, 
-  Layers, 
-  GraduationCap, 
   Search,
   BookOpen,
-  Sparkles,
-  FileDown,
   Maximize2,
   ExternalLink,
   Video,
   ListVideo,
   Play,
-  PlayCircle,
   Loader2,
   Code2,
   Cpu,
@@ -74,7 +65,6 @@ import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
 
 function ResultsContent() {
   const searchParams = useSearchParams();
-  const router = useRouter();
 
   const year = searchParams.get('year') as YearOption | null;
   const branch = searchParams.get('branch') as BranchOption | null;

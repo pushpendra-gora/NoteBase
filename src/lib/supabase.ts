@@ -44,23 +44,6 @@ export function getSupabaseCredentials(_customUrl?: string, _customKey?: string)
   return { url: envUrl, key: publicKey };
 }
 
-export function saveSupabaseCredentials(_url: string, _key: string) {
-  // No-op: credentials are managed strictly via server environment variables
-}
-
-export function clearSupabaseCredentials() {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.removeItem('notehub_supabase_url');
-    localStorage.removeItem('notehub_supabase_anon_key');
-    cachedClient = null;
-    lastUsedUrl = '';
-    lastUsedKey = '';
-  } catch (err) {
-    console.error('Failed to clear legacy Supabase credentials from localStorage:', err);
-  }
-}
-
 function isAllowedSupabaseUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());
@@ -182,7 +165,7 @@ export function escapeIlikePattern(value: string): string {
  * Updates rows matching a potentially large list of IDs in fixed-size chunks
  * to avoid PostgREST URL length limits (414 URI Too Long) on `.in('id', ids)`.
  */
-export async function updateRowsByIdsChunked<T = Record<string, unknown>>(
+export async function updateRowsByIdsChunked(
   client: any,
   table: string,
   ids: string[],

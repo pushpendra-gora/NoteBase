@@ -465,7 +465,7 @@ export async function uploadPdfToGoogleDrive(
  */
 export async function uploadUnifiedPdf(
   file: File,
-  folderPath?: string,
+  _folderPath?: string,
   metadata?: {
     title?: string;
     year?: string;

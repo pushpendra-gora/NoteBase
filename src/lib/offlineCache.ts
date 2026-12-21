@@ -163,10 +163,6 @@ export async function openGeminiViaDesktopBridge(geminiUrl: string): Promise<boo
   }
 }
 
-export async function enforceIndexedDbCacheCap(_protectedDocId?: string): Promise<void> {
-  // Unlimited offline cache: retain all opened files until deleted on the server.
-}
-
 interface StoredOfflineFileRecord {
   id: string;
   blob: Blob;

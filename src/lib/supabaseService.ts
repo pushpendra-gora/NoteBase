@@ -1,4 +1,4 @@
-import { fetchAllRowsPaginated, getSupabaseClient, getSupabaseCredentials, isSupabaseConfigured } from './supabase';
+import { fetchAllRowsPaginated, getSupabaseClient } from './supabase';
 import { NoteDocument, SubjectMeta, YearOption, BranchOption, SemesterOption } from '../types';
 import { getBranchFilterAliases } from './coordinatorService';
 
@@ -7,10 +7,6 @@ function getClientApiHeaders(includeJson = false): Record<string, string> {
   if (includeJson) headers['Content-Type'] = 'application/json';
   return headers;
 }
-
-// Supabase storage bucket is disabled; all PDFs are stored exclusively in Google Drive.
-// Supabase is used strictly for PostgreSQL database metadata (tables: documents, coordinators, lectures, subjects).
-export const SUPABASE_BUCKET_NAME = '';
 
 export interface LectureRecord {
   id: string;
@@ -23,19 +19,6 @@ export interface LectureRecord {
   year?: string;
   branch?: string;
   date: string;
-}
-
-/**
- * Supabase Storage is disabled per requirement:
- * No PDFs are stored in Supabase buckets. All PDFs are uploaded exclusively to Google Drive,
- * and only their public URLs and metadata are stored in Supabase PostgreSQL tables.
- */
-export async function uploadPdfToSupabase(
-  _file: File,
-  _folderPath: string
-): Promise<{ publicUrl: string; filePath: string } | null> {
-  console.info('Supabase bucket storage is disabled. PDFs are stored exclusively in Google Drive.');
-  return null;
 }
 
 /**

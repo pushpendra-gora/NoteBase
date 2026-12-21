@@ -272,26 +272,6 @@ namespace NoteBaseDesktop
                         return;
                     }
 
-                    if (method == "POST" && path == "/open-external")
-                    {
-                        string extUrl = query.ContainsKey("url") ? query["url"] : "";
-                        if (!IsAllowedExternalOpenUrl(extUrl))
-                        {
-                            WriteJsonResponse(stream, 403, allowedOrigin, "{\"error\":\"External host not allowed\"}");
-                            return;
-                        }
-                        try
-                        {
-                            Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
-                            WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true}");
-                        }
-                        catch
-                        {
-                            WriteJsonResponse(stream, 500, allowedOrigin, "{\"error\":\"Unable to open browser\"}");
-                        }
-                        return;
-                    }
-
                     if (method == "POST" && path == "/open-gemini-split")
                     {
                         string extUrl = query.ContainsKey("url") ? query["url"] : "https://gemini.google.com/app";

@@ -1,8 +1,6 @@
 'use client';
 
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { 
   BookOpen, 
   Home, 
@@ -12,7 +10,6 @@ import {
   Calendar, 
   GitBranch, 
   BarChart3, 
-  Settings, 
   Crown, 
   User, 
   ChevronDown, 
@@ -91,7 +88,6 @@ import {
 } from '../../lib/supabase';
 import { copyToClipboard } from '../../lib/clipboard';
 import {
-  getStoredCoordinators,
   saveStoredCoordinators,
   isBranchMatch,
   broadcastCombinationSync,
@@ -141,7 +137,6 @@ interface AdminMaterial {
 type CoordinatorItem = CoordinatorRecord;
 
 export default function AdminPage() {
-  const router = useRouter();
   // Authentication State
   const [authChecked, setAuthChecked] = useState(false);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
@@ -1075,11 +1070,6 @@ export default function AdminPage() {
 
   // Server Env Health & Test States (zero credentials stored or shown in client)
   const [isSupabaseTesting, setIsSupabaseTesting] = useState(false);
-  const [supabaseTestDetails, setSupabaseTestDetails] = useState<{
-    connected: boolean;
-    tables: Record<string, { exists: boolean; error?: string }>;
-    error?: string;
-  } | null>(null);
 
   // Close Admin Profile menu on outside click/tap
   useEffect(() => {
@@ -1129,7 +1119,6 @@ export default function AdminPage() {
   const [driveList, setDriveList] = useState<
     Array<{ id: string; name: string; source: 'env' | 'database'; hasCustomFolder: boolean; isActive: boolean }>
   >([]);
-  const [activeDriveId, setActiveDriveId] = useState<string | null>(null);
   const [nextEnvSlotNumber, setNextEnvSlotNumber] = useState<number>(2);
   const [driveSchemaNeedsMigration, setDriveSchemaNeedsMigration] = useState(false);
   const [isSwitchingDriveId, setIsSwitchingDriveId] = useState<string | null>(null);
@@ -1165,7 +1154,6 @@ export default function AdminPage() {
         const configured = Boolean(data.configured);
         setDriveServerConfigured(configured);
         setDriveList(Array.isArray(data.drives) ? data.drives : []);
-        setActiveDriveId(data.activeDriveId || null);
         if (typeof data.nextEnvSlotNumber === 'number') {
           setNextEnvSlotNumber(data.nextEnvSlotNumber);
         }
@@ -1340,16 +1328,10 @@ export default function AdminPage() {
   // Test Supabase Connection & Table Availability (via Server Env Variables)
   const handleTestSupabaseConnection = async (silentToast = false) => {
     setIsSupabaseTesting(true);
-    setSupabaseTestDetails(null);
     try {
       const res = await fetch('/api/status', { cache: 'no-store' });
       const data = await res.json();
       loadedResourcesRef.current.status = true;
-      setSupabaseTestDetails({
-        connected: Boolean(data.connected),
-        tables: data.tables || {},
-        error: data.error || undefined
-      });
       setSupabaseHealth({
         checked: true,
         connected: Boolean(data.connected),

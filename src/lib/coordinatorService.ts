@@ -1,11 +1,4 @@
-import { 
-  CoordinatorRecord, 
-  fetchCoordinatorsFromSupabase, 
-  insertCoordinatorToSupabase, 
-  updateCoordinatorInSupabase, 
-  deleteCoordinatorFromSupabase 
-} from './supabaseService';
-import { isSupabaseConfigured } from './supabase';
+import { CoordinatorRecord } from './supabaseService';
 
 export const INITIAL_COORDINATORS: CoordinatorRecord[] = [];
 

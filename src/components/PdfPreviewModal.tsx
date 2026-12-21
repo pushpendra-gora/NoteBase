@@ -1246,15 +1246,17 @@ export default function PdfPreviewModal({
 
     const targetUrl = 'https://gemini.google.com/app';
     const contextText = buildGeminiContextText();
-    const copied = await copyToClipboard(contextText);
-    if (copied) {
-      setGeminiContextCopied(true);
-      setTimeout(() => setGeminiContextCopied(false), 2000);
-    }
 
     // 1. Inside Windows Desktop .exe: snap NoteBase Left 50% + Gemini Right 50% with user's Google account
     if (isDesktopCacheBridgeActive()) {
-      const openedSplit = await openGeminiViaDesktopBridge(targetUrl);
+      const [copied, openedSplit] = await Promise.all([
+        copyToClipboard(contextText),
+        openGeminiViaDesktopBridge(targetUrl),
+      ]);
+      if (copied) {
+        setGeminiContextCopied(true);
+        setTimeout(() => setGeminiContextCopied(false), 2000);
+      }
       if (openedSplit) {
         setGeminiNotice({
           text: copied
@@ -1265,7 +1267,8 @@ export default function PdfPreviewModal({
       }
     }
 
-    // 2. Website (Desktop/Laptop browser): open docked right-half window beside this PDF
+    // 2. Website (Desktop/Laptop browser): open docked right-half window SYNCHRONOUSLY before awaiting clipboard
+    // so browsers preserve user-gesture activation and return the Window handle (never pass noopener in features).
     if (typeof window !== 'undefined') {
       const isDesktopWidth = window.innerWidth >= 768;
       let popup: Window | null = null;
@@ -1276,16 +1279,26 @@ export default function PdfPreviewModal({
         const availTop = (window.screen as { availTop?: number })?.availTop || 0;
         const rightW = Math.max(420, Math.floor(availW / 2));
         const leftPos = availLeft + (availW - rightW);
-        const features = `popup=yes,noopener,noreferrer,width=${rightW},height=${availH},left=${leftPos},top=${availTop},resizable=yes,scrollbars=yes`;
+        const features = `popup=yes,width=${rightW},height=${availH},left=${leftPos},top=${availTop},resizable=yes,scrollbars=yes`;
         popup = window.open(targetUrl, 'notebase_gemini_side', features);
       } else {
-        popup = window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        popup = window.open(targetUrl, '_blank');
       }
 
       if (popup) {
         try {
+          popup.opener = null;
           popup.focus();
         } catch {}
+      }
+
+      const copied = await copyToClipboard(contextText);
+      if (copied) {
+        setGeminiContextCopied(true);
+        setTimeout(() => setGeminiContextCopied(false), 2000);
+      }
+
+      if (popup) {
         setGeminiNotice({
           text: copied
             ? 'Gemini opened beside this file using your browser Google account. Note context copied — press Ctrl+V in Gemini.'
