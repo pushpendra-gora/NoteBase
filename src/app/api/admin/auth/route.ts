@@ -411,6 +411,7 @@ export async function POST(req: NextRequest) {
         .from('admin_credentials')
         .update(updatePayload)
         .eq('id', creds.id)
+        .eq('active_session_id', session.jti)
         .select('id');
 
       if (updateErr) {

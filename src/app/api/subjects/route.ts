@@ -466,6 +466,7 @@ export async function PATCH(req: NextRequest) {
       .eq('id', existingSubj.id)
       .select('id');
 
+    let categoryUpdated = Boolean(newCategory);
     if (error && newCategory && isMissingColumnError(error, 'category')) {
       if (newCategory === 'Lab') {
         return NextResponse.json(
@@ -477,6 +478,7 @@ export async function PATCH(req: NextRequest) {
           { status: 503 }
         );
       }
+      categoryUpdated = false;
       const fallbackUpdate = await client
         .from('subjects')
         .update({ title: newTitle, code: newCode })
@@ -519,7 +521,7 @@ export async function PATCH(req: NextRequest) {
             .update({
               title: oldTitle,
               code: existingSubj.code,
-              ...(newCategory && existingSubj.category ? { category: existingSubj.category } : {}),
+              ...(categoryUpdated && existingSubj.category ? { category: existingSubj.category } : {}),
             })
             .eq('id', existingSubj.id),
           prevNoteIds.length > 0

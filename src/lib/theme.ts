@@ -34,6 +34,11 @@ export function applyNoteBaseTheme(theme: NoteBaseTheme): NoteBaseTheme {
   } catch {}
 
   try {
+    const bridge = (window as unknown as { NoteBaseAndroid?: { setAppDarkMode?: (d: boolean) => void } }).NoteBaseAndroid;
+    bridge?.setAppDarkMode?.(isDark);
+  } catch {}
+
+  try {
     window.dispatchEvent(new CustomEvent<NoteBaseTheme>(THEME_EVENT_NAME, { detail: theme }));
   } catch {}
 

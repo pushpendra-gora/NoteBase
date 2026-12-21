@@ -39,6 +39,8 @@ namespace NoteBaseDesktop
     {
         private const int MAX_REDIRECTS = 6;
         private static readonly object CacheLock = new object();
+        private static readonly object DownloadLockMapSync = new object();
+        private static readonly Dictionary<string, object> DocDownloadLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
         private static string _cacheDir;
         private static string _sessionToken;
@@ -47,6 +49,31 @@ namespace NoteBaseDesktop
         private static string _profileDir;
         private static TcpListener _listener;
         private static volatile bool _running;
+        private static long _lastActivityUtcTicks = DateTime.UtcNow.Ticks;
+
+        public static long LastActivityUtcTicks
+        {
+            get { return Interlocked.Read(ref _lastActivityUtcTicks); }
+        }
+
+        private static void TouchActivity()
+        {
+            Interlocked.Exchange(ref _lastActivityUtcTicks, DateTime.UtcNow.Ticks);
+        }
+
+        private static object GetDocDownloadLock(string safeId)
+        {
+            lock (DownloadLockMapSync)
+            {
+                object docLock;
+                if (!DocDownloadLocks.TryGetValue(safeId, out docLock))
+                {
+                    docLock = new object();
+                    DocDownloadLocks[safeId] = docLock;
+                }
+                return docLock;
+            }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT
@@ -70,6 +97,9 @@ namespace NoteBaseDesktop
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
         [DllImport("user32.dll")]
         private static extern int GetWindowTextLength(IntPtr hWnd);
@@ -172,6 +202,7 @@ namespace NoteBaseDesktop
                     if (reqParts.Length < 2) return;
                     string method = reqParts[0].ToUpperInvariant();
                     string rawTarget = reqParts[1];
+                    TouchActivity();
 
                     var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     string line;
@@ -362,10 +393,39 @@ namespace NoteBaseDesktop
 
                         byte[] downloaded;
                         string resolvedMime;
-                        if (!TryDownloadAndCache(safeId, sourceUrl, expectedCategory, out downloaded, out resolvedMime))
+                        object docLock = GetDocDownloadLock(safeId);
+                        lock (docLock)
                         {
-                            WriteJsonResponse(stream, 502, allowedOrigin, "{\"error\":\"Direct Drive download failed\"}");
-                            return;
+                            // Re-check disk cache once inside per-docId lock so concurrent fetches reuse the 1st download
+                            lock (CacheLock)
+                            {
+                                if (File.Exists(binPath) && new FileInfo(binPath).Length > 0)
+                                {
+                                    try
+                                    {
+                                        byte[] already = File.ReadAllBytes(binPath);
+                                        string alreadyMime = ReadMimeMeta(metaPath);
+                                        bool badPdf = expectedCategory == "pdf" && !LooksLikePdf(already);
+                                        if (!badPdf && already.Length > 0)
+                                        {
+                                            cachedBytes = already;
+                                            cachedMime = SniffMimeFromBytes(already, alreadyMime, expectedCategory);
+                                        }
+                                    }
+                                    catch { cachedBytes = null; }
+                                }
+                            }
+                            if (cachedBytes != null && cachedBytes.Length > 0)
+                            {
+                                WriteBinaryResponse(stream, 200, allowedOrigin, cachedMime, cachedBytes);
+                                return;
+                            }
+
+                            if (!TryDownloadAndCache(safeId, sourceUrl, expectedCategory, out downloaded, out resolvedMime))
+                            {
+                                WriteJsonResponse(stream, 502, allowedOrigin, "{\"error\":\"Direct Drive download failed\"}");
+                                return;
+                            }
                         }
 
                         WriteBinaryResponse(stream, 200, allowedOrigin, resolvedMime, downloaded);
@@ -490,8 +550,15 @@ namespace NoteBaseDesktop
 
         private static bool IsAllowedExternalOpenUrl(string rawUrl)
         {
+            if (string.IsNullOrEmpty(rawUrl)) return false;
+            string trimmed = rawUrl.Trim();
+            // Prevent Chromium CLI flag/quote breakout when interpolated into ProcessStartInfo.Arguments
+            if (trimmed.IndexOf('"') >= 0 || trimmed.IndexOf('\'') >= 0 || Regex.IsMatch(trimmed, @"[\s<>`\\]"))
+            {
+                return false;
+            }
             Uri parsed;
-            if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out parsed)) return false;
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out parsed)) return false;
             if (parsed.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
             string h = parsed.Host.ToLowerInvariant();
             return h == "gemini.google.com" || h == "aistudio.google.com";
@@ -512,7 +579,23 @@ namespace NoteBaseDesktop
             return r;
         }
 
-        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, params string[] keywords)
+        private static bool IsChromiumTopLevelWindow(IntPtr hWnd)
+        {
+            try
+            {
+                var cls = new StringBuilder(64);
+                int n = GetClassName(hWnd, cls, cls.Capacity);
+                if (n <= 0) return false;
+                string className = cls.ToString();
+                return className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, bool chromiumOnly, params string[] keywords)
         {
             IntPtr found = IntPtr.Zero;
             try
@@ -520,6 +603,7 @@ namespace NoteBaseDesktop
                 EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
                 {
                     if (hWnd == excludeHwnd || !IsWindowVisible(hWnd)) return true;
+                    if (chromiumOnly && !IsChromiumTopLevelWindow(hWnd)) return true;
                     int len = GetWindowTextLength(hWnd);
                     if (len <= 0) return true;
                     var sb = new StringBuilder(len + 1);
@@ -556,6 +640,17 @@ namespace NoteBaseDesktop
         {
             try
             {
+                Uri safeUri;
+                if (!IsAllowedExternalOpenUrl(extUrl) || !Uri.TryCreate(extUrl.Trim(), UriKind.Absolute, out safeUri))
+                {
+                    return false;
+                }
+                string canonicalUrl = safeUri.AbsoluteUri;
+                if (canonicalUrl.IndexOf('"') >= 0 || Regex.IsMatch(canonicalUrl, @"\s"))
+                {
+                    return false;
+                }
+
                 RECT work = GetPrimaryWorkArea();
                 int workW = work.Right - work.Left;
                 int workH = work.Bottom - work.Top;
@@ -563,13 +658,13 @@ namespace NoteBaseDesktop
                 int rightX = work.Left + leftW;
                 int rightW = workW - leftW;
 
-                IntPtr noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, PortalConfig.AppTitle, "NoteBase");
+                IntPtr noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, PortalConfig.AppTitle, "NoteBase");
                 if (noteBaseHwnd != IntPtr.Zero)
                 {
                     SnapWindowToRect(noteBaseHwnd, work.Left, work.Top, leftW, workH);
                 }
 
-                IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, "Gemini");
+                IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, "Gemini", "Google Gemini");
                 if (existingGemini != IntPtr.Zero)
                 {
                     SnapWindowToRect(existingGemini, rightX, work.Top, rightW, workH);
@@ -582,7 +677,7 @@ namespace NoteBaseDesktop
                     string args = string.Format(
                         CultureInfo.InvariantCulture,
                         "--app=\"{0}\" --user-data-dir=\"{1}\" --window-position={2},{3} --window-size={4},{5} --no-first-run --no-default-browser-check{6}",
-                        extUrl,
+                        canonicalUrl,
                         _profileDir,
                         rightX,
                         work.Top,
@@ -604,7 +699,7 @@ namespace NoteBaseDesktop
                         for (int attempt = 0; attempt < 20; attempt++)
                         {
                             Thread.Sleep(220);
-                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, "Gemini", "Google Gemini", "Sign in - Google");
+                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, "Gemini", "Google Gemini", "Sign in - Google");
                             if (gHwnd != IntPtr.Zero)
                             {
                                 SnapWindowToRect(gHwnd, rightX, work.Top, rightW, workH);
@@ -615,7 +710,7 @@ namespace NoteBaseDesktop
                     return true;
                 }
 
-                Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(canonicalUrl) { UseShellExecute = true });
                 return true;
             }
             catch
@@ -755,6 +850,11 @@ namespace NoteBaseDesktop
                                 respStream.CopyTo(ms);
                                 byte[] bytes = ms.ToArray();
                                 if (bytes.Length == 0) break;
+                                if (res.ContentLength > 0 && bytes.Length < res.ContentLength)
+                                {
+                                    // Upstream stream ended before full Content-Length; never cache truncated PDFs
+                                    break;
+                                }
 
                                 bool looksHtml = LooksLikeHtml(bytes, rawCt);
                                 if (looksHtml && !string.IsNullOrEmpty(driveId))
@@ -796,12 +896,23 @@ namespace NoteBaseDesktop
                                 string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
                                 string tmpPath = Path.Combine(_cacheDir, safeId + "." + Guid.NewGuid().ToString("N") + ".tmp");
 
-                                File.WriteAllBytes(tmpPath, bytes);
-                                lock (CacheLock)
+                                try
                                 {
-                                    if (File.Exists(binPath)) File.Delete(binPath);
-                                    File.Move(tmpPath, binPath);
-                                    File.WriteAllText(metaPath, ct, Encoding.UTF8);
+                                    File.WriteAllBytes(tmpPath, bytes);
+                                    lock (CacheLock)
+                                    {
+                                        if (File.Exists(binPath)) File.Delete(binPath);
+                                        File.Move(tmpPath, binPath);
+                                        File.WriteAllText(metaPath, ct, Encoding.UTF8);
+                                    }
+                                }
+                                finally
+                                {
+                                    try
+                                    {
+                                        if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                                    }
+                                    catch { }
                                 }
 
                                 fileBytes = bytes;
@@ -830,11 +941,24 @@ namespace NoteBaseDesktop
                 if (string.IsNullOrEmpty(pair)) continue;
                 int eq = pair.IndexOf('=');
                 if (eq < 0) continue;
-                string k = Uri.UnescapeDataString(pair.Substring(0, eq).Replace('+', ' '));
-                string v = Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
+                string k = SafeUnescapeQueryComponent(pair.Substring(0, eq).Replace('+', ' '));
+                string v = SafeUnescapeQueryComponent(pair.Substring(eq + 1).Replace('+', ' '));
                 dict[k] = v;
             }
             return dict;
+        }
+
+        private static string SafeUnescapeQueryComponent(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            try
+            {
+                return Uri.UnescapeDataString(raw);
+            }
+            catch (UriFormatException)
+            {
+                return "";
+            }
         }
 
         private static void WriteOptionsResponse(NetworkStream stream, string origin)
@@ -985,15 +1109,28 @@ namespace NoteBaseDesktop
                     // Keep the native disk cache server alive while the desktop app window is open
                     if (createdNew && cachePort > 0)
                     {
+                        bool usedChromiumApp = !string.IsNullOrEmpty(browserPath);
                         string profileLock = Path.Combine(profileDir, "lockfile");
                         Thread.Sleep(4000);
                         while (true)
                         {
-                            bool procAlive = browserProc != null && !browserProc.HasExited;
-                            bool lockExists = File.Exists(profileLock);
-                            if (!procAlive && !lockExists)
+                            if (usedChromiumApp)
                             {
-                                break;
+                                bool procAlive = browserProc != null && !browserProc.HasExited;
+                                bool lockExists = File.Exists(profileLock);
+                                if (!procAlive && !lockExists)
+                                {
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                // Non-Chromium default browser fallback: stay alive until 20 minutes of inactivity
+                                DateTime lastAct = new DateTime(DesktopCacheServer.LastActivityUtcTicks, DateTimeKind.Utc);
+                                if ((DateTime.UtcNow - lastAct).TotalMinutes >= 20.0)
+                                {
+                                    break;
+                                }
                             }
                             Thread.Sleep(2500);
                         }

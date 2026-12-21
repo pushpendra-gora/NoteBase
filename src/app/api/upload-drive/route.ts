@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getSupabaseClient } from '@/lib/supabase';
+import { escapeIlikePattern, fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
   consumeSingleUseTokenPersistent,
   createSignedSessionToken,
@@ -344,27 +344,28 @@ export async function POST(req: NextRequest) {
           );
         }
 
+        const escapedFileId = escapeIlikePattern(cleanFileId);
         const [existingNotes, existingPyqs, existingLabManuals, existingLectures] = await Promise.all([
           client
             .from('notes')
-            .select('id')
-            .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
-            .limit(1),
+            .select('id, file_url, file_path')
+            .or(`file_url.ilike.%${escapedFileId}%,file_path.ilike.%${escapedFileId}%`)
+            .limit(20),
           client
             .from('pyqs')
-            .select('id')
-            .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
-            .limit(1),
+            .select('id, file_url, file_path')
+            .or(`file_url.ilike.%${escapedFileId}%,file_path.ilike.%${escapedFileId}%`)
+            .limit(20),
           client
             .from('lab_manuals')
-            .select('id')
-            .or(`file_url.ilike.%${cleanFileId}%,file_path.ilike.%${cleanFileId}%`)
-            .limit(1),
+            .select('id, file_url, file_path')
+            .or(`file_url.ilike.%${escapedFileId}%,file_path.ilike.%${escapedFileId}%`)
+            .limit(20),
           client
             .from('lectures')
-            .select('id')
-            .ilike('link', `%${cleanFileId}%`)
-            .limit(1),
+            .select('id, link')
+            .ilike('link', `%${escapedFileId}%`)
+            .limit(20),
         ]);
 
         const isMissingLabTable =
@@ -373,20 +374,40 @@ export async function POST(req: NextRequest) {
             String(existingLabManuals.error.code || '').toUpperCase() === 'PGRST205' ||
             String(existingLabManuals.error.message || '').toLowerCase().includes('lab_manuals'));
 
+        const matchesExactId = (rows: Array<{ file_url?: string | null; file_path?: string | null; link?: string | null }> | null | undefined) =>
+          Array.isArray(rows) &&
+          rows.some(
+            (r) =>
+              extractGoogleDriveFileId(r.file_url) === cleanFileId ||
+              extractGoogleDriveFileId(r.file_path) === cleanFileId ||
+              extractGoogleDriveFileId(r.link) === cleanFileId
+          );
+
         if (
           existingNotes.error ||
           existingPyqs.error ||
           (existingLabManuals.error && !isMissingLabTable) ||
           existingLectures.error ||
-          (existingNotes.data && existingNotes.data.length > 0) ||
-          (existingPyqs.data && existingPyqs.data.length > 0) ||
-          (!existingLabManuals.error && existingLabManuals.data && existingLabManuals.data.length > 0) ||
-          (existingLectures.data && existingLectures.data.length > 0)
+          matchesExactId(existingNotes.data) ||
+          matchesExactId(existingPyqs.data) ||
+          (!existingLabManuals.error && matchesExactId(existingLabManuals.data)) ||
+          matchesExactId(existingLectures.data)
         ) {
           return NextResponse.json(
             { success: false, error: 'Forbidden. Cannot finalize an already registered Google Drive file.' },
             { status: 403 }
           );
+        }
+
+        // Consume single-use init token BEFORE calling Drive Apps Script or deleteOrphanDriveFile to stop cross-instance replays
+        if (initPayload.jti) {
+          const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
+          if (!jtiFresh) {
+            return NextResponse.json(
+              { success: false, error: 'Upload session token has already been used.' },
+              { status: 403 }
+            );
+          }
         }
       }
 
@@ -485,16 +506,6 @@ export async function POST(req: NextRequest) {
             },
             { status: 400 }
           );
-        }
-
-        if (!adminSession && coordSession && initPayload?.jti) {
-          const jtiFresh = await consumeSingleUseTokenPersistent(client, initPayload.jti, initPayload.exp);
-          if (!jtiFresh) {
-            return NextResponse.json(
-              { success: false, error: 'Upload session token has already been used.' },
-              { status: 403 }
-            );
-          }
         }
 
         const finRes = await fetch(targetScriptUrl, {
@@ -667,23 +678,36 @@ export async function DELETE(req: NextRequest) {
           );
         }
 
+        const escapedTargetId = escapeIlikePattern(targetId);
         const [notesAll, pyqsAll, labManualsAll, lecturesAll] = await Promise.all([
-          client
-            .from('notes')
-            .select('year, branch, file_url, file_path')
-            .or(`file_url.ilike.%${targetId}%,file_path.ilike.%${targetId}%`),
-          client
-            .from('pyqs')
-            .select('year, branch, file_url, file_path')
-            .or(`file_url.ilike.%${targetId}%,file_path.ilike.%${targetId}%`),
-          client
-            .from('lab_manuals')
-            .select('year, branch, file_url, file_path')
-            .or(`file_url.ilike.%${targetId}%,file_path.ilike.%${targetId}%`),
-          client
-            .from('lectures')
-            .select('year, branch, link')
-            .ilike('link', `%${targetId}%`),
+          fetchAllRowsPaginated(() =>
+            client
+              .from('notes')
+              .select('id, year, branch, file_url, file_path')
+              .or(`file_url.ilike.%${escapedTargetId}%,file_path.ilike.%${escapedTargetId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated(() =>
+            client
+              .from('pyqs')
+              .select('id, year, branch, file_url, file_path')
+              .or(`file_url.ilike.%${escapedTargetId}%,file_path.ilike.%${escapedTargetId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated(() =>
+            client
+              .from('lab_manuals')
+              .select('id, year, branch, file_url, file_path')
+              .or(`file_url.ilike.%${escapedTargetId}%,file_path.ilike.%${escapedTargetId}%`)
+              .order('id', { ascending: true })
+          ),
+          fetchAllRowsPaginated(() =>
+            client
+              .from('lectures')
+              .select('id, year, branch, link')
+              .ilike('link', `%${escapedTargetId}%`)
+              .order('id', { ascending: true })
+          ),
         ]);
 
         const isMissingLabTable =

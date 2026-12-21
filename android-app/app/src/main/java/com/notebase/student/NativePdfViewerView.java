@@ -98,7 +98,11 @@ public class NativePdfViewerView extends View {
 
     // High-res re-render debouncer after pinch settles
     private final Runnable settledRerenderRunnable = this::invalidate;
-    private final Runnable cachePressureRetryRunnable = this::invalidate;
+    private volatile boolean cachePressureRetryScheduled = false;
+    private final Runnable cachePressureRetryRunnable = () -> {
+        cachePressureRetryScheduled = false;
+        invalidate();
+    };
 
     // Guards against stale callbacks when switching/closing documents
     private volatile long documentGeneration = 0L;
@@ -832,6 +836,9 @@ public class NativePdfViewerView extends View {
     }
 
     private void scheduleCachePressureRetry(int desiredTier) {
+        if (cachePressureRetryScheduled) {
+            return;
+        }
         if (cachePressureRetries >= 2) {
             if (desiredTier >= 3 && bitmapCache.maxSize() < 48 * 1024) {
                 downgradeTierOnSmallCache = true;
@@ -841,6 +848,7 @@ public class NativePdfViewerView extends View {
             return;
         }
         cachePressureRetries++;
+        cachePressureRetryScheduled = true;
         long elapsed = android.os.SystemClock.uptimeMillis() - lastCacheEvictionMs;
         long delayMs = Math.max(50L, 1520L - elapsed);
         mainHandler.removeCallbacks(cachePressureRetryRunnable);

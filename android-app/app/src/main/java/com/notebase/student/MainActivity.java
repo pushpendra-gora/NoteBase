@@ -97,6 +97,10 @@ public class MainActivity extends AppCompatActivity {
     private boolean hasMainFrameError = false;
     private boolean wasPdfOverlayVisibleBeforeFullscreen = false;
     private boolean networkCallbackRegistered = false;
+    private volatile boolean isAppDarkMode = false;
+    private volatile boolean hasExplicitPdfDarkMode = false;
+    private volatile boolean explicitPdfDarkModeValue = false;
+    private FrameLayout windowRoot;
     private boolean isActivityResumed = false;
     private volatile boolean isEvaluatingBackPress = false;
     private Boolean lastReportedOnlineState = null;
@@ -207,19 +211,19 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_main);
-        applyLightSystemBars();
+        try {
+            isAppDarkMode = getSharedPreferences("notebase_prefs", MODE_PRIVATE).getBoolean("app_dark_mode", false);
+        } catch (Exception ignored) {}
 
-        FrameLayout windowRoot = findViewById(R.id.windowRoot);
+        windowRoot = findViewById(R.id.windowRoot);
         contentContainer = findViewById(R.id.contentContainer);
-        if (IS_STAFF_APP) {
-            int staffSurface = 0xFFFFFFFF;
-            if (windowRoot != null) {
-                windowRoot.setBackgroundColor(staffSurface);
-            }
-            if (contentContainer != null) {
-                contentContainer.setBackgroundColor(staffSurface);
-            }
-        }
+        webView = findViewById(R.id.webView);
+        progressBar = findViewById(R.id.progressBar);
+        customViewContainer = findViewById(R.id.customViewContainer);
+        pdfNativeContainer = findViewById(R.id.pdfNativeContainer);
+        offlineErrorLayout = findViewById(R.id.offlineErrorLayout);
+        splashOverlay = findViewById(R.id.splashOverlay);
+        applyThemeChrome(isAppDarkMode);
         if (contentContainer != null) {
             ViewCompat.setOnApplyWindowInsetsListener(contentContainer, (v, windowInsets) -> {
                 Insets bars = windowInsets.getInsets(
@@ -231,17 +235,6 @@ public class MainActivity extends AppCompatActivity {
                 return WindowInsetsCompat.CONSUMED;
             });
             ViewCompat.requestApplyInsets(contentContainer);
-        }
-
-        webView = findViewById(R.id.webView);
-        progressBar = findViewById(R.id.progressBar);
-        customViewContainer = findViewById(R.id.customViewContainer);
-        pdfNativeContainer = findViewById(R.id.pdfNativeContainer);
-        offlineErrorLayout = findViewById(R.id.offlineErrorLayout);
-        splashOverlay = findViewById(R.id.splashOverlay);
-        if (IS_STAFF_APP) {
-            if (offlineErrorLayout != null) offlineErrorLayout.setBackgroundColor(0xFFFFFFFF);
-            if (splashOverlay != null) splashOverlay.setBackgroundColor(0xFFFFFFFF);
         }
         MaterialButton btnRetryConnection = findViewById(R.id.btnRetryConnection);
         if (savedInstanceState != null && splashOverlay != null) {
@@ -461,6 +454,15 @@ public class MainActivity extends AppCompatActivity {
                         lastMainFrameUrl = url;
                     }
                     installBridgeWrapper(view, url);
+                    if (isTrustedAppUrl(url)) {
+                        view.evaluateJavascript(
+                                "(function(){try{return document.documentElement.classList.contains('dark')||localStorage.getItem('notebase_theme')==='dark';}catch(e){return false;}})()",
+                                val -> {
+                                    boolean dark = "true".equalsIgnoreCase(val);
+                                    applyThemeChrome(dark);
+                                }
+                        );
+                    }
                 }
                 if (!(hasMainFrameError && hasRetriedOfflineCache)) {
                     dismissSplashOverlay();
@@ -655,6 +657,7 @@ public class MainActivity extends AppCompatActivity {
                 + "updatePdfBounds:function(l,tp,w,h){return b.updatePdfBounds(t,l,tp,w,h);},"
                 + "closeNativePdf:function(){return b.closeNativePdf(t);},"
                 + "setPdfDarkMode:function(d){if(b.setPdfDarkMode)return b.setPdfDarkMode(t,Boolean(d));},"
+                + "setAppDarkMode:function(d){if(b.setAppDarkMode)return b.setAppDarkMode(t,Boolean(d));},"
                 + "isPdfCachedOnDisk:function(a){return b.isPdfCachedOnDisk(t,a);},"
                 + "getCachedPdfMeta:function(a){return b.getCachedPdfMeta(t,a);},"
                 + "removeCachedPdf:function(a){return b.removeCachedPdf(t,a);},"
@@ -915,12 +918,32 @@ public class MainActivity extends AppCompatActivity {
             WindowInsetsControllerCompat controller =
                     WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
             if (controller != null) {
-                controller.setAppearanceLightStatusBars(true);
+                boolean lightBars = !isAppDarkMode;
+                controller.setAppearanceLightStatusBars(lightBars);
                 controller.setAppearanceLightNavigationBars(
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+                        lightBars && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
                 );
             }
         } catch (Exception ignored) {}
+    }
+
+    private void applyThemeChrome(boolean dark) {
+        isAppDarkMode = dark;
+        try {
+            getSharedPreferences("notebase_prefs", MODE_PRIVATE).edit().putBoolean("app_dark_mode", dark).apply();
+        } catch (Exception ignored) {}
+        int surfaceColor = dark ? android.graphics.Color.BLACK : (IS_STAFF_APP ? 0xFFFFFFFF : 0xFFF3EFFB);
+        if (windowRoot != null) windowRoot.setBackgroundColor(surfaceColor);
+        if (contentContainer != null) contentContainer.setBackgroundColor(surfaceColor);
+        if (offlineErrorLayout != null) offlineErrorLayout.setBackgroundColor(surfaceColor);
+        if (splashOverlay != null) splashOverlay.setBackgroundColor(surfaceColor);
+        try {
+            getWindow().setStatusBarColor(surfaceColor);
+            getWindow().setNavigationBarColor(surfaceColor);
+        } catch (Exception ignored) {}
+        if (customView == null) {
+            applyLightSystemBars();
+        }
     }
 
     private void exitFullscreenVideo() {
@@ -1478,7 +1501,7 @@ public class MainActivity extends AppCompatActivity {
                         "(function(){try{return document.documentElement.classList.contains('dark')||localStorage.getItem('notebase_theme')==='dark';}catch(e){return false;}})()",
                         val -> {
                             boolean isDarkTheme = "true".equalsIgnoreCase(val);
-                            applyPdfDarkModeUi(isDarkTheme);
+                            applyPdfDarkModeUi(hasExplicitPdfDarkMode ? explicitPdfDarkModeValue : isDarkTheme);
                         }
                 );
 
@@ -1576,9 +1599,21 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void setPdfDarkMode(String tokenArg, boolean enabled) {
             if (!isValidBridgeRequest(tokenArg)) return;
+            hasExplicitPdfDarkMode = true;
+            explicitPdfDarkModeValue = enabled;
             runOnUiThread(() -> {
                 if (!isFinishing() && !isDestroyed()) {
                     applyPdfDarkModeUi(enabled);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setAppDarkMode(String tokenArg, boolean dark) {
+            if (!isValidBridgeRequest(tokenArg)) return;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    applyThemeChrome(dark);
                 }
             });
         }
@@ -1587,6 +1622,7 @@ public class MainActivity extends AppCompatActivity {
             runOnUiThread(() -> {
                 if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
                 pdfSessionToken++;
+                hasExplicitPdfDarkMode = false;
                 wasPdfOverlayVisibleBeforeFullscreen = false;
                 if (pdfNativeContainer != null) {
                     pdfNativeContainer.setVisibility(View.GONE);

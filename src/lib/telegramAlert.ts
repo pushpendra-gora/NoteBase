@@ -90,10 +90,32 @@ function truncateTelegramField(raw: string | null | undefined, maxLen: number): 
   return clean.length > maxLen ? `${clean.slice(0, Math.max(0, maxLen - 3))}...` : clean;
 }
 
+function buildSafeTelegramHtmlText(lines: string[]): string {
+  const joined = lines.join('\n');
+  if (joined.length <= 4096) return joined;
+
+  // Preserve short structured header lines and trim long trailing details safely without splitting HTML tags
+  const trimmedLines = [...lines];
+  while (trimmedLines.join('\n').length > 4096 && trimmedLines.length > 1) {
+    const lastIdx = trimmedLines.length - 1;
+    const line = trimmedLines[lastIdx];
+    // Never slice inside an HTML tag (<...>)
+    if (!/<[^>]+>/.test(line) && line.length > 80) {
+      trimmedLines[lastIdx] = `${line.slice(0, Math.max(20, line.length - 250))}...`;
+      if (trimmedLines.join('\n').length <= 4096) break;
+    }
+    trimmedLines.pop();
+  }
+  const result = trimmedLines.join('\n');
+  if (result.length <= 4096) return result;
+  return result.replace(/<[^>]*>/g, '').slice(0, 4090);
+}
+
 async function sendTelegramAdminAlert(lines: string[]): Promise<void> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const rawToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botToken = rawToken.replace(/^bot/i, '');
   const chatIdsRaw = (process.env.TELEGRAM_ADMIN_CHAT_ID || process.env.TELEGRAM_CHAT_ID || '').trim();
-  if (!botToken || !chatIdsRaw) {
+  if (!botToken || !/^\d+:[A-Za-z0-9_-]{20,}$/.test(botToken) || !chatIdsRaw) {
     return;
   }
 
@@ -105,23 +127,29 @@ async function sendTelegramAdminAlert(lines: string[]): Promise<void> {
     return;
   }
 
-  const text = lines.join('\n');
-  const endpoint = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
+  const text = buildSafeTelegramHtmlText(lines);
+  // Telegram Bot API requires a literal ':' inside '<bot_id>:<secret>' (encodeURIComponent converts ':' to '%3A' causing 404)
+  const endpoint = `https://api.telegram.org/bot${botToken}/sendMessage`;
 
   await Promise.all(
-    chatIds.map((chatId) =>
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal: AbortSignal.timeout(4000),
-      }).catch(() => null)
-    )
+    chatIds.map(async (chatId) => {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+          }),
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) {
+          console.error(`Telegram alert delivery failed with status ${res.status}`);
+        }
+      } catch {}
+    })
   );
 }
 

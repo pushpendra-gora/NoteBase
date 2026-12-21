@@ -356,9 +356,7 @@ export default function PdfPreviewModal({
       const target = Math.min(300, Math.max(100, Math.round(initialTouchZoomRef.current * ratio)));
       zoomLevelFloatRef.current = target;
       setZoomLevel(target);
-      if (target === 100) {
-        setPanPosition({ x: 0, y: 0 });
-      }
+      setPanPosition((prev) => (target <= 100 ? { x: 0, y: 0 } : clampPan(prev.x, prev.y, target)));
     } else if (!isPinchingRef.current && e.touches.length === 1) {
       const currentZoom = zoomLevelFloatRef.current;
       if (currentZoom <= 100) {
@@ -390,9 +388,7 @@ export default function PdfPreviewModal({
       zoomLevelFloatRef.current = clamped;
       const rounded = Math.round(clamped);
       setZoomLevel(rounded);
-      if (rounded === 100) {
-        setPanPosition({ x: 0, y: 0 });
-      }
+      setPanPosition((prev) => (rounded <= 100 ? { x: 0, y: 0 } : clampPan(prev.x, prev.y, rounded)));
     };
     return () => {
       delete (window as any).onNativePinchZoom;
@@ -427,6 +423,8 @@ export default function PdfPreviewModal({
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
+    setUseWebPdfFallback(false);
+    setIsIframeLoading(false);
     setDocDarkOverride(null);
     setDarkPdfCanvasFallback(false);
     setGeminiContextCopied(false);
@@ -685,7 +683,7 @@ export default function PdfPreviewModal({
         getPdfEmbedUrl(doc.file_url || doc.file_path) || rawUrl,
         TRUSTED_DOCUMENT_EMBED_HOSTS
       );
-      setIsIframeLoading(Boolean(htmlEmbedCheck));
+      setIsIframeLoading(Boolean(htmlEmbedCheck || rawUrl));
 
       (async () => {
         const cached = await getOfflineFileBlob(doc.id, 'text/html');
@@ -766,6 +764,9 @@ export default function PdfPreviewModal({
               return;
             }
           }
+        }
+        if (!cancelled) {
+          setIsIframeLoading(false);
         }
       })();
 
@@ -994,13 +995,11 @@ export default function PdfPreviewModal({
               const saved = await saveOfflineFileBlob(doc.id, pdfBlob, 'application/pdf', doc.title);
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
-              if (offlineNow || !trustedEmbedUrl) {
-                const objUrl = URL.createObjectURL(pdfBlob);
-                activeObjectUrl = objUrl;
-                setOfflineBlobUrl(objUrl);
-                setPreviewError(null);
-                setIsIframeLoading(false);
-              }
+              const objUrl = URL.createObjectURL(pdfBlob);
+              activeObjectUrl = objUrl;
+              setOfflineBlobUrl(objUrl);
+              setPreviewError(null);
+              setIsIframeLoading(false);
               return;
             }
           }
@@ -1221,7 +1220,7 @@ export default function PdfPreviewModal({
     setZoomLevel((prev) => {
       const next = Math.min(300, Math.max(100, prev + delta));
       zoomLevelFloatRef.current = next;
-      if (next === 100) setPanPosition({ x: 0, y: 0 });
+      setPanPosition((p) => (next <= 100 ? { x: 0, y: 0 } : clampPan(p.x, p.y, next)));
       return next;
     });
   };
@@ -1263,9 +1262,10 @@ export default function PdfPreviewModal({
       }
     }
 
-    // 2. Website (Desktop/Laptop browser): open docked right-half window SYNCHRONOUSLY before awaiting clipboard
-    // so browsers preserve user-gesture activation and return the Window handle (never pass noopener in features).
+    // 2. Website (Desktop/Laptop browser): start clipboard copy while document still has focus AND open popup
+    // synchronously in the same user-gesture turn; focus popup AFTER copy resolves so NotAllowedError cannot trigger.
     if (typeof window !== 'undefined') {
+      const copyPromise = copyToClipboard(contextText);
       const isDesktopWidth = window.innerWidth >= 768;
       let popup: Window | null = null;
       if (isDesktopWidth) {
@@ -1284,11 +1284,15 @@ export default function PdfPreviewModal({
       if (popup) {
         try {
           popup.opener = null;
-          popup.focus();
         } catch {}
       }
 
-      const copied = await copyToClipboard(contextText);
+      const copied = await copyPromise;
+      if (popup) {
+        try {
+          popup.focus();
+        } catch {}
+      }
       if (copied) {
         setGeminiContextCopied(true);
         setTimeout(() => setGeminiContextCopied(false), 2500);
@@ -1629,7 +1633,13 @@ export default function PdfPreviewModal({
                     docDarkActive ? 'bg-black text-zinc-100' : '!bg-white !text-slate-800'
                   }`}
                 >
-                  <div className="px-4 py-2 bg-emerald-50/70 border-b border-emerald-100 flex items-center justify-between text-[11px] font-semibold text-emerald-800 shrink-0">
+                  <div
+                    className={`px-4 py-2 border-b flex items-center justify-between text-[11px] font-semibold shrink-0 ${
+                      docDarkActive
+                        ? 'bg-emerald-950/30 border-zinc-800 text-emerald-300'
+                        : '!bg-emerald-50/70 !border-emerald-100 !text-emerald-800'
+                    }`}
+                  >
                     <span>
                       CSV Spreadsheet • {parsedCsv.rows.length} rows
                       {parsedCsv.truncated ? ' (first 1,500 rows shown; Download for full sheet)' : ''}
@@ -1638,12 +1648,18 @@ export default function PdfPreviewModal({
                       type="button"
                       onClick={() => {
                         if (textContent === null) return;
-                        navigator.clipboard?.writeText(textContent).then(() => {
-                          setTextCopied(true);
-                          setTimeout(() => setTextCopied(false), 1800);
-                        }).catch(() => {});
+                        void copyToClipboard(textContent).then((ok) => {
+                          if (ok) {
+                            setTextCopied(true);
+                            setTimeout(() => setTextCopied(false), 1800);
+                          }
+                        });
                       }}
-                      className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-emerald-700 hover:bg-emerald-100/60 cursor-pointer"
+                      className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg border cursor-pointer ${
+                        docDarkActive
+                          ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
+                          : '!bg-white !border-emerald-200 !text-emerald-700 hover:!bg-emerald-100/60'
+                      }`}
                     >
                       {textCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                       <span>{textCopied ? 'Copied' : 'Copy CSV'}</span>
@@ -1698,13 +1714,19 @@ export default function PdfPreviewModal({
                                 : '!bg-slate-50/70'
                             }
                           >
-                            <td className="px-2.5 py-1.5 text-[10px] font-medium text-slate-400 border-t border-r border-slate-100 tabular-nums">
+                            <td
+                              className={`px-2.5 py-1.5 text-[10px] font-medium border-t border-r tabular-nums ${
+                                docDarkActive ? 'text-zinc-400 border-zinc-800' : '!text-slate-400 !border-slate-100'
+                              }`}
+                            >
                               {ri + 2}
                             </td>
                             {(parsedCsv.rows[0] || row).map((_, ci) => (
                               <td
                                 key={ci}
-                                className="px-3 py-1.5 border-t border-r border-slate-100 whitespace-nowrap max-w-[280px] truncate"
+                                className={`px-3 py-1.5 border-t border-r whitespace-nowrap max-w-[280px] truncate ${
+                                  docDarkActive ? 'border-zinc-800' : '!border-slate-100'
+                                }`}
                                 title={row[ci] || ''}
                               >
                                 {row[ci] ?? ''}
@@ -1722,17 +1744,29 @@ export default function PdfPreviewModal({
                     docDarkActive ? 'bg-black' : '!bg-white'
                   }`}
                 >
-                  <div className="px-4 py-2 bg-sky-50/70 border-b border-sky-100 flex items-center justify-between text-[11px] font-semibold text-sky-800 shrink-0">
+                  <div
+                    className={`px-4 py-2 border-b flex items-center justify-between text-[11px] font-semibold shrink-0 ${
+                      docDarkActive
+                        ? 'bg-sky-950/30 border-zinc-800 text-sky-300'
+                        : '!bg-sky-50/70 !border-sky-100 !text-sky-800'
+                    }`}
+                  >
                     <span>Plain Text Viewer • {textContent.split(/\r?\n/).length} lines</span>
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard?.writeText(textContent).then(() => {
-                          setTextCopied(true);
-                          setTimeout(() => setTextCopied(false), 1800);
-                        }).catch(() => {});
+                        void copyToClipboard(textContent).then((ok) => {
+                          if (ok) {
+                            setTextCopied(true);
+                            setTimeout(() => setTextCopied(false), 1800);
+                          }
+                        });
                       }}
-                      className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-white border border-sky-200 text-sky-700 hover:bg-sky-100/60 cursor-pointer"
+                      className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg border cursor-pointer ${
+                        docDarkActive
+                          ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
+                          : '!bg-white !border-sky-200 !text-sky-700 hover:!bg-sky-100/60'
+                      }`}
                     >
                       {textCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                       <span>{textCopied ? 'Copied' : 'Copy Text'}</span>
@@ -1753,7 +1787,7 @@ export default function PdfPreviewModal({
                   </div>
                 </div>
               ) : fileCategory === 'html' ? (
-                <div className={`flex-1 w-full h-full flex flex-col ${docDarkActive ? 'bg-black' : 'bg-white'}`}>
+                <div className={`flex-1 w-full h-full flex flex-col ${docDarkActive ? 'bg-black' : '!bg-white'}`}>
                   {htmlContent !== null ? (
                     <iframe
                       title={doc.title}
@@ -1828,7 +1862,7 @@ export default function PdfPreviewModal({
                     ) : trustedFallbackEmbedUrl ? (
                       <div
                         className={`flex-1 w-full h-full flex justify-center overflow-hidden ${
-                          docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-white'
+                          docDarkActive && !isLecturePreview ? 'bg-black' : '!bg-white'
                         }`}
                       >
                         <iframe

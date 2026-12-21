@@ -1339,7 +1339,7 @@ function ResultsContent() {
       return;
     }
 
-    if (isOffline) {
+    if (isOffline || isDeviceOffline()) {
       setIsLoadingLectures(false);
       return;
     }
@@ -2528,7 +2528,7 @@ function ResultsContent() {
               {/* Playlist Videos Drawer (Shown below video on Mobile, Right sidebar on Laptop/PC) */}
               {isPlaylistLecture && (
                 <div
-                  className={`flex-col bg-slate-950/90 border-t lg:border-t-0 lg:border-l border-slate-800 flex-1 min-h-0 lg:flex-none lg:w-80 xl:w-96 lg:max-h-[70vh] ${
+                  className={`flex-col bg-slate-950/90 border-t lg:border-t-0 lg:border-l border-slate-800 flex-1 min-h-0 lg:flex-none lg:w-80 xl:w-96 lg:h-full ${
                     isPseudoFullscreen ? 'hidden' : 'flex landscape:hidden lg:landscape:flex'
                   }`}
                 >

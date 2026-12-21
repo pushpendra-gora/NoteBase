@@ -93,10 +93,36 @@ namespace NoteBaseSetup
             return true;
         }
 
+        private static void StopRunningLauncherProcesses()
+        {
+            try
+            {
+                string procName = Path.GetFileNameWithoutExtension(SetupMeta.AppExeName);
+                if (string.IsNullOrEmpty(procName)) return;
+                foreach (Process p in Process.GetProcessesByName(procName))
+                {
+                    try
+                    {
+                        if (p.Id == Process.GetCurrentProcess().Id) continue;
+                        try { p.CloseMainWindow(); } catch { }
+                        if (!p.WaitForExit(1500))
+                        {
+                            try { p.Kill(); } catch { }
+                            p.WaitForExit(2000);
+                        }
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+        }
+
         public static string Install(bool createDesktopShortcut, bool createStartMenuShortcut)
         {
             string installDir = GetDefaultInstallDir();
             Directory.CreateDirectory(installDir);
+            StopRunningLauncherProcesses();
 
             string appExePath = Path.Combine(installDir, SetupMeta.AppExeName);
             string iconPath = Path.Combine(installDir, "app.ico");
@@ -129,6 +155,7 @@ namespace NoteBaseSetup
 
         public static void Uninstall(bool removeProfileData)
         {
+            StopRunningLauncherProcesses();
             try
             {
                 string desktopShortcut = GetDesktopShortcutPath();
@@ -176,10 +203,14 @@ namespace NoteBaseSetup
                 }
             }
             catch { }
+        }
 
-            // Schedule cleanup of the running Uninstall.exe after process exits
+        public static void ScheduleSelfCleanup(bool removeProfileData)
+        {
+            // Schedule cleanup of the running Uninstall.exe after UI confirmation returns and process exits
             try
             {
+                string installDir = GetDefaultInstallDir();
                 string selfExe = Assembly.GetExecutingAssembly().Location;
                 if (!string.IsNullOrEmpty(selfExe) && selfExe.StartsWith(installDir, StringComparison.OrdinalIgnoreCase))
                 {
@@ -538,6 +569,7 @@ namespace NoteBaseSetup
                         MessageBoxIcon.Information
                     );
                 }
+                InstallerCore.ScheduleSelfCleanup(true);
                 return 0;
             }
 

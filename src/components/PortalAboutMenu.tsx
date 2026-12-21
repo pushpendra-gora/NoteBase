@@ -67,6 +67,7 @@ export default function PortalAboutMenu({
   }, [resetIssueForm]);
 
   const hasPushedHistoryRef = useRef(false);
+  const ignoreNextPopCountRef = useRef(0);
   const anyPortalModalOpen = aboutOpen || issueOpen;
 
   useEffect(() => {
@@ -77,6 +78,7 @@ export default function PortalAboutMenu({
     } else if (!anyPortalModalOpen && hasPushedHistoryRef.current) {
       hasPushedHistoryRef.current = false;
       if (window.history.state?.modal === 'portal-about') {
+        ignoreNextPopCountRef.current += 1;
         window.history.back();
       }
     }
@@ -94,6 +96,15 @@ export default function PortalAboutMenu({
     };
 
     const handlePopState = () => {
+      if (ignoreNextPopCountRef.current > 0) {
+        ignoreNextPopCountRef.current -= 1;
+        return;
+      }
+      if (issueSubmittingRef.current) {
+        window.history.pushState({ modal: 'portal-about' }, '');
+        hasPushedHistoryRef.current = true;
+        return;
+      }
       hasPushedHistoryRef.current = false;
       setMenuOpen(false);
       setAboutOpen(false);

@@ -32,9 +32,12 @@ export default function DarkPdfCanvasViewer({
   const canvasRefs = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const renderedPagesRef = useRef<Set<number>>(new Set());
   const renderingPagesRef = useRef<Set<number>>(new Set());
+  const renderTasksRef = useRef<Set<{ cancel: () => void }>>(new Set());
   const pdfDocRef = useRef<any>(null);
+  const lastContainerWidthRef = useRef<number>(0);
 
   const [pages, setPages] = useState<PageMeta[]>([]);
+  const [resizeTick, setResizeTick] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
 
@@ -51,6 +54,7 @@ export default function DarkPdfCanvasViewer({
     setIsLoading(true);
     setLoadFailed(false);
 
+    let loadingTask: { destroy: () => Promise<void> } | null = null;
     const loadPdf = async () => {
       try {
         const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -63,10 +67,11 @@ export default function DarkPdfCanvasViewer({
         const buffer = await resp.arrayBuffer();
         if (cancelled) return;
 
-        const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
-        const pdfDoc = await loadingTask.promise;
+        const activeLoadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
+        loadingTask = activeLoadingTask;
+        const pdfDoc = await activeLoadingTask.promise;
         if (cancelled) {
-          void loadingTask.destroy().catch(() => {});
+          void activeLoadingTask.destroy().catch(() => {});
           return;
         }
         pdfDocRef.current = pdfDoc;
@@ -111,13 +116,40 @@ export default function DarkPdfCanvasViewer({
 
     return () => {
       cancelled = true;
-      const doc = pdfDocRef.current;
+      renderTasksRef.current.forEach((task) => {
+        try {
+          task.cancel();
+        } catch {}
+      });
+      renderTasksRef.current.clear();
       pdfDocRef.current = null;
-      if (doc && typeof doc.destroy === 'function') {
-        void doc.destroy().catch(() => {});
+      if (loadingTask && typeof loadingTask.destroy === 'function') {
+        void loadingTask.destroy().catch(() => {});
       }
     };
   }, [blobUrl]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    lastContainerWidthRef.current = container.clientWidth || 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ro = new ResizeObserver(() => {
+      const nextWidth = container.clientWidth || 0;
+      if (nextWidth <= 0 || Math.abs(nextWidth - lastContainerWidthRef.current) < 20) return;
+      lastContainerWidthRef.current = nextWidth;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        renderedPagesRef.current.clear();
+        setResizeTick((t) => t + 1);
+      }, 120);
+    });
+    ro.observe(container);
+    return () => {
+      if (timer) clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     const pdfDoc = pdfDocRef.current;
@@ -138,10 +170,11 @@ export default function DarkPdfCanvasViewer({
       if (!canvas) return;
       renderingPagesRef.current.add(pageNum);
 
+      let renderTask: { promise: Promise<void>; cancel: () => void } | null = null;
       try {
         const page = await pdfDoc.getPage(pageNum);
         if (cancelled) return;
-        const containerW = Math.max(320, Math.min(820, (container.clientWidth || 780) - 24));
+        const containerW = Math.max(280, Math.min(820, (container.clientWidth || 780) - 24));
         const baseVp = page.getViewport({ scale: 1 });
         const cssScale = containerW / (baseVp.width || 595);
         const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
@@ -149,21 +182,25 @@ export default function DarkPdfCanvasViewer({
 
         canvas.width = Math.max(1, Math.floor(renderVp.width));
         canvas.height = Math.max(1, Math.floor(renderVp.height));
-        canvas.style.width = `${Math.floor(baseVp.width * cssScale)}px`;
-        canvas.style.height = `${Math.floor(baseVp.height * cssScale)}px`;
 
         const ctx = canvas.getContext('2d', { alpha: false });
         if (!ctx) return;
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        await page.render({ canvasContext: ctx, viewport: renderVp }).promise;
+        const task = page.render({ canvasContext: ctx, viewport: renderVp });
+        renderTask = task;
+        renderTasksRef.current.add(task);
+        await task.promise;
         if (!cancelled) {
           renderedPagesRef.current.add(pageNum);
         }
       } catch {
         // Ignore transient cancellation errors when switching pages/documents quickly
       } finally {
+        if (renderTask) {
+          renderTasksRef.current.delete(renderTask);
+        }
         renderingPagesRef.current.delete(pageNum);
       }
     };
@@ -180,6 +217,12 @@ export default function DarkPdfCanvasViewer({
       }
       return () => {
         cancelled = true;
+        renderTasksRef.current.forEach((task) => {
+          try {
+            task.cancel();
+          } catch {}
+        });
+        renderTasksRef.current.clear();
       };
     }
 
@@ -204,9 +247,15 @@ export default function DarkPdfCanvasViewer({
 
     return () => {
       cancelled = true;
+      renderTasksRef.current.forEach((task) => {
+        try {
+          task.cancel();
+        } catch {}
+      });
+      renderTasksRef.current.clear();
       observer.disconnect();
     };
-  }, [pages]);
+  }, [pages, resizeTick]);
 
   if (loadFailed) {
     return (
@@ -239,6 +288,7 @@ export default function DarkPdfCanvasViewer({
           style={{
             filter: darkFilter,
             width: 'min(820px, 100%)',
+            height: 'auto',
             aspectRatio: `${p.width} / ${p.height}`,
           }}
           className="block rounded shadow-none max-w-full bg-white shrink-0"

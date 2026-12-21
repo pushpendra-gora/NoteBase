@@ -2635,7 +2635,7 @@ export default function AdminPage() {
             showToast(`Failed to delete "${fileName}" from database.`, 'error');
             return;
           }
-          if (recentMaterials.some(m => m.id === id)) {
+          if (typeFilter === 'Lectures' && recentMaterials.some(m => m.id === id)) {
             recentServerOffsetRef.current = Math.max(0, recentServerOffsetRef.current - 1);
           }
           setMaterials(prev => prev.filter(m => m.id !== id));
@@ -2708,7 +2708,7 @@ export default function AdminPage() {
       new Map([...recentMaterials, ...materials].map((m) => [m.id, m])).values()
     );
     const targets = mergedPool.filter(m => selectedMaterialIds.includes(m.id));
-    const downloadable = targets.filter(m => m.file_url || m.link);
+    const downloadable = targets.filter(m => m.file_url || m.file_path || m.link);
     if (downloadable.length === 0) {
       showToast('None of the selected files have downloadable attachments.', 'error');
       return;
@@ -2778,7 +2778,9 @@ export default function AdminPage() {
         const failedCount = results.length - deletedIds.size;
 
         if (deletedIds.size > 0) {
-          const removedFromRecentCount = recentMaterials.filter(m => deletedIds.has(m.id)).length;
+          const removedFromRecentCount = recentMaterials.filter(
+            (m) => deletedIds.has(m.id) && (typeFilter === 'Lectures' ? m.type === 'Lectures' : m.type !== 'Lectures')
+          ).length;
           if (removedFromRecentCount > 0) {
             recentServerOffsetRef.current = Math.max(0, recentServerOffsetRef.current - removedFromRecentCount);
           }
@@ -3111,6 +3113,8 @@ export default function AdminPage() {
     setPassword('');
     setShowLoginPassword(false);
     setLoginError('');
+    recentMaterialsAbortRef.current?.abort();
+    recentMaterialsSeqRef.current += 1;
     setMaterials([]);
     setHasSyncedAllMaterials(false);
     setRecentMaterials([]);

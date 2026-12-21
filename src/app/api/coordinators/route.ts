@@ -58,6 +58,7 @@ export async function GET(req: NextRequest) {
         .from('coordinators')
         .select('id, name, branch, year, initials, mobile_number, status, created_at')
         .order('created_at', { ascending: false })
+        .order('id', { ascending: true })
     );
 
     if (error && isMissingMobileColumnError(error)) {
@@ -66,6 +67,7 @@ export async function GET(req: NextRequest) {
           .from('coordinators')
           .select('id, name, branch, year, initials, status, created_at')
           .order('created_at', { ascending: false })
+          .order('id', { ascending: true })
       );
       data = fallback.data;
       error = fallback.error;

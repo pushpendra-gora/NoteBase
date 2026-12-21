@@ -227,11 +227,17 @@ export function validateFileMetadataOnly(
     ext = '';
   }
 
-  // Android content providers sometimes supply extensionless display names paired with a valid MIME type
+  // Android content providers sometimes supply extensionless display names paired with a valid MIME type.
+  // Match canonical defaultMime first so shared fallbacks (text/plain on csv, vnd.ms-excel on xlsx, vnd.ms-powerpoint on pptx) do not shadow txt/xls/ppt.
   if (!ext && normalizedMime) {
-    const inferredEntry = Object.entries(EXTENSION_MIME_MAP).find(([, entry]) =>
-      entry.allowedMimes.includes(normalizedMime)
+    const exactDefaultEntry = Object.entries(EXTENSION_MIME_MAP).find(
+      ([, entry]) => entry.defaultMime === normalizedMime
     );
+    const inferredEntry =
+      exactDefaultEntry ||
+      Object.entries(EXTENSION_MIME_MAP).find(([, entry]) =>
+        entry.allowedMimes.includes(normalizedMime)
+      );
     if (inferredEntry) {
       ext = inferredEntry[0];
     }
