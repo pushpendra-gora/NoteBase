@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -41,8 +42,53 @@ namespace NoteBaseDesktop
 
         private static string _cacheDir;
         private static string _sessionToken;
+        private static string _browserPath;
+        private static bool _browserIsEdge;
+        private static string _profileDir;
         private static TcpListener _listener;
         private static volatile bool _running;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool SystemParametersInfo(int uiAction, int uiParam, ref RECT pvParam, int fWinIni);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        public static void ConfigureDesktopBrowser(string browserPath, bool isEdge, string profileDir)
+        {
+            _browserPath = browserPath;
+            _browserIsEdge = isEdge;
+            _profileDir = profileDir;
+        }
 
         private static readonly Regex DriveDRegex = new Regex(@"/file/d/([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
         private static readonly Regex DriveIdRegex = new Regex(@"[?&]id=([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
@@ -223,6 +269,45 @@ namespace NoteBaseDesktop
                     {
                         RemoveFromCache(safeId);
                         WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true}");
+                        return;
+                    }
+
+                    if (method == "POST" && path == "/open-external")
+                    {
+                        string extUrl = query.ContainsKey("url") ? query["url"] : "";
+                        if (!IsAllowedExternalOpenUrl(extUrl))
+                        {
+                            WriteJsonResponse(stream, 403, allowedOrigin, "{\"error\":\"External host not allowed\"}");
+                            return;
+                        }
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+                            WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true}");
+                        }
+                        catch
+                        {
+                            WriteJsonResponse(stream, 500, allowedOrigin, "{\"error\":\"Unable to open browser\"}");
+                        }
+                        return;
+                    }
+
+                    if (method == "POST" && path == "/open-gemini-split")
+                    {
+                        string extUrl = query.ContainsKey("url") ? query["url"] : "https://gemini.google.com/app";
+                        if (!IsAllowedExternalOpenUrl(extUrl))
+                        {
+                            WriteJsonResponse(stream, 403, allowedOrigin, "{\"error\":\"External host not allowed\"}");
+                            return;
+                        }
+                        if (TryOpenGeminiSplitWindow(extUrl))
+                        {
+                            WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true,\"split\":true}");
+                        }
+                        else
+                        {
+                            WriteJsonResponse(stream, 500, allowedOrigin, "{\"error\":\"Unable to open Gemini split window\"}");
+                        }
                         return;
                     }
 
@@ -421,6 +506,142 @@ namespace NoteBaseDesktop
                 || h.EndsWith(".supabase.co")
                 || h.EndsWith(".supabase.in")
                 || h == "notebase-sigma.vercel.app";
+        }
+
+        private static bool IsAllowedExternalOpenUrl(string rawUrl)
+        {
+            Uri parsed;
+            if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out parsed)) return false;
+            if (parsed.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
+            string h = parsed.Host.ToLowerInvariant();
+            return h == "gemini.google.com" || h == "aistudio.google.com";
+        }
+
+        private static RECT GetPrimaryWorkArea()
+        {
+            var r = new RECT { Left = 0, Top = 0, Right = 1280, Bottom = 800 };
+            try
+            {
+                SystemParametersInfo(0x0030, 0, ref r, 0);
+            }
+            catch { }
+            if (r.Right - r.Left < 400 || r.Bottom - r.Top < 300)
+            {
+                r = new RECT { Left = 0, Top = 0, Right = 1280, Bottom = 800 };
+            }
+            return r;
+        }
+
+        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, params string[] keywords)
+        {
+            IntPtr found = IntPtr.Zero;
+            try
+            {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    if (hWnd == excludeHwnd || !IsWindowVisible(hWnd)) return true;
+                    int len = GetWindowTextLength(hWnd);
+                    if (len <= 0) return true;
+                    var sb = new StringBuilder(len + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    foreach (string kw in keywords)
+                    {
+                        if (!string.IsNullOrEmpty(kw) && title.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            found = hWnd;
+                            return false;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
+        private static void SnapWindowToRect(IntPtr hWnd, int x, int y, int width, int height)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            try
+            {
+                ShowWindow(hWnd, 9);
+                MoveWindow(hWnd, x, y, width, height, true);
+                SetForegroundWindow(hWnd);
+            }
+            catch { }
+        }
+
+        private static bool TryOpenGeminiSplitWindow(string extUrl)
+        {
+            try
+            {
+                RECT work = GetPrimaryWorkArea();
+                int workW = work.Right - work.Left;
+                int workH = work.Bottom - work.Top;
+                int leftW = workW / 2;
+                int rightX = work.Left + leftW;
+                int rightW = workW - leftW;
+
+                IntPtr noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, PortalConfig.AppTitle, "NoteBase");
+                if (noteBaseHwnd != IntPtr.Zero)
+                {
+                    SnapWindowToRect(noteBaseHwnd, work.Left, work.Top, leftW, workH);
+                }
+
+                IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, "Gemini");
+                if (existingGemini != IntPtr.Zero)
+                {
+                    SnapWindowToRect(existingGemini, rightX, work.Top, rightW, workH);
+                    return true;
+                }
+
+                if (!string.IsNullOrEmpty(_browserPath) && File.Exists(_browserPath) && !string.IsNullOrEmpty(_profileDir))
+                {
+                    string extraEdgeFlags = _browserIsEdge ? " --disable-features=msEdgeSidebarV2" : "";
+                    string args = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "--app=\"{0}\" --user-data-dir=\"{1}\" --window-position={2},{3} --window-size={4},{5} --no-first-run --no-default-browser-check{6}",
+                        extUrl,
+                        _profileDir,
+                        rightX,
+                        work.Top,
+                        rightW,
+                        workH,
+                        extraEdgeFlags
+                    );
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = _browserPath,
+                        Arguments = args,
+                        UseShellExecute = false,
+                        WorkingDirectory = Path.GetDirectoryName(_browserPath) ?? Environment.CurrentDirectory
+                    };
+                    Process.Start(psi);
+
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        for (int attempt = 0; attempt < 20; attempt++)
+                        {
+                            Thread.Sleep(220);
+                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, "Gemini", "Google Gemini", "Sign in - Google");
+                            if (gHwnd != IntPtr.Zero)
+                            {
+                                SnapWindowToRect(gHwnd, rightX, work.Top, rightW, workH);
+                                break;
+                            }
+                        }
+                    });
+                    return true;
+                }
+
+                Process.Start(new ProcessStartInfo(extUrl) { UseShellExecute = true });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static bool LooksLikePdf(byte[] bytes)
@@ -754,6 +975,7 @@ namespace NoteBaseDesktop
 
                     bool isEdge;
                     string browserPath = FindChromiumBrowser(out isEdge);
+                    DesktopCacheServer.ConfigureDesktopBrowser(browserPath, isEdge, profileDir);
                     Process browserProc = null;
                     if (!string.IsNullOrEmpty(browserPath))
                     {

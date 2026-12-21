@@ -84,14 +84,13 @@ function formatIstTimestamp(): string {
   }
 }
 
-/**
- * Sends a real-time Telegram Bot alert on every Admin login attempt (success & failure).
- * Reads `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ADMIN_CHAT_ID` strictly on the server.
- */
-export async function notifyAdminLoginAttempt(
-  req: NextRequest,
-  payload: AdminLoginAlertPayload
-): Promise<void> {
+function truncateTelegramField(raw: string | null | undefined, maxLen: number): string {
+  const clean = (raw || '').trim();
+  if (!clean) return '(empty)';
+  return clean.length > maxLen ? `${clean.slice(0, Math.max(0, maxLen - 3))}...` : clean;
+}
+
+async function sendTelegramAdminAlert(lines: string[]): Promise<void> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const chatIdsRaw = (process.env.TELEGRAM_ADMIN_CHAT_ID || process.env.TELEGRAM_CHAT_ID || '').trim();
   if (!botToken || !chatIdsRaw) {
@@ -106,6 +105,34 @@ export async function notifyAdminLoginAttempt(
     return;
   }
 
+  const text = lines.join('\n');
+  const endpoint = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
+
+  await Promise.all(
+    chatIds.map((chatId) =>
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => null)
+    )
+  );
+}
+
+/**
+ * Sends a real-time Telegram Bot alert on every Admin login attempt (success & failure).
+ * Reads `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ADMIN_CHAT_ID` strictly on the server.
+ */
+export async function notifyAdminLoginAttempt(
+  req: NextRequest,
+  payload: AdminLoginAlertPayload
+): Promise<void> {
   const clientIp = getClientIp(req);
 
   // Prevent repeated rate-limit flood notifications from spamming Telegram within 60s for the same IP
@@ -146,22 +173,121 @@ export async function notifyAdminLoginAttempt(
     ...(payload.detail ? [`<b>Reason:</b> ${escapeTelegramHtml(payload.detail)}`] : []),
   ];
 
-  const text = lines.join('\n');
-  const endpoint = `https://api.telegram.org/bot${encodeURIComponent(botToken)}/sendMessage`;
+  await sendTelegramAdminAlert(lines);
+}
 
-  await Promise.all(
-    chatIds.map((chatId) =>
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal: AbortSignal.timeout(3500),
-      }).catch(() => null)
-    )
-  );
+export interface StudentIssueAlertPayload {
+  id: string;
+  studentName: string;
+  year: string;
+  branch: string;
+  subject: string;
+  description: string;
+}
+
+/**
+ * Sends an instant Telegram Bot alert to Admin whenever a Student submits an issue.
+ */
+export async function notifyStudentIssueSubmitted(
+  req: NextRequest,
+  payload: StudentIssueAlertPayload
+): Promise<void> {
+  const clientIp = getClientIp(req);
+  const geo = resolveVercelGeoLocation(req);
+  const host = (req.headers.get('host') || 'NoteBase').trim().slice(0, 80);
+
+  const lines = [
+    '🎓 <b>New Student Issue Sent to Admin</b>',
+    '',
+    `<b>Student:</b> ${escapeTelegramHtml(truncateTelegramField(payload.studentName, 100))}`,
+    `<b>Scope:</b> ${escapeTelegramHtml(truncateTelegramField(payload.year, 40))} • ${escapeTelegramHtml(truncateTelegramField(payload.branch, 80))}`,
+    `<b>Title:</b> ${escapeTelegramHtml(truncateTelegramField(payload.subject, 160))}`,
+    `<b>Issue Details:</b>\n${escapeTelegramHtml(truncateTelegramField(payload.description, 1500))}`,
+    '',
+    `<b>Issue ID:</b> <code>${escapeTelegramHtml(payload.id)}</code>`,
+    `<b>IP Address:</b> <code>${escapeTelegramHtml(clientIp)}</code>`,
+    ...(geo ? [`<b>Approx Location:</b> ${escapeTelegramHtml(geo)}`] : []),
+    `<b>Portal Host:</b> <code>${escapeTelegramHtml(host)}</code>`,
+    `<b>Time:</b> ${escapeTelegramHtml(formatIstTimestamp())}`,
+  ];
+
+  await sendTelegramAdminAlert(lines);
+}
+
+export interface CoordinatorIssueAlertPayload {
+  id: string;
+  coordinatorName: string;
+  coordinatorId?: string | null;
+  year: string;
+  branch: string;
+  subject: string;
+  description: string;
+}
+
+/**
+ * Sends an instant Telegram Bot alert to Admin whenever a Coordinator submits an issue.
+ */
+export async function notifyCoordinatorIssueSubmitted(
+  req: NextRequest,
+  payload: CoordinatorIssueAlertPayload
+): Promise<void> {
+  const clientIp = getClientIp(req);
+  const host = (req.headers.get('host') || 'NoteBase').trim().slice(0, 80);
+  const coordLabel = payload.coordinatorId
+    ? `${truncateTelegramField(payload.coordinatorName, 100)} (${payload.coordinatorId})`
+    : truncateTelegramField(payload.coordinatorName, 100);
+
+  const lines = [
+    '🛠️ <b>New Coordinator Issue Sent to Admin</b>',
+    '',
+    `<b>Coordinator:</b> ${escapeTelegramHtml(coordLabel)}`,
+    `<b>Scope:</b> ${escapeTelegramHtml(truncateTelegramField(payload.year, 40))} • ${escapeTelegramHtml(truncateTelegramField(payload.branch, 80))}`,
+    `<b>Subject:</b> ${escapeTelegramHtml(truncateTelegramField(payload.subject, 160))}`,
+    `<b>Issue Details:</b>\n${escapeTelegramHtml(truncateTelegramField(payload.description, 1500))}`,
+    '',
+    `<b>Issue ID:</b> <code>${escapeTelegramHtml(payload.id)}</code>`,
+    `<b>IP Address:</b> <code>${escapeTelegramHtml(clientIp)}</code>`,
+    `<b>Portal Host:</b> <code>${escapeTelegramHtml(host)}</code>`,
+    `<b>Time:</b> ${escapeTelegramHtml(formatIstTimestamp())}`,
+  ];
+
+  await sendTelegramAdminAlert(lines);
+}
+
+export interface CoordinatorMessageAlertPayload {
+  id: string;
+  senderName: string;
+  coordinatorId?: string | null;
+  year: string;
+  branch: string;
+  message: string;
+}
+
+/**
+ * Sends an instant Telegram Bot alert to Admin whenever a Coordinator sends a direct message in Talk to Admin.
+ */
+export async function notifyCoordinatorMessageToAdmin(
+  req: NextRequest,
+  payload: CoordinatorMessageAlertPayload
+): Promise<void> {
+  const clientIp = getClientIp(req);
+  const host = (req.headers.get('host') || 'NoteBase').trim().slice(0, 80);
+  const coordLabel = payload.coordinatorId
+    ? `${truncateTelegramField(payload.senderName, 100)} (${payload.coordinatorId})`
+    : truncateTelegramField(payload.senderName, 100);
+
+  const lines = [
+    '💬 <b>Coordinator Message Sent to Admin</b>',
+    '',
+    `<b>Coordinator:</b> ${escapeTelegramHtml(coordLabel)}`,
+    `<b>Scope:</b> ${escapeTelegramHtml(truncateTelegramField(payload.year, 40))} • ${escapeTelegramHtml(truncateTelegramField(payload.branch, 80))}`,
+    `<b>Message:</b>\n${escapeTelegramHtml(truncateTelegramField(payload.message, 1500))}`,
+    '',
+    `<b>Message ID:</b> <code>${escapeTelegramHtml(payload.id)}</code>`,
+    `<b>IP Address:</b> <code>${escapeTelegramHtml(clientIp)}</code>`,
+    `<b>Portal Host:</b> <code>${escapeTelegramHtml(host)}</code>`,
+    `<b>Time:</b> ${escapeTelegramHtml(formatIstTimestamp())}`,
+  ];
+
+  await sendTelegramAdminAlert(lines);
 }

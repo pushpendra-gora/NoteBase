@@ -145,6 +145,24 @@ export async function removeDesktopCachedFile(docId: string): Promise<void> {
   } catch {}
 }
 
+export async function openGeminiViaDesktopBridge(geminiUrl: string): Promise<boolean> {
+  const cfg = getDesktopCacheConfig();
+  if (!cfg || !geminiUrl) return false;
+  try {
+    const res = await fetch(
+      `http://127.0.0.1:${cfg.port}/open-gemini-split?url=${encodeURIComponent(geminiUrl)}`,
+      {
+        method: 'POST',
+        headers: { 'X-NoteBase-Token': cfg.token },
+        signal: AbortSignal.timeout(4500),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function enforceIndexedDbCacheCap(_protectedDocId?: string): Promise<void> {
   // Unlimited offline cache: retain all opened files until deleted on the server.
 }

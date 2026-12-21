@@ -4,6 +4,8 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.pdf.PdfRenderer;
@@ -55,6 +57,8 @@ public class NativePdfViewerView extends View {
     private final Paint placeholderPaint = new Paint();
     private final Paint hudBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hudTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final ColorMatrixColorFilter darkPageColorFilter;
+    private boolean darkModeEnabled = false;
 
     private final RectF drawRect = new RectF();
     private final RectF hudRect = new RectF();
@@ -137,14 +141,29 @@ public class NativePdfViewerView extends View {
             }
         };
 
-        this.pageBgPaint.setColor(Color.WHITE);
-        this.pageBgPaint.setStyle(Paint.Style.FILL);
+        // Hue-preserving luminance invert + contrast curve so white/off-white paper turns pure black
+        // and typed text / pen & pencil handwriting turns sharp white while preserving ink colors.
+        ColorMatrix invertHueMatrix = new ColorMatrix(new float[]{
+                0.574f, -1.430f, -0.144f, 0f, 255f,
+                -0.426f, -0.430f, -0.144f, 0f, 255f,
+                -0.426f, -1.430f, 0.856f, 0f, 255f,
+                0f, 0f, 0f, 1f, 0f
+        });
+        float contrast = 1.22f;
+        float offset = -24f;
+        ColorMatrix contrastMatrix = new ColorMatrix(new float[]{
+                contrast, 0f, 0f, 0f, offset,
+                0f, contrast, 0f, 0f, offset,
+                0f, 0f, contrast, 0f, offset,
+                0f, 0f, 0f, 1f, 0f
+        });
+        ColorMatrix combinedDark = new ColorMatrix();
+        combinedDark.setConcat(contrastMatrix, invertHueMatrix);
+        this.darkPageColorFilter = new ColorMatrixColorFilter(combinedDark);
 
-        this.pageBorderPaint.setColor(Color.parseColor("#CBD5E1"));
+        this.pageBgPaint.setStyle(Paint.Style.FILL);
         this.pageBorderPaint.setStyle(Paint.Style.STROKE);
         this.pageBorderPaint.setStrokeWidth(Math.max(1f, density));
-
-        this.placeholderPaint.setColor(Color.parseColor("#E2E8F0"));
         this.placeholderPaint.setStyle(Paint.Style.FILL);
 
         this.hudBgPaint.setColor(Color.argb(195, 15, 23, 42));
@@ -284,7 +303,24 @@ public class NativePdfViewerView extends View {
             }
         });
 
-        setBackgroundColor(Color.parseColor("#F1F5F9"));
+        applyThemeColors(false);
+    }
+
+    private void applyThemeColors(boolean enabled) {
+        this.darkModeEnabled = enabled;
+        this.bitmapPaint.setColorFilter(enabled ? this.darkPageColorFilter : null);
+        this.pageBgPaint.setColor(enabled ? Color.BLACK : Color.WHITE);
+        this.pageBorderPaint.setColor(Color.parseColor(enabled ? "#27272A" : "#CBD5E1"));
+        this.placeholderPaint.setColor(Color.parseColor(enabled ? "#0B0B0D" : "#E2E8F0"));
+        setBackgroundColor(enabled ? Color.BLACK : Color.parseColor("#F1F5F9"));
+    }
+
+    public void setDarkMode(boolean enabled) {
+        if (this.darkModeEnabled == enabled) {
+            return;
+        }
+        applyThemeColors(enabled);
+        invalidate();
     }
 
     public void openPdfFile(File file, OpenListener listener) {

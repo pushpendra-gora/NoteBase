@@ -8,6 +8,7 @@ import {
   verifyActiveStaffSession,
 } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
+import { notifyCoordinatorMessageToAdmin } from '@/lib/telegramAlert';
 
 export const dynamic = 'force-dynamic';
 
@@ -290,6 +291,17 @@ export async function POST(req: NextRequest) {
       }
       console.error('Coordinator messages POST DB error:', error);
       return NextResponse.json({ success: false, error: 'Failed to send message.' }, { status: 500 });
+    }
+
+    if (senderRole === 'coordinator') {
+      await notifyCoordinatorMessageToAdmin(req, {
+        id: data?.id || row.id,
+        senderName,
+        coordinatorId,
+        year: targetYear,
+        branch: targetBranch,
+        message: rawMessage,
+      });
     }
 
     return NextResponse.json({ success: true, message: data || row }, { status: 201 });

@@ -11,6 +11,7 @@ import {
 } from '@/lib/serverAuth';
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
+import { notifyCoordinatorIssueSubmitted } from '@/lib/telegramAlert';
 
 export const dynamic = 'force-dynamic';
 
@@ -232,6 +233,15 @@ export async function POST(req: NextRequest) {
 
     await recordPersistentFailedAttempt(client, rateKey, 15, 10 * 60 * 1000);
     await adjustMaterialCounts(client, { openIssues: 1 });
+    await notifyCoordinatorIssueSubmitted(req, {
+      id: payload.id,
+      coordinatorName,
+      coordinatorId,
+      year,
+      branch,
+      subject,
+      description,
+    });
 
     return NextResponse.json({
       success: true,

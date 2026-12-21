@@ -10,6 +10,7 @@ import {
 } from '@/lib/serverAuth';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '@/data/notesData';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
+import { notifyStudentIssueSubmitted } from '@/lib/telegramAlert';
 
 export const dynamic = 'force-dynamic';
 
@@ -199,6 +200,14 @@ export async function POST(req: NextRequest) {
 
     await recordPersistentFailedAttempt(client, rateKey, 5, 10 * 60 * 1000);
     await adjustMaterialCounts(client, { openStudentIssues: 1 });
+    await notifyStudentIssueSubmitted(req, {
+      id: payload.id,
+      studentName,
+      year,
+      branch,
+      subject,
+      description,
+    });
 
     return NextResponse.json({
       success: true,

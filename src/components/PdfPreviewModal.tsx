@@ -8,6 +8,9 @@ import {
   Download,
   ExternalLink,
   Loader2,
+  Moon,
+  Sparkles,
+  Sun,
   X,
   ZoomIn,
   ZoomOut,
@@ -38,9 +41,12 @@ import {
   isDesktopCacheBridgeActive,
   isDeviceOffline,
   markDocAsCachedOffline,
+  openGeminiViaDesktopBridge,
   saveOfflineFileBlob,
   waitForAndroidBridgeReady,
 } from '../lib/offlineCache';
+import { copyToClipboard } from '../lib/clipboard';
+import { useNoteBaseTheme } from '../lib/theme';
 
 export interface PdfPreviewDoc {
   id: string;
@@ -187,6 +193,11 @@ export default function PdfPreviewModal({
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [offlineBlobUrl, setOfflineBlobUrl] = useState<string | null>(null);
+  const { isDark } = useNoteBaseTheme();
+  const [overrideOriginalInDark, setOverrideOriginalInDark] = useState(false);
+  const [geminiNotice, setGeminiNotice] = useState<{ text: string; blocked?: boolean } | null>(null);
+  const [geminiContextCopied, setGeminiContextCopied] = useState(false);
+  const docDarkActive = isDark && !overrideOriginalInDark;
 
   const fileCategory = useMemo(
     () => (doc ? detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path) : 'pdf'),
@@ -415,6 +426,9 @@ export default function PdfPreviewModal({
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
+    setOverrideOriginalInDark(false);
+    setGeminiNotice(null);
+    setGeminiContextCopied(false);
 
     let cancelled = false;
     let activeObjectUrl: string | null = null;
@@ -1099,6 +1113,7 @@ export default function PdfPreviewModal({
         if (cancelled) return;
         const ratios = computeRatios();
         try {
+          activeBridge.setPdfDarkMode?.(docDarkActive);
           activeBridge.openNativePdf(doc.id, rawUrl, ratios.left, ratios.top, ratios.width, ratios.height);
         } catch {
           (window as any).onNativePdfFallback?.(doc.id);
@@ -1141,6 +1156,14 @@ export default function PdfPreviewModal({
     };
   }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId, isCsvDoc]);
 
+  // Sync client-side native Android PDF dark mode whenever doc or reader toggle changes
+  useEffect(() => {
+    if (!doc || !isAndroidStudentApp() || !isAndroidBridgeReady()) return;
+    try {
+      getAndroidBridge()?.setPdfDarkMode?.(docDarkActive);
+    } catch {}
+  }, [doc, docDarkActive]);
+
   if (!doc) return null;
 
   const safeEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory);
@@ -1180,6 +1203,19 @@ export default function PdfPreviewModal({
   const usingDriveIframeFallbackForImage =
     !offlineBlobUrl && fileCategory === 'image' && imageFallbackStep >= imageCandidates.length && Boolean(driveFileId && trustedFallbackEmbedUrl);
 
+  // Pure client-side GPU CSS filters (zero server/Vercel usage):
+  // Converts white/off-white paper & ruled handwritten notebooks into pure dark background + crisp white ink/handwriting
+  const docEmbedDarkFilter =
+    docDarkActive && !isLecturePreview
+      ? 'invert(1) hue-rotate(180deg) contrast(1.12) brightness(1.03)'
+      : undefined;
+  const docImageDarkFilter = docDarkActive
+    ? 'invert(1) hue-rotate(180deg) contrast(1.2) brightness(1.06)'
+    : undefined;
+  const docHtmlDarkFilter = docDarkActive
+    ? 'invert(1) hue-rotate(180deg) contrast(1.08) brightness(1.02)'
+    : undefined;
+
   const adjustZoom = (delta: number) => {
     setZoomLevel((prev) => {
       const next = Math.min(300, Math.max(100, prev + delta));
@@ -1187,6 +1223,81 @@ export default function PdfPreviewModal({
       if (next === 100) setPanPosition({ x: 0, y: 0 });
       return next;
     });
+  };
+
+  const buildGeminiContextText = (): string => {
+    const snippet = textContent
+      ? textContent.replace(/\s+/g, ' ').trim().slice(0, 1200)
+      : '';
+    const lines = [
+      `Document: ${doc.title}`,
+      ...(doc.subtitle ? [`Subject / Context: ${doc.subtitle}`] : []),
+      ...(rawSourceUrl ? [`File Link: ${rawSourceUrl}`] : []),
+      ...(snippet ? ['', 'Excerpt:', snippet] : []),
+      '',
+      'Please help me understand and answer questions about this note:',
+    ];
+    return lines.join('\n');
+  };
+
+  const handleOpenSideGemini = async () => {
+    // Gemini feature is intentionally restricted to Website and Windows Laptop .exe (disabled in Android APK)
+    if (isAndroidStudentApp()) return;
+
+    const targetUrl = 'https://gemini.google.com/app';
+    const contextText = buildGeminiContextText();
+    const copied = await copyToClipboard(contextText);
+    if (copied) {
+      setGeminiContextCopied(true);
+      setTimeout(() => setGeminiContextCopied(false), 2000);
+    }
+
+    // 1. Inside Windows Desktop .exe: snap NoteBase Left 50% + Gemini Right 50% with user's Google account
+    if (isDesktopCacheBridgeActive()) {
+      const openedSplit = await openGeminiViaDesktopBridge(targetUrl);
+      if (openedSplit) {
+        setGeminiNotice({
+          text: copied
+            ? 'Gemini opened side-by-side (Right 50%) with your Google account. Note context copied — press Ctrl+V in Gemini if needed.'
+            : 'Gemini opened side-by-side (Right 50%) with your device Google account.',
+        });
+        return;
+      }
+    }
+
+    // 2. Website (Desktop/Laptop browser): open docked right-half window beside this PDF
+    if (typeof window !== 'undefined') {
+      const isDesktopWidth = window.innerWidth >= 768;
+      let popup: Window | null = null;
+      if (isDesktopWidth) {
+        const availW = window.screen?.availWidth || 1280;
+        const availH = window.screen?.availHeight || 800;
+        const availLeft = (window.screen as { availLeft?: number })?.availLeft || 0;
+        const availTop = (window.screen as { availTop?: number })?.availTop || 0;
+        const rightW = Math.max(420, Math.floor(availW / 2));
+        const leftPos = availLeft + (availW - rightW);
+        const features = `popup=yes,noopener,noreferrer,width=${rightW},height=${availH},left=${leftPos},top=${availTop},resizable=yes,scrollbars=yes`;
+        popup = window.open(targetUrl, 'notebase_gemini_side', features);
+      } else {
+        popup = window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      }
+
+      if (popup) {
+        try {
+          popup.focus();
+        } catch {}
+        setGeminiNotice({
+          text: copied
+            ? 'Gemini opened beside this file using your browser Google account. Note context copied — press Ctrl+V in Gemini.'
+            : 'Gemini opened beside this file using your browser Google account.',
+        });
+      } else {
+        setGeminiNotice({
+          text: 'Pop-up was blocked by browser — click "Open Gemini" on the right to launch with your Google account.',
+          blocked: true,
+        });
+      }
+    }
   };
 
   return (
@@ -1233,6 +1344,28 @@ export default function PdfPreviewModal({
           </div>
 
           <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
+            {!isAndroidStudentApp() && hasPdfSource && !isLecturePreview && (
+              <button
+                type="button"
+                onClick={handleOpenSideGemini}
+                className="inline-flex items-center space-x-1 px-2 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                title="Open Gemini side-by-side using your device Google account (no API key or client ID)"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>Gemini</span>
+              </button>
+            )}
+            {isDark && hasPdfSource && !isLecturePreview && !previewError && (
+              <button
+                type="button"
+                onClick={() => setOverrideOriginalInDark((prev) => !prev)}
+                className="inline-flex items-center space-x-1 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-200/80 hover:bg-slate-300 text-slate-800 text-[11px] font-semibold transition-colors cursor-pointer"
+                title={docDarkActive ? 'Switch document pages back to Original Light colors' : 'Switch document pages back to Dark Mode'}
+              >
+                {docDarkActive ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{docDarkActive ? 'Dark Pages' : 'Original'}</span>
+              </button>
+            )}
             {fileCategory === 'image' && hasPdfSource && (
               <div className="inline-flex items-center bg-slate-200/70 rounded-xl p-0.5 mr-1">
                 <button
@@ -1309,13 +1442,64 @@ export default function PdfPreviewModal({
           </div>
         </div>
 
-        {/* FILE VIEWER BODY (PDF, Image, or Sandboxed HTML strictly inside the 4-sided border) */}
+        {/* Optional Side-by-Side Gemini Notice Bar (Website & Laptop .exe only) */}
+        {!isAndroidStudentApp() && geminiNotice && (
+          <div
+            className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs shrink-0 select-none ${
+              geminiNotice.blocked
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-indigo-50 border-indigo-200 text-indigo-950'
+            }`}
+          >
+            <div className="flex items-center space-x-2 min-w-0 flex-1">
+              <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span className="truncate font-medium">{geminiNotice.text}</span>
+            </div>
+            <div className="flex items-center space-x-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  const ok = await copyToClipboard(buildGeminiContextText());
+                  if (ok) {
+                    setGeminiContextCopied(true);
+                    setTimeout(() => setGeminiContextCopied(false), 1800);
+                  }
+                }}
+                className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold cursor-pointer"
+              >
+                {geminiContextCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                <span>{geminiContextCopied ? 'Copied' : 'Copy Context'}</span>
+              </button>
+              <a
+                href="https://gemini.google.com/app"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Open Gemini</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setGeminiNotice(null)}
+                className="p-1 rounded-lg hover:bg-black/5 text-slate-500 cursor-pointer"
+                aria-label="Dismiss Gemini notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* FILE VIEWER BODY */}
         <div
           ref={pdfContainerRef}
           onTouchStart={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchStart : undefined}
           onTouchMove={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchMove : undefined}
           onTouchEnd={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchEnd : undefined}
-          className={`flex-1 min-h-0 w-full bg-slate-100 relative flex flex-col ${
+          className={`flex-1 w-full h-full relative flex flex-col ${
+            docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-slate-100'
+          } ${
             fileCategory === 'image' && !usingDriveIframeFallbackForImage
               ? 'overflow-hidden select-none'
               : 'overflow-auto [-webkit-overflow-scrolling:touch]'
@@ -1405,7 +1589,9 @@ export default function PdfPreviewModal({
                       transformOrigin: 'center center',
                       transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
                     }}
-                    className="flex-1 w-full h-full flex items-center justify-center p-2 sm:p-6 bg-slate-900/95"
+                    className={`flex-1 w-full h-full flex items-center justify-center p-2 sm:p-6 ${
+                      docDarkActive ? 'bg-black' : 'bg-slate-900/95'
+                    }`}
                   >
                     {usingDriveIframeFallbackForImage ? (
                       <iframe
@@ -1416,6 +1602,7 @@ export default function PdfPreviewModal({
                           setIsIframeLoading(false);
                           onWebLoaded?.(doc.id, false);
                         }}
+                        style={docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
                         className="w-full h-full flex-1 border-0 bg-white rounded-lg"
                       />
                     ) : currentImageSrc ? (
@@ -1423,6 +1610,7 @@ export default function PdfPreviewModal({
                         src={currentImageSrc}
                         alt={doc.title}
                         draggable={false}
+                        style={docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
                         onLoad={() => {
                           setIsIframeLoading(false);
                           onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
@@ -1479,7 +1667,11 @@ export default function PdfPreviewModal({
                   )}
                 </>
               ) : isCsvDoc && parsedCsv !== null ? (
-                <div className="flex-1 w-full h-full flex flex-col bg-white min-h-0">
+                <div
+                  className={`flex-1 w-full h-full flex flex-col min-h-0 ${
+                    docDarkActive ? 'bg-black text-zinc-100' : '!bg-white !text-slate-800'
+                  }`}
+                >
                   <div className="px-4 py-2 bg-emerald-50/70 border-b border-emerald-100 flex items-center justify-between text-[11px] font-semibold text-emerald-800 shrink-0">
                     <span>
                       CSV Spreadsheet • {parsedCsv.rows.length} rows
@@ -1501,17 +1693,33 @@ export default function PdfPreviewModal({
                     </button>
                   </div>
                   <div className="flex-1 overflow-auto [-webkit-overflow-scrolling:touch]">
-                    <table className="min-w-full border-collapse text-xs text-slate-800">
-                      <thead className="sticky top-0 bg-slate-100 z-10 shadow-[0_1px_0_0_#e2e8f0]">
+                    <table
+                      className={`min-w-full border-collapse text-xs ${
+                        docDarkActive ? 'text-zinc-100' : '!text-slate-800'
+                      }`}
+                    >
+                      <thead
+                        className={`sticky top-0 z-10 ${
+                          docDarkActive ? 'bg-zinc-950 shadow-[0_1px_0_0_#27272a]' : '!bg-slate-100 shadow-[0_1px_0_0_#e2e8f0]'
+                        }`}
+                      >
                         {parsedCsv.rows[0] && (
                           <tr>
-                            <th className="px-2.5 py-2 text-left text-[10px] font-bold text-slate-400 border-r border-slate-200 bg-slate-100 w-10">
+                            <th
+                              className={`px-2.5 py-2 text-left text-[10px] font-bold border-r w-10 ${
+                                docDarkActive
+                                  ? 'text-zinc-400 border-zinc-800 bg-zinc-950'
+                                  : '!text-slate-400 !border-slate-200 !bg-slate-100'
+                              }`}
+                            >
                               #
                             </th>
                             {parsedCsv.rows[0].map((cell, ci) => (
                               <th
                                 key={ci}
-                                className="px-3 py-2 text-left font-bold text-slate-700 border-r border-slate-200 whitespace-nowrap"
+                                className={`px-3 py-2 text-left font-bold border-r whitespace-nowrap ${
+                                  docDarkActive ? 'text-zinc-100 border-zinc-800' : '!text-slate-700 !border-slate-200'
+                                }`}
                               >
                                 {cell || `Col ${ci + 1}`}
                               </th>
@@ -1521,7 +1729,18 @@ export default function PdfPreviewModal({
                       </thead>
                       <tbody>
                         {parsedCsv.rows.slice(1).map((row, ri) => (
-                          <tr key={ri} className={ri % 2 === 0 ? 'bg-white' : 'bg-slate-50/70'}>
+                          <tr
+                            key={ri}
+                            className={
+                              docDarkActive
+                                ? ri % 2 === 0
+                                  ? 'bg-black'
+                                  : 'bg-zinc-950'
+                                : ri % 2 === 0
+                                ? '!bg-white'
+                                : '!bg-slate-50/70'
+                            }
+                          >
                             <td className="px-2.5 py-1.5 text-[10px] font-medium text-slate-400 border-t border-r border-slate-100 tabular-nums">
                               {ri + 2}
                             </td>
@@ -1541,7 +1760,11 @@ export default function PdfPreviewModal({
                   </div>
                 </div>
               ) : fileCategory === 'text' && textContent !== null ? (
-                <div className="flex-1 w-full h-full flex flex-col bg-white min-h-0">
+                <div
+                  className={`flex-1 w-full h-full flex flex-col min-h-0 ${
+                    docDarkActive ? 'bg-black' : '!bg-white'
+                  }`}
+                >
                   <div className="px-4 py-2 bg-sky-50/70 border-b border-sky-100 flex items-center justify-between text-[11px] font-semibold text-sky-800 shrink-0">
                     <span>Plain Text Viewer • {textContent.split(/\r?\n/).length} lines</span>
                     <button
@@ -1558,14 +1781,22 @@ export default function PdfPreviewModal({
                       <span>{textCopied ? 'Copied' : 'Copy Text'}</span>
                     </button>
                   </div>
-                  <div className="flex-1 overflow-auto [-webkit-overflow-scrolling:touch] p-4 sm:p-6 bg-white">
-                    <pre className="text-xs sm:text-sm font-mono text-slate-800 whitespace-pre-wrap break-words leading-relaxed select-text">
+                  <div
+                    className={`flex-1 overflow-auto [-webkit-overflow-scrolling:touch] p-4 sm:p-6 ${
+                      docDarkActive ? 'bg-black' : '!bg-white'
+                    }`}
+                  >
+                    <pre
+                      className={`text-xs sm:text-sm font-mono whitespace-pre-wrap break-words leading-relaxed select-text ${
+                        docDarkActive ? 'text-white' : '!text-slate-800'
+                      }`}
+                    >
                       {textContent}
                     </pre>
                   </div>
                 </div>
               ) : fileCategory === 'html' ? (
-                <div className="flex-1 w-full h-full flex flex-col bg-white">
+                <div className={`flex-1 w-full h-full flex flex-col ${docDarkActive ? 'bg-black' : 'bg-white'}`}>
                   {htmlContent !== null ? (
                     <iframe
                       title={doc.title}
@@ -1575,6 +1806,7 @@ export default function PdfPreviewModal({
                         setIsIframeLoading(false);
                         onWebLoadedRef.current?.(doc.id, isHtmlOfflineCached);
                       }}
+                      style={docHtmlDarkFilter ? { filter: docHtmlDarkFilter } : undefined}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
                   ) : trustedHtmlEmbedUrl ? (
@@ -1586,6 +1818,7 @@ export default function PdfPreviewModal({
                         setIsIframeLoading(false);
                         onWebLoadedRef.current?.(doc.id, false);
                       }}
+                      style={docHtmlDarkFilter ? { filter: docHtmlDarkFilter } : undefined}
                       className="w-full h-full flex-1 border-0 bg-white"
                       allow="fullscreen"
                     />
@@ -1616,6 +1849,7 @@ export default function PdfPreviewModal({
                           setIsIframeLoading(false);
                           onWebLoadedRef.current?.(doc.id, true);
                         }}
+                        style={docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
                         className="w-full h-full flex-1 border-0 bg-white"
                         allow="fullscreen"
                       />
@@ -1628,6 +1862,7 @@ export default function PdfPreviewModal({
                           setIsIframeLoading(false);
                           onWebLoadedRef.current?.(doc.id, false);
                         }}
+                        style={docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
                         className="w-full h-full flex-1 border-0 bg-white"
                         sandbox={
                           isLecturePreview

@@ -3,6 +3,8 @@ package com.notebase.student;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.DownloadManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -96,6 +98,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean hasRetriedOfflineCache = false;
     private boolean hasMainFrameError = false;
     private boolean wasPdfOverlayVisibleBeforeFullscreen = false;
+    private boolean hasNativePdfLoaded = false;
     private boolean networkCallbackRegistered = false;
     private boolean isActivityResumed = false;
     private volatile boolean isEvaluatingBackPress = false;
@@ -585,6 +588,7 @@ public class MainActivity extends AppCompatActivity {
                 boolean closedNativePdfSync = false;
                 if (pdfNativeContainer != null && pdfNativeContainer.getVisibility() == View.VISIBLE) {
                     pdfSessionToken++;
+                    hasNativePdfLoaded = false;
                     pdfNativeContainer.setVisibility(View.GONE);
                     if (nativePdfViewerView != null) {
                         nativePdfViewerView.closeDocument();
@@ -654,6 +658,8 @@ public class MainActivity extends AppCompatActivity {
                 + "openNativePdf:function(a,u,l,tp,w,h){return b.openNativePdf(t,a,u,l,tp,w,h);},"
                 + "updatePdfBounds:function(l,tp,w,h){return b.updatePdfBounds(t,l,tp,w,h);},"
                 + "closeNativePdf:function(){return b.closeNativePdf(t);},"
+                + "setPdfDarkMode:function(d){if(b.setPdfDarkMode)return b.setPdfDarkMode(t,Boolean(d));},"
+                + "setNativePdfOverlayVisible:function(v){if(b.setNativePdfOverlayVisible)return b.setNativePdfOverlayVisible(t,Boolean(v));},"
                 + "isPdfCachedOnDisk:function(a){return b.isPdfCachedOnDisk(t,a);},"
                 + "getCachedPdfMeta:function(a){return b.getCachedPdfMeta(t,a);},"
                 + "removeCachedPdf:function(a){return b.removeCachedPdf(t,a);},"
@@ -1420,6 +1426,17 @@ public class MainActivity extends AppCompatActivity {
         return bridgeSecret.equals(token) && isBridgeOriginTrusted();
     }
 
+    private void applyPdfDarkModeUi(boolean enabled) {
+        if (nativePdfViewerView != null) {
+            nativePdfViewerView.setDarkMode(enabled);
+        }
+        if (pdfNativeContainer != null) {
+            pdfNativeContainer.setBackgroundColor(
+                    enabled ? android.graphics.Color.BLACK : android.graphics.Color.parseColor("#F1F5F9")
+            );
+        }
+    }
+
     /**
      * Native Android JavascriptInterface bridging offline PDF cache, PdfRenderer zoom viewer,
      * offline Downloads export, and native YouTube launcher to the NoteBase web UI.
@@ -1459,9 +1476,17 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 final long token = ++pdfSessionToken;
+                hasNativePdfLoaded = false;
                 applyPdfOverlayBounds(leftRatio, topRatio, widthRatio, heightRatio);
                 pdfNativeContainer.setVisibility(View.GONE);
                 nativePdfViewerView.closeDocument();
+                webView.evaluateJavascript(
+                        "(function(){try{return document.documentElement.classList.contains('dark')||localStorage.getItem('notebase_theme')==='dark';}catch(e){return false;}})()",
+                        val -> {
+                            boolean isDarkTheme = "true".equalsIgnoreCase(val);
+                            applyPdfDarkModeUi(isDarkTheme);
+                        }
+                );
 
                 pdfCacheManager.getOrDownloadPdf(docId, pdfUrl, new PdfCacheManager.LoadCallback() {
                     @Override
@@ -1491,6 +1516,7 @@ public class MainActivity extends AppCompatActivity {
                                 if (pdfCacheManager != null) {
                                     runIoSafe(() -> pdfCacheManager.savePdfMeta(docId, pageCount, fileBytes));
                                 }
+                                hasNativePdfLoaded = true;
                                 pdfNativeContainer.setVisibility(View.VISIBLE);
                                 webView.evaluateJavascript(
                                         "if (window.onNativePdfReady) { window.onNativePdfReady("
@@ -1505,6 +1531,7 @@ public class MainActivity extends AppCompatActivity {
                                 if (pdfCacheManager != null) {
                                     runIoSafe(() -> pdfCacheManager.removePdf(docId));
                                 }
+                                hasNativePdfLoaded = false;
                                 wasPdfOverlayVisibleBeforeFullscreen = false;
                                 pdfNativeContainer.setVisibility(View.GONE);
                                 if (webView != null && isTrustedAppUrl(webView.getUrl())) {
@@ -1521,6 +1548,7 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onFallbackToWeb(String reason) {
                         if (token != pdfSessionToken || isFinishing() || isDestroyed()) return;
+                        hasNativePdfLoaded = false;
                         wasPdfOverlayVisibleBeforeFullscreen = false;
                         pdfNativeContainer.setVisibility(View.GONE);
                         if (webView != null && isTrustedAppUrl(webView.getUrl())) {
@@ -1554,10 +1582,34 @@ public class MainActivity extends AppCompatActivity {
             closeNativePdfInternal();
         }
 
+        @JavascriptInterface
+        public void setPdfDarkMode(String tokenArg, boolean enabled) {
+            if (!isValidBridgeRequest(tokenArg)) return;
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    applyPdfDarkModeUi(enabled);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void setNativePdfOverlayVisible(String tokenArg, boolean visible) {
+            if (!isValidBridgeRequest(tokenArg)) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || pdfNativeContainer == null) return;
+                if (visible && hasNativePdfLoaded) {
+                    pdfNativeContainer.setVisibility(View.VISIBLE);
+                } else {
+                    pdfNativeContainer.setVisibility(View.GONE);
+                }
+            });
+        }
+
         private void closeNativePdfInternal() {
             runOnUiThread(() -> {
                 if (webView == null || !isTrustedAppUrl(webView.getUrl())) return;
                 pdfSessionToken++;
+                hasNativePdfLoaded = false;
                 wasPdfOverlayVisibleBeforeFullscreen = false;
                 if (pdfNativeContainer != null) {
                     pdfNativeContainer.setVisibility(View.GONE);
