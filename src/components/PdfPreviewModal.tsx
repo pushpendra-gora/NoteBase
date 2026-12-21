@@ -197,7 +197,6 @@ export default function PdfPreviewModal({
   const { isDark } = useNoteBaseTheme();
   const [docDarkOverride, setDocDarkOverride] = useState<boolean | null>(null);
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
-  const [geminiNotice, setGeminiNotice] = useState<{ text: string; blocked?: boolean } | null>(null);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
 
@@ -430,7 +429,6 @@ export default function PdfPreviewModal({
     setPreviewError(null);
     setDocDarkOverride(null);
     setDarkPdfCanvasFallback(false);
-    setGeminiNotice(null);
     setGeminiContextCopied(false);
 
     let cancelled = false;
@@ -1261,11 +1259,6 @@ export default function PdfPreviewModal({
         setTimeout(() => setGeminiContextCopied(false), 2500);
       }
       if (openedSplit) {
-        setGeminiNotice({
-          text: copied
-            ? 'PDF details copied! Gemini opened on Right 50% — press Ctrl+V in Gemini to paste.'
-            : 'Gemini opened on Right 50% with your device Google account.',
-        });
         return;
       }
     }
@@ -1299,19 +1292,6 @@ export default function PdfPreviewModal({
       if (copied) {
         setGeminiContextCopied(true);
         setTimeout(() => setGeminiContextCopied(false), 2500);
-      }
-
-      if (popup) {
-        setGeminiNotice({
-          text: copied
-            ? 'PDF details copied! Gemini opened beside this file — press Ctrl+V in Gemini to paste.'
-            : 'Gemini opened beside this file using your browser Google account.',
-        });
-      } else {
-        setGeminiNotice({
-          text: 'Pop-up was blocked by browser — click "Open Gemini" on the right to launch with your Google account.',
-          blocked: true,
-        });
       }
     }
   };
@@ -1467,55 +1447,6 @@ export default function PdfPreviewModal({
             </button>
           </div>
         </div>
-
-        {/* Optional Side-by-Side Gemini Notice Bar (Website & Laptop .exe only) */}
-        {!isAndroidStudentApp() && geminiNotice && (
-          <div
-            className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs shrink-0 select-none ${
-              geminiNotice.blocked
-                ? 'bg-amber-50 border-amber-200 text-amber-900'
-                : 'bg-indigo-50 border-indigo-200 text-indigo-950'
-            }`}
-          >
-            <div className="flex items-center space-x-2 min-w-0 flex-1">
-              <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-              <span className="truncate font-medium">{geminiNotice.text}</span>
-            </div>
-            <div className="flex items-center space-x-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={async () => {
-                  const ok = await copyToClipboard(buildGeminiContextText());
-                  if (ok) {
-                    setGeminiContextCopied(true);
-                    setTimeout(() => setGeminiContextCopied(false), 1800);
-                  }
-                }}
-                className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold cursor-pointer"
-              >
-                {geminiContextCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                <span>{geminiContextCopied ? 'Copied' : 'Copy Context'}</span>
-              </button>
-              <a
-                href="https://gemini.google.com/app"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold"
-              >
-                <ExternalLink className="w-3 h-3" />
-                <span>Open Gemini</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => setGeminiNotice(null)}
-                className="p-1 rounded-lg hover:bg-black/5 text-slate-500 cursor-pointer"
-                aria-label="Dismiss Gemini notice"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* FILE VIEWER BODY */}
         <div
