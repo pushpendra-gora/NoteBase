@@ -197,8 +197,6 @@ export default function PdfPreviewModal({
   const { isDark } = useNoteBaseTheme();
   const [docDarkOverride, setDocDarkOverride] = useState<boolean | null>(null);
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
-  const [showGeminiPromptPanel, setShowGeminiPromptPanel] = useState(false);
-  const [geminiCustomPrompt, setGeminiCustomPrompt] = useState('');
   const [geminiNotice, setGeminiNotice] = useState<{ text: string; blocked?: boolean } | null>(null);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
@@ -432,8 +430,6 @@ export default function PdfPreviewModal({
     setPreviewError(null);
     setDocDarkOverride(null);
     setDarkPdfCanvasFallback(false);
-    setShowGeminiPromptPanel(false);
-    setGeminiCustomPrompt('');
     setGeminiNotice(null);
     setGeminiContextCopied(false);
 
@@ -1247,25 +1243,12 @@ export default function PdfPreviewModal({
     return lines.join('\n');
   };
 
-  const handleToggleGeminiPanel = () => {
-    if (isAndroidStudentApp()) return;
-    setShowGeminiPromptPanel((prev) => {
-      const next = !prev;
-      if (next) {
-        setGeminiCustomPrompt((curr) => (curr.trim() ? curr : buildGeminiContextText()));
-        setGeminiContextCopied(false);
-        setGeminiNotice(null);
-      }
-      return next;
-    });
-  };
-
-  const handleOpenSideGemini = async (overrideText?: string) => {
+  const handleOpenSideGemini = async () => {
     // Gemini feature is intentionally restricted to Website and Windows Laptop .exe (disabled in Android APK)
     if (isAndroidStudentApp()) return;
 
     const targetUrl = 'https://gemini.google.com/app';
-    const contextText = (overrideText ?? geminiCustomPrompt).trim() || buildGeminiContextText();
+    const contextText = buildGeminiContextText();
 
     // 1. Inside Windows Desktop .exe: snap NoteBase Left 50% + Gemini Right 50% with user's Google account
     if (isDesktopCacheBridgeActive()) {
@@ -1278,7 +1261,6 @@ export default function PdfPreviewModal({
         setTimeout(() => setGeminiContextCopied(false), 2500);
       }
       if (openedSplit) {
-        setShowGeminiPromptPanel(false);
         setGeminiNotice({
           text: copied
             ? 'PDF details copied! Gemini opened on Right 50% — press Ctrl+V in Gemini to paste.'
@@ -1320,7 +1302,6 @@ export default function PdfPreviewModal({
       }
 
       if (popup) {
-        setShowGeminiPromptPanel(false);
         setGeminiNotice({
           text: copied
             ? 'PDF details copied! Gemini opened beside this file — press Ctrl+V in Gemini to paste.'
@@ -1382,16 +1363,18 @@ export default function PdfPreviewModal({
             {!isAndroidStudentApp() && hasPdfSource && !isLecturePreview && (
               <button
                 type="button"
-                onClick={handleToggleGeminiPanel}
-                className={`inline-flex items-center space-x-1 px-2 sm:px-3 py-1.5 rounded-xl text-white text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer ${
-                  showGeminiPromptPanel
-                    ? 'bg-slate-900 hover:bg-slate-800 ring-2 ring-indigo-400/70'
-                    : 'bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700'
-                }`}
-                title="First copy PDF details, then open Gemini side-by-side"
+                onClick={handleOpenSideGemini}
+                className="inline-flex items-center space-x-1 px-2 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                title="Copy PDF details and open Gemini side-by-side"
               >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span>Gemini</span>
+                {geminiContextCopied ? (
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {geminiContextCopied ? 'Copied!' : 'Copy & Open Gemini'}
+                </span>
               </button>
             )}
             {hasPdfSource && !isLecturePreview && !previewError && (
@@ -1485,65 +1468,6 @@ export default function PdfPreviewModal({
           </div>
         </div>
 
-        {/* Step-1 Copy Box before opening Gemini (Website & Laptop .exe only) */}
-        {!isAndroidStudentApp() && showGeminiPromptPanel && (
-          <div className="px-3.5 py-3 sm:px-6 bg-indigo-50/90 border-b border-indigo-200 space-y-2.5 shrink-0 select-text z-20">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center space-x-2 min-w-0">
-                <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                  Step 1: Copy PDF Details, then Gemini will open for Ctrl+V paste
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowGeminiPromptPanel(false)}
-                className="p-1 rounded-lg hover:bg-black/5 text-slate-500 cursor-pointer shrink-0"
-                aria-label="Close Gemini Copy Box"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <textarea
-              rows={3}
-              value={geminiCustomPrompt}
-              onChange={(e) => setGeminiCustomPrompt(e.target.value)}
-              placeholder="PDF details or your question..."
-              className="w-full px-3 py-2 rounded-xl border border-indigo-200 bg-white text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 resize-y"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-600 font-medium">
-                You can edit or add your question above before copying.
-              </span>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const text = geminiCustomPrompt.trim() || buildGeminiContextText();
-                    const ok = await copyToClipboard(text);
-                    if (ok) {
-                      setGeminiContextCopied(true);
-                      setTimeout(() => setGeminiContextCopied(false), 2500);
-                    }
-                  }}
-                  className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs font-semibold cursor-pointer"
-                >
-                  {geminiContextCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{geminiContextCopied ? 'Copied!' : 'Copy Details Only'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleOpenSideGemini(geminiCustomPrompt)}
-                  className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs font-bold shadow-sm cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy &amp; Open Gemini</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* Optional Side-by-Side Gemini Notice Bar (Website & Laptop .exe only) */}
         {!isAndroidStudentApp() && geminiNotice && (
           <div
@@ -1561,8 +1485,7 @@ export default function PdfPreviewModal({
               <button
                 type="button"
                 onClick={async () => {
-                  const text = geminiCustomPrompt.trim() || buildGeminiContextText();
-                  const ok = await copyToClipboard(text);
+                  const ok = await copyToClipboard(buildGeminiContextText());
                   if (ok) {
                     setGeminiContextCopied(true);
                     setTimeout(() => setGeminiContextCopied(false), 1800);
