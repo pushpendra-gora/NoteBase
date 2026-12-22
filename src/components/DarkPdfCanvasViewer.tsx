@@ -356,6 +356,39 @@ export default function DarkPdfCanvasViewer({
     }
   }, [pages, strokes, darkMode, zoomPercent, resizeTick, enableAnnotations, paintPageAnnotations]);
 
+  // Intercept laptop trackpad pinch (Ctrl+Wheel) & Ctrl+/-/0 so ONLY PDF pages zoom while header & toolbar stay fixed
+  useEffect(() => {
+    let wheelAccum = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      wheelAccum += e.deltaY;
+      if (Math.abs(wheelAccum) < 18) return;
+      const step = wheelAccum < 0 ? 10 : -10;
+      wheelAccum = 0;
+      setZoomPercent((z) => Math.max(50, Math.min(250, z + step)));
+    };
+    const onZoomKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        setZoomPercent((z) => Math.min(250, z + 25));
+      } else if (e.key === '-' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        setZoomPercent((z) => Math.max(50, z - 25));
+      } else if (e.key === '0' || e.code === 'Numpad0') {
+        e.preventDefault();
+        setZoomPercent(100);
+      }
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    window.addEventListener('keydown', onZoomKeyDown);
+    return () => {
+      window.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onZoomKeyDown);
+    };
+  }, []);
+
   // Ctrl+Z Undo shortcut when annotation toolbar is active
   useEffect(() => {
     if (!enableAnnotations) return;
@@ -743,6 +776,7 @@ export default function DarkPdfCanvasViewer({
     >
       {enableAnnotations && (
         <div
+          style={{ touchAction: 'pan-x pan-y' }}
           className={`shrink-0 px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 select-none z-20 ${
             darkMode
               ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
@@ -923,8 +957,8 @@ export default function DarkPdfCanvasViewer({
             >
               <button
                 type="button"
-                onClick={() => setZoomPercent((z) => Math.max(75, z - 25))}
-                disabled={zoomPercent <= 75}
+                onClick={() => setZoomPercent((z) => Math.max(50, z - 25))}
+                disabled={zoomPercent <= 50}
                 className="p-1.5 rounded-lg disabled:opacity-40 cursor-pointer hover:bg-black/10"
                 title="Zoom Out"
               >
@@ -940,8 +974,8 @@ export default function DarkPdfCanvasViewer({
               </button>
               <button
                 type="button"
-                onClick={() => setZoomPercent((z) => Math.min(200, z + 25))}
-                disabled={zoomPercent >= 200}
+                onClick={() => setZoomPercent((z) => Math.min(250, z + 25))}
+                disabled={zoomPercent >= 250}
                 className="p-1.5 rounded-lg disabled:opacity-40 cursor-pointer hover:bg-black/10"
                 title="Zoom In"
               >
@@ -1047,13 +1081,13 @@ export default function DarkPdfCanvasViewer({
 
       <div
         ref={containerRef}
-        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto px-2 sm:px-6 py-4 flex flex-col items-center gap-4 [-webkit-overflow-scrolling:touch] ${
+        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto px-2 sm:px-6 py-4 flex flex-col items-start gap-4 [-webkit-overflow-scrolling:touch] [overscroll-behavior:contain] ${
           darkMode ? 'bg-black' : 'bg-slate-200/80'
         }`}
       >
         {isLoading && (
           <div
-            className={`flex flex-col items-center justify-center py-20 space-y-3 ${
+            className={`flex flex-col items-center justify-center py-20 space-y-3 mx-auto ${
               darkMode ? 'text-zinc-300' : 'text-slate-600'
             }`}
           >
@@ -1068,7 +1102,7 @@ export default function DarkPdfCanvasViewer({
           return (
             <div
               key={p.pageNumber}
-              className={`relative shrink-0 rounded overflow-hidden ${
+              className={`relative shrink-0 mx-auto rounded overflow-hidden ${
                 darkMode ? 'bg-black' : 'bg-white shadow-md'
               }`}
               style={{

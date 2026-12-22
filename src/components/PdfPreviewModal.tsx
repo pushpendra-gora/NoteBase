@@ -1348,7 +1348,10 @@ export default function PdfPreviewModal({
       {/* Framed Container: Card overlay on mobile/tablet, full-screen edge-to-edge reader on Laptop/PC */}
       <div className="w-full h-full max-h-full max-w-5xl md:max-w-none rounded-2xl sm:rounded-3xl md:rounded-none border-2 sm:border-[3px] md:border-0 border-slate-700 bg-white shadow-2xl overflow-hidden flex flex-col relative z-10">
         {/* Static Header inside Framed Border */}
-        <div className="bg-slate-50 border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 shrink-0 z-30 select-none">
+        <div
+          style={{ touchAction: 'pan-x pan-y' }}
+          className="bg-slate-50 border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 shrink-0 z-30 select-none"
+        >
           <div className="space-y-0.5 min-w-0 flex-1">
             <div className="hidden md:flex items-center space-x-1.5 min-w-0">
               <span
@@ -1500,7 +1503,7 @@ export default function PdfPreviewModal({
           className={`flex-1 w-full h-full relative flex flex-col ${
             docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-slate-100'
           } ${
-            fileCategory === 'image' && !usingDriveIframeFallbackForImage
+            (fileCategory === 'image' && !usingDriveIframeFallbackForImage) || useInteractiveDesktopPdfCanvas
               ? 'overflow-hidden select-none'
               : 'overflow-auto [-webkit-overflow-scrolling:touch]'
           }`}
@@ -1878,14 +1881,18 @@ export default function PdfPreviewModal({
               ) : useWebPdfFallback ? (
                 <>
                   <div
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel / 100})`,
-                      transformOrigin: 'center center',
-                      transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
-                    }}
-                    className="flex-1 w-full h-full flex flex-col"
+                    style={
+                      useInteractiveDesktopPdfCanvas
+                        ? { width: '100%', height: '100%' }
+                        : {
+                            width: '100%',
+                            height: '100%',
+                            transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel / 100})`,
+                            transformOrigin: 'center center',
+                            transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
+                          }
+                    }
+                    className="flex-1 w-full h-full flex flex-col overflow-hidden"
                   >
                     {useInteractiveDesktopPdfCanvas && offlineBlobUrl ? (
                       <DarkPdfCanvasViewer
