@@ -136,9 +136,35 @@ export function getFileExtension(fileName: string): string {
   return clean.slice(lastDot + 1).toLowerCase();
 }
 
+export function isAllowedExtension(ext?: string): boolean {
+  if (!ext) return false;
+  return ALLOWED_EXTENSIONS.has(ext.toLowerCase());
+}
+
 export function hasAllowedFileExtension(fileName?: string): boolean {
   const ext = getFileExtension(fileName || '');
   return Boolean(ext && ALLOWED_EXTENSIONS.has(ext));
+}
+
+function inferGoogleWorkspaceExt(raw?: string): string {
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (lower.includes('docs.google.com/spreadsheets/d/')) return 'xlsx';
+  if (lower.includes('docs.google.com/presentation/d/')) return 'pptx';
+  if (lower.includes('docs.google.com/document/d/')) return 'pdf';
+  return '';
+}
+
+export function mimeTypeToExtension(mimeType?: string): string {
+  const clean = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (!clean || clean === 'application/octet-stream' || clean === 'binary/octet-stream') return '';
+  for (const [ext, entry] of Object.entries(EXTENSION_MIME_MAP)) {
+    if (entry.defaultMime === clean) return ext;
+  }
+  for (const [ext, entry] of Object.entries(EXTENSION_MIME_MAP)) {
+    if (entry.allowedMimes.includes(clean)) return ext;
+  }
+  return '';
 }
 
 export function isPdfFile(fileName?: string, mimeType?: string): boolean {
@@ -149,10 +175,10 @@ export function isPdfFile(fileName?: string, mimeType?: string): boolean {
   return isPdfMime && !hasAllowedFileExtension(fileName);
 }
 
-export function resolveDocumentFilename(title: string, sourceFileName?: string): string {
+export function resolveDocumentFilename(title: string, sourceFileName?: string, cachedMimeType?: string): string {
   const cleanTitle = (title || 'document').trim() || 'document';
   const cleanSourceName = (sourceFileName || '').split(/[?#]/)[0].trim();
-  const sourceExt = getFileExtension(cleanSourceName);
+  const sourceExt = getFileExtension(cleanSourceName) || inferGoogleWorkspaceExt(sourceFileName) || mimeTypeToExtension(cachedMimeType);
   const validSourceExt = sourceExt && ALLOWED_EXTENSIONS.has(sourceExt) ? sourceExt : null;
   if (validSourceExt) {
     const titleExt = getFileExtension(cleanTitle);
@@ -174,16 +200,21 @@ export function resolveDocumentFilename(title: string, sourceFileName?: string):
 export function detectPreviewFileCategory(
   title?: string,
   fileUrl?: string,
-  filePath?: string
+  filePath?: string,
+  cachedMimeType?: string
 ): AllowedFileCategory {
   const candidates = [title, fileUrl, filePath];
   for (const raw of candidates) {
     if (!raw) continue;
     const withoutQuery = raw.split('#')[0].split('?')[0];
-    const ext = getFileExtension(withoutQuery);
+    const ext = getFileExtension(withoutQuery) || inferGoogleWorkspaceExt(raw);
     if (ext && EXTENSION_MIME_MAP[ext]) {
       return EXTENSION_MIME_MAP[ext].category;
     }
+  }
+  const mimeExt = mimeTypeToExtension(cachedMimeType);
+  if (mimeExt && EXTENSION_MIME_MAP[mimeExt]) {
+    return EXTENSION_MIME_MAP[mimeExt].category;
   }
   return 'pdf';
 }
@@ -191,17 +222,25 @@ export function detectPreviewFileCategory(
 export function getDocumentBadgeLabel(
   title?: string,
   fileUrl?: string,
-  filePath?: string
+  filePath?: string,
+  cachedMimeType?: string
 ): string {
   for (const raw of [title, fileUrl, filePath]) {
     if (!raw) continue;
-    const ext = getFileExtension(raw.split('#')[0].split('?')[0]);
+    const ext = getFileExtension(raw.split('#')[0].split('?')[0]) || inferGoogleWorkspaceExt(raw);
     if (ext && EXTENSION_MIME_MAP[ext]) {
       const cat = EXTENSION_MIME_MAP[ext].category;
       if (cat === 'image') return 'IMG';
       if (cat === 'html') return 'HTML';
       return ext.toUpperCase();
     }
+  }
+  const mimeExt = mimeTypeToExtension(cachedMimeType);
+  if (mimeExt && EXTENSION_MIME_MAP[mimeExt]) {
+    const cat = EXTENSION_MIME_MAP[mimeExt].category;
+    if (cat === 'image') return 'IMG';
+    if (cat === 'html') return 'HTML';
+    return mimeExt.toUpperCase();
   }
   return 'PDF';
 }

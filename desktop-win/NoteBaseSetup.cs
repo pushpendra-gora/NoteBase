@@ -4,6 +4,8 @@ using System.Drawing;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -93,8 +95,59 @@ namespace NoteBaseSetup
             return true;
         }
 
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        private static void ClosePortalBrowserWindows()
+        {
+            const uint WM_CLOSE = 0x0010;
+            bool closedAny = false;
+            try
+            {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    if (!IsWindowVisible(hWnd)) return true;
+                    var cls = new StringBuilder(128);
+                    GetClassName(hWnd, cls, cls.Capacity);
+                    if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)) return true;
+                    int len = GetWindowTextLength(hWnd);
+                    if (len <= 0) return true;
+                    var sb = new StringBuilder(len + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    if (title.IndexOf(SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase) >= 0
+                        && title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        closedAny = true;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (closedAny) Thread.Sleep(900);
+            }
+            catch { }
+        }
+
         private static void StopRunningLauncherProcesses()
         {
+            ClosePortalBrowserWindows();
             try
             {
                 string installDir = Path.GetFullPath(GetDefaultInstallDir()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -199,10 +252,15 @@ namespace NoteBaseSetup
             string installDir = GetDefaultInstallDir();
             string appExePath = Path.Combine(installDir, SetupMeta.AppExeName);
             string iconPath = Path.Combine(installDir, "app.ico");
+            string uninstallExePath = Path.Combine(installDir, "Uninstall.exe");
+            string selfExe = Assembly.GetExecutingAssembly().Location ?? "";
+            bool runningInstalledUninstall = !string.IsNullOrEmpty(selfExe)
+                && string.Equals(Path.GetFullPath(selfExe), Path.GetFullPath(uninstallExePath), StringComparison.OrdinalIgnoreCase);
             try
             {
                 if (File.Exists(appExePath)) File.Delete(appExePath);
                 if (File.Exists(iconPath)) File.Delete(iconPath);
+                if (!runningInstalledUninstall && File.Exists(uninstallExePath)) File.Delete(uninstallExePath);
                 if (removeProfileData)
                 {
                     string webProfile = Path.Combine(installDir, "WebProfile");
@@ -216,17 +274,22 @@ namespace NoteBaseSetup
 
         public static void ScheduleSelfCleanup(bool removeProfileData)
         {
-            // Schedule cleanup of the running Uninstall.exe after UI confirmation returns and process exits
+            // Schedule cleanup of Uninstall.exe and installDir after UI confirmation returns and process exits
             try
             {
                 string installDir = GetDefaultInstallDir();
-                string selfExe = Assembly.GetExecutingAssembly().Location;
-                if (!string.IsNullOrEmpty(selfExe) && selfExe.StartsWith(installDir, StringComparison.OrdinalIgnoreCase))
+                string uninstallExePath = Path.Combine(installDir, "Uninstall.exe");
+                string selfExe = Assembly.GetExecutingAssembly().Location ?? "";
+                bool runningFromInstallDir = !string.IsNullOrEmpty(selfExe)
+                    && selfExe.StartsWith(installDir, StringComparison.OrdinalIgnoreCase);
+
+                if (runningFromInstallDir || Directory.Exists(installDir))
                 {
                     string systemCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                    string targetUninstall = runningFromInstallDir ? selfExe : uninstallExePath;
                     string cmdArgs = removeProfileData
                         ? string.Format("/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{0}\"", installDir)
-                        : string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" & rmdir \"{1}\" 2>nul", selfExe, installDir);
+                        : string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" 2>nul & rmdir \"{1}\" 2>nul", targetUninstall, installDir);
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = File.Exists(systemCmd) ? systemCmd : "cmd.exe",

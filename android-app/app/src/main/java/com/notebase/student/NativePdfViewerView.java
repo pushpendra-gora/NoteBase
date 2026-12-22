@@ -427,6 +427,9 @@ public class NativePdfViewerView extends View {
         mainHandler.removeCallbacks(hideHudRunnable);
         mainHandler.removeCallbacks(settledRerenderRunnable);
         mainHandler.removeCallbacks(cachePressureRetryRunnable);
+        cachePressureRetryScheduled = false;
+        cachePressureRetries = 0;
+        downgradeTierOnSmallCache = false;
         scroller.forceFinished(true);
 
         final PdfRenderer rendererToClose = this.pdfRenderer;
@@ -776,8 +779,10 @@ public class NativePdfViewerView extends View {
             targetW = Math.max(120, Math.round(targetW * ratio));
         }
 
-        final int bmpW = targetW;
-        final int bmpH = targetH;
+        final int initialBmpW = targetW;
+        final int initialBmpH = targetH;
+        final int limitMaxW = maxW;
+        final int limitMaxH = maxH;
 
         try {
             renderExecutor.execute(() -> {
@@ -791,15 +796,44 @@ public class NativePdfViewerView extends View {
             }
             Bitmap bmp = null;
             PdfRenderer.Page page = null;
+            boolean dimensionsChanged = false;
+            int updatedW = 0;
+            int updatedH = 0;
             try {
                 synchronized (rendererLock) {
                     if (gen != documentGeneration || rGen != renderGeneration || pdfRenderer != renderer || isViewDestroyed) {
                         bmp = null;
                     } else {
-                        // PdfRenderer strictly requires ARGB_8888 (RGB_565 throws IllegalArgumentException)
-                        bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888);
-                        bmp.eraseColor(Color.WHITE);
                         page = renderer.openPage(pageIndex);
+                        int actualW = Math.max(1, page.getWidth());
+                        int actualH = Math.max(1, page.getHeight());
+                        int renderBmpW = initialBmpW;
+                        int renderBmpH = initialBmpH;
+
+                        if (pageIndex < pageNaturalWidths.length && pageIndex < pageNaturalHeights.length) {
+                            float prevAspect = (float) pageNaturalHeights[pageIndex] / (float) Math.max(1, pageNaturalWidths[pageIndex]);
+                            float actualAspect = (float) actualH / (float) actualW;
+                            if (Math.abs(actualAspect - prevAspect) > 0.01f || actualW != pageNaturalWidths[pageIndex] || actualH != pageNaturalHeights[pageIndex]) {
+                                dimensionsChanged = true;
+                                updatedW = actualW;
+                                updatedH = actualH;
+                                renderBmpW = Math.max(120, Math.round(basePageWidth * mult));
+                                renderBmpH = Math.max(120, Math.round(renderBmpW * actualAspect));
+                                if (renderBmpW > limitMaxW) {
+                                    float r = (float) limitMaxW / renderBmpW;
+                                    renderBmpW = limitMaxW;
+                                    renderBmpH = Math.max(120, Math.round(renderBmpH * r));
+                                }
+                                if (renderBmpH > limitMaxH) {
+                                    float r = (float) limitMaxH / renderBmpH;
+                                    renderBmpH = limitMaxH;
+                                    renderBmpW = Math.max(120, Math.round(renderBmpW * r));
+                                }
+                            }
+                        }
+                        // PdfRenderer strictly requires ARGB_8888 (RGB_565 throws IllegalArgumentException)
+                        bmp = Bitmap.createBitmap(renderBmpW, renderBmpH, Bitmap.Config.ARGB_8888);
+                        bmp.eraseColor(Color.WHITE);
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
                     }
                 }
@@ -819,11 +853,20 @@ public class NativePdfViewerView extends View {
             }
 
             final Bitmap rendered = bmp;
+            final boolean shouldRelayout = dimensionsChanged;
+            final int finalUpdatedW = updatedW;
+            final int finalUpdatedH = updatedH;
             mainHandler.post(() -> {
                 if (gen == documentGeneration && rGen == renderGeneration) {
                     inFlightKeys.remove(key);
                 }
                 if (gen == documentGeneration && rGen == renderGeneration && rendered != null && !rendered.isRecycled()) {
+                    if (shouldRelayout && pageIndex < pageNaturalWidths.length && pageIndex < pageNaturalHeights.length) {
+                        pageNaturalWidths[pageIndex] = finalUpdatedW;
+                        pageNaturalHeights[pageIndex] = finalUpdatedH;
+                        recomputePageLayout(getWidth());
+                        clampOffsets();
+                    }
                     bitmapCache.put(key, rendered);
                     invalidate();
                 } else if (rendered != null && !rendered.isRecycled()) {

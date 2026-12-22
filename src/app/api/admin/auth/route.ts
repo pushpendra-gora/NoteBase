@@ -11,6 +11,7 @@ import {
   getClientIp,
   hashPasswordAsync,
   isLatestPasswordHashFormat,
+  isMissingSessionColumnError,
   isSafeCredentialInput,
   isStrongPassword,
   recordPersistentFailedAttempt,
@@ -237,11 +238,21 @@ export async function POST(req: NextRequest) {
         ADMIN_SESSION_TTL_SECONDS
       );
 
-      const { data: updatedSessRows, error: sessErr } = await client
+      const expiresAtIso = new Date(Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000).toISOString();
+      let { data: updatedSessRows, error: sessErr } = await client
         .from('admin_credentials')
-        .update({ active_session_id: newSessionJti })
+        .update({ active_session_id: newSessionJti, session_expires_at: expiresAtIso })
         .eq('id', creds.id)
         .select('id');
+      if (sessErr && isMissingSessionColumnError(sessErr)) {
+        const legacySess = await client
+          .from('admin_credentials')
+          .update({ active_session_id: newSessionJti })
+          .eq('id', creds.id)
+          .select('id');
+        updatedSessRows = legacySess.data;
+        sessErr = legacySess.error;
+      }
       if (sessErr || !updatedSessRows || updatedSessRows.length === 0) {
         console.error('Admin session persistence error:', sessErr?.message || 'Admin row not found');
         await notifyAdminLoginAttempt(req, {
@@ -377,19 +388,35 @@ export async function POST(req: NextRequest) {
         ADMIN_SESSION_TTL_SECONDS
       );
 
+      const rotatedExpiresAtIso = new Date(
+        Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000
+      ).toISOString();
       const updatePayload: Record<string, any> = {
         updated_at: nowIso,
         active_session_id: rotatedJti,
+        session_expires_at: rotatedExpiresAtIso,
       };
       if (isIdChanging) updatePayload.id = targetId;
       if (hashedNewPassword) updatePayload.password = hashedNewPassword;
 
-      const { data: updatedRows, error: updateErr } = await client
+      let { data: updatedRows, error: updateErr } = await client
         .from('admin_credentials')
         .update(updatePayload)
         .eq('id', creds.id)
         .eq('active_session_id', session.jti)
         .select('id');
+      if (updateErr && isMissingSessionColumnError(updateErr)) {
+        const legacyPayload = { ...updatePayload };
+        delete legacyPayload.session_expires_at;
+        const legacyRes = await client
+          .from('admin_credentials')
+          .update(legacyPayload)
+          .eq('id', creds.id)
+          .eq('active_session_id', session.jti)
+          .select('id');
+        updatedRows = legacyRes.data;
+        updateErr = legacyRes.error;
+      }
 
       if (updateErr) {
         console.error('Admin credentials update error:', updateErr.message);
@@ -435,11 +462,23 @@ export async function POST(req: NextRequest) {
       if (session?.id && session?.jti) {
         const client = getSupabaseClient();
         if (client) {
-          const { error: logoutErr } = await client
+          let { error: logoutErr } = await client
             .from('admin_credentials')
-            .update({ active_session_id: null, updated_at: new Date().toISOString() })
+            .update({
+              active_session_id: null,
+              session_expires_at: null,
+              updated_at: new Date().toISOString(),
+            })
             .eq('id', session.id)
             .eq('active_session_id', session.jti);
+          if (logoutErr && isMissingSessionColumnError(logoutErr)) {
+            const legacyLogout = await client
+              .from('admin_credentials')
+              .update({ active_session_id: null, updated_at: new Date().toISOString() })
+              .eq('id', session.id)
+              .eq('active_session_id', session.jti);
+            logoutErr = legacyLogout.error;
+          }
           if (logoutErr) {
             console.warn('Admin logout DB revocation warning:', logoutErr.message);
           }

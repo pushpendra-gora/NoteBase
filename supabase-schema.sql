@@ -199,6 +199,7 @@ alter table public.admin_credentials add column if not exists active_drive_id te
 alter table public.admin_credentials add column if not exists gdrive_drives jsonb default '[]'::jsonb;
 alter table public.admin_credentials add column if not exists material_counts jsonb;
 alter table public.admin_credentials add column if not exists active_session_id text;
+alter table public.admin_credentials add column if not exists session_expires_at timestamp with time zone;
 alter table public.admin_credentials add column if not exists updated_at timestamp with time zone default timezone('utc'::text, now()) not null;
 
 -- Note: Initial Admin credentials must be seeded via `ADMIN_DEFAULT_PASSWORD` env var on first boot

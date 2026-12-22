@@ -53,8 +53,14 @@ namespace NoteBaseDesktop
         private static string _browserPath;
         private static bool _browserIsEdge;
         private static string _profileDir;
+        private static int _mainBrowserPid;
         private static int _lastGeminiPid;
         private static TcpListener _listener;
+
+        public static void SetMainBrowserPid(int pid)
+        {
+            _mainBrowserPid = pid;
+        }
         private static volatile bool _running;
         private static long _lastActivityUtcTicks = DateTime.UtcNow.Ticks;
 
@@ -141,6 +147,8 @@ namespace NoteBaseDesktop
         private static readonly Regex NameAttrRegex = new Regex(@"\bname\s*=\s*(?:[""']([^""']+)[""']|([^\s>]+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex ValueAttrRegex = new Regex(@"\bvalue\s*=\s*(?:[""']([^""']+)[""']|([^\s>]+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static int _listenPort = 0;
+
         public static int Start(string cacheDir, out string sessionToken)
         {
             try
@@ -171,6 +179,7 @@ namespace NoteBaseDesktop
             _running = true;
 
             int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _listenPort = port;
 
             var acceptThread = new Thread(AcceptLoop)
             {
@@ -371,6 +380,13 @@ namespace NoteBaseDesktop
                         return;
                     }
                     TouchActivity();
+
+                    string hostHeader = headers.ContainsKey("Host") ? headers["Host"].Trim() : "";
+                    if (!IsAllowedHostHeader(hostHeader))
+                    {
+                        WriteJsonResponse(stream, 403, "", "{\"error\":\"Forbidden host\"}");
+                        return;
+                    }
 
                     string origin = headers.ContainsKey("Origin") ? headers["Origin"].Trim() : "";
                     bool originAllowed = string.IsNullOrEmpty(origin) || IsAllowedOrigin(origin);
@@ -586,53 +602,15 @@ namespace NoteBaseDesktop
                         string binPath = Path.Combine(_cacheDir, safeId + ".bin");
                         string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
 
-                        byte[] cachedBytes = null;
+                        FileStream readyStream = null;
                         string cachedMime = "application/octet-stream";
 
-                        lock (CacheLock)
+                        if (TryOpenCachedFile(binPath, metaPath, expectedCategory, true, out readyStream, out cachedMime))
                         {
-                            if (File.Exists(binPath))
+                            using (readyStream)
                             {
-                                var fi = new FileInfo(binPath);
-                                if (fi.Length > 0)
-                                {
-                                    try
-                                    {
-                                        cachedBytes = File.ReadAllBytes(binPath);
-                                        cachedMime = ReadMimeMeta(metaPath);
-
-                                        bool corruptPdf = expectedCategory == "pdf" && !LooksLikePdf(cachedBytes);
-                                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel")
-                                            ? LooksLikeHtml(cachedBytes, cachedMime)
-                                            : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(cachedBytes, cachedMime) && cachedMime.ToLowerInvariant().Contains("html"));
-                                        if (corruptPdf || corruptNonHtml)
-                                        {
-                                            cachedBytes = null;
-                                            if (File.Exists(binPath)) File.Delete(binPath);
-                                            if (File.Exists(metaPath)) File.Delete(metaPath);
-                                        }
-                                        else
-                                        {
-                                            File.SetLastWriteTimeUtc(binPath, DateTime.UtcNow);
-                                            string sniffed = SniffMimeFromBytes(cachedBytes, cachedMime, expectedCategory);
-                                            if (!string.Equals(sniffed, cachedMime, StringComparison.OrdinalIgnoreCase))
-                                            {
-                                                cachedMime = sniffed;
-                                                try { File.WriteAllText(metaPath, cachedMime, Encoding.UTF8); } catch { }
-                                            }
-                                        }
-                                    }
-                                    catch
-                                    {
-                                        cachedBytes = null;
-                                    }
-                                }
+                                WriteFileStreamResponse(stream, 200, allowedOrigin, cachedMime, readyStream);
                             }
-                        }
-
-                        if (cachedBytes != null && cachedBytes.Length > 0)
-                        {
-                            WriteBinaryResponse(stream, 200, allowedOrigin, cachedMime, cachedBytes);
                             return;
                         }
 
@@ -642,47 +620,30 @@ namespace NoteBaseDesktop
                             return;
                         }
 
-                        byte[] downloaded;
-                        string resolvedMime;
                         object docLock = GetDocDownloadLock(safeId);
                         lock (docLock)
                         {
                             // Re-check disk cache once inside per-docId lock so concurrent fetches reuse the 1st download
-                            lock (CacheLock)
+                            if (!TryOpenCachedFile(binPath, metaPath, expectedCategory, false, out readyStream, out cachedMime))
                             {
-                                if (File.Exists(binPath) && new FileInfo(binPath).Length > 0)
+                                string downloadedBinPath;
+                                if (!TryDownloadAndCache(safeId, sourceUrl, expectedCategory, out downloadedBinPath, out cachedMime))
                                 {
-                                    try
-                                    {
-                                        byte[] already = File.ReadAllBytes(binPath);
-                                        string alreadyMime = ReadMimeMeta(metaPath);
-                                        bool corruptPdfInner = expectedCategory == "pdf" && !LooksLikePdf(already);
-                                        bool corruptNonHtmlInner = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel")
-                                            ? LooksLikeHtml(already, alreadyMime)
-                                            : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(already, alreadyMime) && alreadyMime.ToLowerInvariant().Contains("html"));
-                                        if (!corruptPdfInner && !corruptNonHtmlInner && already.Length > 0)
-                                        {
-                                            cachedBytes = already;
-                                            cachedMime = SniffMimeFromBytes(already, alreadyMime, expectedCategory);
-                                        }
-                                    }
-                                    catch { cachedBytes = null; }
+                                    WriteJsonResponse(stream, 502, allowedOrigin, "{\"error\":\"Direct Drive download failed\"}");
+                                    return;
                                 }
-                            }
-                            if (cachedBytes != null && cachedBytes.Length > 0)
-                            {
-                                WriteBinaryResponse(stream, 200, allowedOrigin, cachedMime, cachedBytes);
-                                return;
-                            }
-
-                            if (!TryDownloadAndCache(safeId, sourceUrl, expectedCategory, out downloaded, out resolvedMime))
-                            {
-                                WriteJsonResponse(stream, 502, allowedOrigin, "{\"error\":\"Direct Drive download failed\"}");
-                                return;
+                                if (!TryOpenCachedFile(downloadedBinPath, metaPath, expectedCategory, false, out readyStream, out cachedMime))
+                                {
+                                    WriteJsonResponse(stream, 502, allowedOrigin, "{\"error\":\"Cached file unavailable\"}");
+                                    return;
+                                }
                             }
                         }
 
-                        WriteBinaryResponse(stream, 200, allowedOrigin, resolvedMime, downloaded);
+                        using (readyStream)
+                        {
+                            WriteFileStreamResponse(stream, 200, allowedOrigin, cachedMime, readyStream);
+                        }
                         return;
                     }
 
@@ -690,6 +651,14 @@ namespace NoteBaseDesktop
                 }
             }
             catch { }
+        }
+
+        private static bool IsAllowedHostHeader(string hostHeader)
+        {
+            if (string.IsNullOrEmpty(hostHeader) || HasControlChars(hostHeader) || _listenPort <= 0) return false;
+            string portStr = _listenPort.ToString(CultureInfo.InvariantCulture);
+            return string.Equals(hostHeader, "127.0.0.1:" + portStr, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(hostHeader, "localhost:" + portStr, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsAllowedOrigin(string origin)
@@ -700,10 +669,6 @@ namespace NoteBaseDesktop
             if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
             string host = uri.Host.ToLowerInvariant();
             if (uri.Scheme == Uri.UriSchemeHttps && host == "notebase-sigma.vercel.app" && uri.IsDefaultPort && uri.PathAndQuery == "/")
-            {
-                return true;
-            }
-            if (uri.Scheme == Uri.UriSchemeHttp && (host == "localhost" || host == "127.0.0.1") && uri.PathAndQuery == "/")
             {
                 return true;
             }
@@ -940,7 +905,7 @@ namespace NoteBaseDesktop
             }
         }
 
-        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, bool chromiumOnly, uint requiredPidA, uint requiredPidB, params string[] keywords)
+        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, bool chromiumOnly, uint requiredPidA, uint requiredPidB, string[] excludeKeywords, params string[] keywords)
         {
             IntPtr found = IntPtr.Zero;
             try
@@ -960,6 +925,16 @@ namespace NoteBaseDesktop
                     var sb = new StringBuilder(len + 1);
                     GetWindowText(hWnd, sb, sb.Capacity);
                     string title = sb.ToString();
+                    if (excludeKeywords != null)
+                    {
+                        foreach (string ex in excludeKeywords)
+                        {
+                            if (!string.IsNullOrEmpty(ex) && title.IndexOf(ex, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                return true;
+                            }
+                        }
+                    }
                     foreach (string kw in keywords)
                     {
                         if (!string.IsNullOrEmpty(kw) && title.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1009,7 +984,15 @@ namespace NoteBaseDesktop
                 int rightX = work.Left + leftW;
                 int rightW = workW - leftW;
 
-                IntPtr noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, 0, 0, PortalConfig.AppTitle, "NoteBase");
+                uint preferredMainPid = _mainBrowserPid > 0 ? (uint)_mainBrowserPid : 0;
+                string[] geminiExclude = { "Gemini", "Google Gemini", "Sign in - Google" };
+                IntPtr noteBaseHwnd = preferredMainPid > 0
+                    ? FindVisibleWindowByTitleContains(IntPtr.Zero, true, preferredMainPid, 0, geminiExclude, PortalConfig.AppTitle, "NoteBase")
+                    : IntPtr.Zero;
+                if (noteBaseHwnd == IntPtr.Zero)
+                {
+                    noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, 0, 0, geminiExclude, PortalConfig.AppTitle, "NoteBase");
+                }
                 uint noteBasePid = 0;
                 if (noteBaseHwnd != IntPtr.Zero)
                 {
@@ -1020,7 +1003,7 @@ namespace NoteBaseDesktop
                 uint geminiPid = _lastGeminiPid > 0 ? (uint)_lastGeminiPid : 0;
                 if (noteBasePid > 0 || geminiPid > 0)
                 {
-                    IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, geminiPid, "Gemini", "Google Gemini");
+                    IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, geminiPid, null, "Gemini", "Google Gemini", "Sign in - Google");
                     if (existingGemini != IntPtr.Zero)
                     {
                         SnapWindowToRect(existingGemini, rightX, work.Top, rightW, workH);
@@ -1059,7 +1042,7 @@ namespace NoteBaseDesktop
                         {
                             Thread.Sleep(220);
                             if (noteBasePid == 0 && spawnedPid == 0) break;
-                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, spawnedPid, "Gemini", "Google Gemini", "Sign in - Google");
+                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, spawnedPid, null, "Gemini", "Google Gemini", "Sign in - Google");
                             if (gHwnd != IntPtr.Zero)
                             {
                                 SnapWindowToRect(gHwnd, rightX, work.Top, rightW, workH);
@@ -1118,7 +1101,7 @@ namespace NoteBaseDesktop
 
         private static string SniffMimeFromBytes(byte[] bytes, string reportedMime, string expectedCategory)
         {
-            if (LooksLikePdf(bytes)) return "application/pdf";
+            if (expectedCategory != "text" && expectedCategory != "html" && LooksLikePdf(bytes)) return "application/pdf";
             if (bytes != null && bytes.Length >= 8)
             {
                 if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return "image/png";
@@ -1134,6 +1117,12 @@ namespace NoteBaseDesktop
                 {
                     if (expectedCategory == "excel") return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
                     if (expectedCategory == "pptx") return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+                }
+                if (bytes[0] == 0xD0 && bytes[1] == 0xCF && bytes[2] == 0x11 && bytes[3] == 0xE0 &&
+                    bytes[4] == 0xA1 && bytes[5] == 0xB1 && bytes[6] == 0x1A && bytes[7] == 0xE1)
+                {
+                    if (expectedCategory == "excel") return "application/vnd.ms-excel";
+                    if (expectedCategory == "pptx") return "application/vnd.ms-powerpoint";
                 }
             }
 
@@ -1180,9 +1169,89 @@ namespace NoteBaseDesktop
             return null;
         }
 
-        private static bool TryDownloadAndCache(string safeId, string rawUrl, string expectedCategory, out byte[] fileBytes, out string mimeType)
+        private static bool TryOpenCachedFile(
+            string binPath,
+            string metaPath,
+            string expectedCategory,
+            bool deleteCorrupt,
+            out FileStream fileStream,
+            out string mimeType)
         {
-            fileBytes = null;
+            fileStream = null;
+            mimeType = "application/octet-stream";
+
+            lock (CacheLock)
+            {
+                if (!File.Exists(binPath)) return false;
+                try
+                {
+                    var fi = new FileInfo(binPath);
+                    if (fi.Length <= 0) return false;
+
+                    var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536);
+                    try
+                    {
+                        int headCap = (int)Math.Min(4096L, fs.Length);
+                        byte[] head = new byte[headCap];
+                        int headRead = 0;
+                        while (headRead < headCap)
+                        {
+                            int n = fs.Read(head, headRead, headCap - headRead);
+                            if (n <= 0) break;
+                            headRead += n;
+                        }
+                        if (headRead < headCap)
+                        {
+                            byte[] trimmed = new byte[headRead];
+                            Buffer.BlockCopy(head, 0, trimmed, 0, headRead);
+                            head = trimmed;
+                        }
+                        fs.Position = 0;
+
+                        string storedMime = ReadMimeMeta(metaPath);
+                        bool corruptPdf = expectedCategory == "pdf" && !LooksLikePdf(head);
+                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel")
+                            ? LooksLikeHtml(head, storedMime)
+                            : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(head, storedMime) && LooksLikeHtml(head, storedMime));
+
+                        if (corruptPdf || corruptNonHtml)
+                        {
+                            fs.Dispose();
+                            if (deleteCorrupt)
+                            {
+                                try { if (File.Exists(binPath)) File.Delete(binPath); } catch { }
+                                try { if (File.Exists(metaPath)) File.Delete(metaPath); } catch { }
+                            }
+                            return false;
+                        }
+
+                        try { File.SetLastWriteTimeUtc(binPath, DateTime.UtcNow); } catch { }
+                        string sniffed = SniffMimeFromBytes(head, storedMime, expectedCategory);
+                        if (!string.Equals(sniffed, storedMime, StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { File.WriteAllText(metaPath, sniffed, Encoding.UTF8); } catch { }
+                        }
+
+                        fileStream = fs;
+                        mimeType = sniffed;
+                        return true;
+                    }
+                    catch
+                    {
+                        fs.Dispose();
+                        return false;
+                    }
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        private static bool TryDownloadAndCache(string safeId, string rawUrl, string expectedCategory, out string cachedBinPath, out string mimeType)
+        {
+            cachedBinPath = null;
             mimeType = "application/octet-stream";
 
             string driveId = ExtractDriveFileId(rawUrl);
@@ -1203,6 +1272,7 @@ namespace NoteBaseDesktop
                 for (int redirect = 0; redirect < MAX_REDIRECTS; redirect++)
                 {
                     if (!IsAllowedSourceUrl(currentUrl)) break;
+                    string tmpPath = Path.Combine(_cacheDir, safeId + "." + Guid.NewGuid().ToString("N") + ".tmp");
                     try
                     {
                         var req = (HttpWebRequest)WebRequest.Create(currentUrl);
@@ -1230,105 +1300,114 @@ namespace NoteBaseDesktop
 
                             if (res.ContentLength > MAX_DOWNLOAD_BYTES) break;
                             string rawCt = Regex.Replace((res.ContentType ?? "application/octet-stream").Split(';')[0].Trim(), @"[\r\n\x00-\x1f\x7f]", "");
+                            byte[] headBuf = new byte[4096];
+                            int headLen = 0;
+                            long totalRead = 0;
+                            bool overflow = false;
+
                             using (Stream respStream = res.GetResponseStream())
-                            using (var ms = new MemoryStream())
                             {
                                 if (respStream == null) break;
-                                byte[] buf = new byte[65536];
-                                long totalRead = 0;
-                                int bytesRead;
-                                bool overflow = false;
-                                while ((bytesRead = respStream.Read(buf, 0, buf.Length)) > 0)
+                                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
                                 {
-                                    totalRead += bytesRead;
-                                    if (totalRead > MAX_DOWNLOAD_BYTES)
+                                    byte[] buf = new byte[65536];
+                                    int bytesRead;
+                                    while ((bytesRead = respStream.Read(buf, 0, buf.Length)) > 0)
                                     {
-                                        overflow = true;
-                                        break;
+                                        if (totalRead + bytesRead > MAX_DOWNLOAD_BYTES)
+                                        {
+                                            overflow = true;
+                                            break;
+                                        }
+                                        if (headLen < headBuf.Length)
+                                        {
+                                            int copyHead = Math.Min(headBuf.Length - headLen, bytesRead);
+                                            Buffer.BlockCopy(buf, 0, headBuf, headLen, copyHead);
+                                            headLen += copyHead;
+                                        }
+                                        fs.Write(buf, 0, bytesRead);
+                                        totalRead += bytesRead;
                                     }
-                                    ms.Write(buf, 0, bytesRead);
                                 }
-                                if (overflow) break;
-                                byte[] bytes = ms.ToArray();
-                                if (bytes.Length == 0) break;
-                                if (res.ContentLength > 0 && bytes.Length < res.ContentLength)
-                                {
-                                    // Upstream stream ended before full Content-Length; never cache truncated PDFs
-                                    break;
-                                }
-
-                                bool looksHtml = LooksLikeHtml(bytes, rawCt);
-                                if (looksHtml && !string.IsNullOrEmpty(driveId))
-                                {
-                                    string fullHtml = Encoding.UTF8.GetString(bytes);
-                                    string confirmUrl = ExtractDriveConfirmUrl(fullHtml, driveId);
-                                    if (!string.IsNullOrEmpty(confirmUrl) &&
-                                        confirmUrl != currentUrl &&
-                                        IsAllowedSourceUrl(confirmUrl))
-                                    {
-                                        currentUrl = confirmUrl;
-                                        continue;
-                                    }
-
-                                    string lowerHtml = fullHtml.ToLowerInvariant();
-                                    bool isDriveError = lowerHtml.Contains("virus scan warning")
-                                        || lowerHtml.Contains("servicelogin")
-                                        || lowerHtml.Contains("sign in - google accounts")
-                                        || lowerHtml.Contains("accounts.google.com")
-                                        || lowerHtml.Contains("quota exceeded")
-                                        || lowerHtml.Contains("you need access")
-                                        || lowerHtml.Contains("request access")
-                                        || lowerHtml.Contains("file you have requested does not exist");
-                                    if (isDriveError || (expectedCategory != "html" && expectedCategory != "text")) break;
-                                }
-
-                                if (looksHtml && !string.IsNullOrEmpty(expectedCategory) && expectedCategory != "html" && expectedCategory != "text")
-                                {
-                                    break;
-                                }
-                                if (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(bytes, rawCt) && rawCt.Contains("html"))
-                                {
-                                    break;
-                                }
-                                if (expectedCategory == "pdf" && !LooksLikePdf(bytes))
-                                {
-                                    break;
-                                }
-
-                                string ct = SniffMimeFromBytes(bytes, rawCt, expectedCategory);
-
-                                string binPath = Path.Combine(_cacheDir, safeId + ".bin");
-                                string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
-                                string tmpPath = Path.Combine(_cacheDir, safeId + "." + Guid.NewGuid().ToString("N") + ".tmp");
-
-                                try
-                                {
-                                    File.WriteAllBytes(tmpPath, bytes);
-                                    lock (CacheLock)
-                                    {
-                                        AtomicReplaceFile(tmpPath, binPath);
-                                        File.WriteAllText(metaPath, ct, Encoding.UTF8);
-                                    }
-                                    TrimCacheIfNeeded();
-                                }
-                                finally
-                                {
-                                    try
-                                    {
-                                        if (File.Exists(tmpPath)) File.Delete(tmpPath);
-                                    }
-                                    catch { }
-                                }
-
-                                fileBytes = bytes;
-                                mimeType = ct;
-                                return true;
                             }
+
+                            if (overflow || totalRead == 0) break;
+                            if (res.ContentLength > 0 && totalRead < res.ContentLength)
+                            {
+                                // Upstream stream ended before full Content-Length; never cache truncated PDFs
+                                break;
+                            }
+
+                            byte[] headBytes = new byte[headLen];
+                            if (headLen > 0) Buffer.BlockCopy(headBuf, 0, headBytes, 0, headLen);
+
+                            bool looksHtml = LooksLikeHtml(headBytes, rawCt);
+                            if (looksHtml && !string.IsNullOrEmpty(driveId))
+                            {
+                                if (totalRead > 2 * 1024 * 1024) break;
+                                string fullHtml = File.ReadAllText(tmpPath, Encoding.UTF8);
+                                string confirmUrl = ExtractDriveConfirmUrl(fullHtml, driveId);
+                                if (!string.IsNullOrEmpty(confirmUrl) &&
+                                    confirmUrl != currentUrl &&
+                                    IsAllowedSourceUrl(confirmUrl))
+                                {
+                                    currentUrl = confirmUrl;
+                                    continue;
+                                }
+
+                                string lowerHtml = fullHtml.ToLowerInvariant();
+                                bool isDriveError = lowerHtml.Contains("virus scan warning")
+                                    || lowerHtml.Contains("servicelogin")
+                                    || lowerHtml.Contains("sign in - google accounts")
+                                    || lowerHtml.Contains("accounts.google.com")
+                                    || lowerHtml.Contains("quota exceeded")
+                                    || lowerHtml.Contains("you need access")
+                                    || lowerHtml.Contains("request access")
+                                    || lowerHtml.Contains("file you have requested does not exist");
+                                if (isDriveError || (expectedCategory != "html" && expectedCategory != "text")) break;
+                            }
+
+                            if (looksHtml && !string.IsNullOrEmpty(expectedCategory) && expectedCategory != "html" && expectedCategory != "text")
+                            {
+                                break;
+                            }
+                            if (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(headBytes, rawCt) && looksHtml)
+                            {
+                                break;
+                            }
+                            if (expectedCategory == "pdf" && !LooksLikePdf(headBytes))
+                            {
+                                break;
+                            }
+
+                            string ct = SniffMimeFromBytes(headBytes, rawCt, expectedCategory);
+
+                            string binPath = Path.Combine(_cacheDir, safeId + ".bin");
+                            string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
+
+                            lock (CacheLock)
+                            {
+                                AtomicReplaceFile(tmpPath, binPath);
+                                File.WriteAllText(metaPath, ct, Encoding.UTF8);
+                            }
+                            TrimCacheIfNeeded();
+
+                            cachedBinPath = binPath;
+                            mimeType = ct;
+                            return true;
                         }
                     }
                     catch
                     {
                         break;
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                        }
+                        catch { }
                     }
                 }
             }
@@ -1393,7 +1472,7 @@ namespace NoteBaseDesktop
             WriteBinaryResponse(stream, statusCode, origin, "application/json; charset=utf-8", body);
         }
 
-        private static void WriteBinaryResponse(NetworkStream stream, int statusCode, string origin, string contentType, byte[] body)
+        private static byte[] BuildBinaryResponseHeader(int statusCode, string origin, string contentType, long contentLength)
         {
             string reason = statusCode == 200 ? "OK" : statusCode == 400 ? "Bad Request" : statusCode == 401 ? "Unauthorized" : statusCode == 403 ? "Forbidden" : statusCode == 404 ? "Not Found" : statusCode == 413 ? "Payload Too Large" : statusCode == 501 ? "Not Implemented" : "Error";
             string safeCt = Regex.Replace(contentType ?? "application/octet-stream", @"[\r\n\x00-\x1f\x7f]", "");
@@ -1429,13 +1508,30 @@ namespace NoteBaseDesktop
                 statusCode,
                 reason,
                 safeCt,
-                body.Length,
+                contentLength,
                 dispositionLine,
                 corsLines
             );
-            byte[] hb = Encoding.ASCII.GetBytes(head);
+            return Encoding.ASCII.GetBytes(head);
+        }
+
+        private static void WriteBinaryResponse(NetworkStream stream, int statusCode, string origin, string contentType, byte[] body)
+        {
+            byte[] hb = BuildBinaryResponseHeader(statusCode, origin, contentType, body.Length);
             stream.Write(hb, 0, hb.Length);
             if (body.Length > 0) stream.Write(body, 0, body.Length);
+        }
+
+        private static void WriteFileStreamResponse(NetworkStream stream, int statusCode, string origin, string contentType, FileStream fileStream)
+        {
+            byte[] hb = BuildBinaryResponseHeader(statusCode, origin, contentType, fileStream.Length);
+            stream.Write(hb, 0, hb.Length);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = fileStream.Read(buf, 0, buf.Length)) > 0)
+            {
+                stream.Write(buf, 0, n);
+            }
         }
 
         public static bool ProbeHealth(int port, string token)
@@ -1556,6 +1652,10 @@ namespace NoteBaseDesktop
                             WorkingDirectory = Path.GetDirectoryName(browserPath) ?? Environment.CurrentDirectory
                         };
                         browserProc = Process.Start(psi);
+                        if (browserProc != null && !browserProc.HasExited)
+                        {
+                            DesktopCacheServer.SetMainBrowserPid(browserProc.Id);
+                        }
                     }
                     else
                     {

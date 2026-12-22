@@ -1,29 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getClientIp } from '@/lib/serverAuth';
+import { getSupabaseClient } from '@/lib/supabase';
+import {
+  checkPersistentRateLimit,
+  getClientIp,
+  recordPersistentFailedAttempt,
+} from '@/lib/serverAuth';
 import type { YouTubePlaylistVideo } from '@/lib/youtube';
 
 export const dynamic = 'force-dynamic';
 
 const VALID_PLAYLIST_ID_REGEX = /^[a-zA-Z0-9_-]{8,120}$/;
 const YT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-const ytRateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-function checkYoutubeRateLimit(ip: string): boolean {
-  const now = Date.now();
-  if (ytRateBuckets.size > 1000) {
-    for (const [k, v] of ytRateBuckets.entries()) {
-      if (now > v.resetAt) ytRateBuckets.delete(k);
-    }
-  }
-  const existing = ytRateBuckets.get(ip);
-  if (!existing || now > existing.resetAt) {
-    ytRateBuckets.set(ip, { count: 1, resetAt: now + 5 * 60 * 1000 });
-    return true;
-  }
-  if (existing.count >= 40) return false;
-  existing.count += 1;
-  return true;
-}
+const YT_RATE_WINDOW_MS = 5 * 60 * 1000;
+const YT_MAX_REQUESTS = 40;
 
 async function readBoundedText(res: Response, maxBytes = YT_MAX_RESPONSE_BYTES): Promise<string> {
   const declaredLen = Number(res.headers.get('content-length') || 0);
@@ -201,12 +190,16 @@ function parseRssFeedVideos(xml: string): { title: string; videos: YouTubePlayli
 
 export async function GET(req: NextRequest) {
   try {
-    if (!checkYoutubeRateLimit(getClientIp(req))) {
+    const client = getSupabaseClient();
+    const rateKey = `yt-playlist:${getClientIp(req)}`;
+    const rateCheck = await checkPersistentRateLimit(client, rateKey, YT_MAX_REQUESTS);
+    if (!rateCheck.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many playlist requests. Please wait a few minutes.' },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(rateCheck.retryAfterSec) } }
       );
     }
+    await recordPersistentFailedAttempt(client, rateKey, YT_MAX_REQUESTS, YT_RATE_WINDOW_MS);
 
     const { searchParams } = new URL(req.url);
     const listId = (searchParams.get('list') || '').trim();

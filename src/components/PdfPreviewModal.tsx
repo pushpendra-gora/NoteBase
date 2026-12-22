@@ -32,6 +32,8 @@ import {
   type AllowedFileCategory,
   detectPreviewFileCategory,
   getFileExtension,
+  isAllowedExtension,
+  mimeTypeToExtension,
 } from '../lib/fileValidation';
 import {
   fetchViaDesktopCache,
@@ -42,6 +44,7 @@ import {
   isDeviceOffline,
   markDocAsCachedOffline,
   openGeminiViaDesktopBridge,
+  peekOfflineFileMime,
   saveOfflineFileBlob,
   waitForAndroidBridgeReady,
 } from '../lib/offlineCache';
@@ -89,11 +92,58 @@ function extractGoogleDriveId(url?: string): string | null {
   if (!url) return null;
   const gdriveProtocol = url.match(/^gdrive:\/\/([a-zA-Z0-9_-]+)/);
   if (gdriveProtocol?.[1]) return gdriveProtocol[1];
-  const driveMatch = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+  const driveMatch = url.match(/(?:\/file|\/spreadsheets|\/presentation|\/document)?\/d\/([a-zA-Z0-9_-]+)/);
   if (driveMatch?.[1]) return driveMatch[1];
   const idMatch = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-  if (idMatch?.[1] && url.includes('drive.google.com')) return idMatch[1];
+  if (idMatch?.[1] && (url.includes('drive.google.com') || url.includes('docs.google.com'))) return idMatch[1];
   return null;
+}
+
+function getGoogleWorkspaceUrls(url?: string): { previewUrl: string; exportUrl: string } | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.hostname.toLowerCase() !== 'docs.google.com') return null;
+    const sheetMatch = parsed.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (sheetMatch?.[1]) {
+      return {
+        previewUrl: `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/preview`,
+        exportUrl: `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/export?format=xlsx`,
+      };
+    }
+    const slideMatch = parsed.pathname.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/);
+    if (slideMatch?.[1]) {
+      return {
+        previewUrl: `https://docs.google.com/presentation/d/${slideMatch[1]}/preview`,
+        exportUrl: `https://docs.google.com/presentation/d/${slideMatch[1]}/export?format=pptx`,
+      };
+    }
+    const docMatch = parsed.pathname.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+    if (docMatch?.[1]) {
+      return {
+        previewUrl: `https://docs.google.com/document/d/${docMatch[1]}/preview`,
+        exportUrl: `https://docs.google.com/document/d/${docMatch[1]}/export?format=pdf`,
+      };
+    }
+  } catch {}
+  return null;
+}
+
+function looksLikeDriveInterstitialHtml(text: string): boolean {
+  if (!text) return false;
+  const lower = text.slice(0, 4096).toLowerCase();
+  const trimmed = lower.trimStart();
+  const isHtml = trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+  if (!isHtml) return false;
+  return (
+    lower.includes('accounts.google.com') ||
+    lower.includes('servicelogin') ||
+    lower.includes('virus scan warning') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('you need access') ||
+    lower.includes('request access') ||
+    lower.includes('sign in - google accounts')
+  );
 }
 
 function getDocExtension(doc?: PdfPreviewDoc | null): string {
@@ -102,7 +152,11 @@ function getDocExtension(doc?: PdfPreviewDoc | null): string {
     if (!raw) continue;
     const clean = raw.split('#')[0].split('?')[0];
     const ext = getFileExtension(clean);
-    if (ext) return ext;
+    if (ext && isAllowedExtension(ext)) return ext;
+    const lower = raw.toLowerCase();
+    if (lower.includes('docs.google.com/spreadsheets/d/')) return 'xlsx';
+    if (lower.includes('docs.google.com/presentation/d/')) return 'pptx';
+    if (lower.includes('docs.google.com/document/d/')) return 'pdf';
   }
   return '';
 }
@@ -163,6 +217,10 @@ function getPdfEmbedUrl(url?: string, category?: AllowedFileCategory): string {
   if (extractYouTubeVideoId(url) || extractYouTubePlaylistId(url)) {
     return buildLectureEmbedUrl(url);
   }
+  const workspace = getGoogleWorkspaceUrls(url);
+  if (workspace) {
+    return workspace.previewUrl;
+  }
   const driveId = extractGoogleDriveId(url);
   if (driveId) {
     return `https://drive.google.com/file/d/${driveId}/preview`;
@@ -202,12 +260,41 @@ export default function PdfPreviewModal({
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
+  const [cachedMimeHint, setCachedMimeHint] = useState<string | null>(null);
+  const textCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const geminiCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setCachedMimeHint(null);
+    if (!doc?.id) return;
+    let active = true;
+    void peekOfflineFileMime(doc.id).then((mime) => {
+      if (active && mime) setCachedMimeHint(mime);
+    });
+    return () => {
+      active = false;
+      if (textCopyTimerRef.current) {
+        clearTimeout(textCopyTimerRef.current);
+        textCopyTimerRef.current = null;
+      }
+      if (geminiCopyTimerRef.current) {
+        clearTimeout(geminiCopyTimerRef.current);
+        geminiCopyTimerRef.current = null;
+      }
+    };
+  }, [doc?.id]);
 
   const fileCategory = useMemo(
-    () => (doc ? detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path) : 'pdf'),
-    [doc?.title, doc?.file_url, doc?.file_path]
+    () =>
+      doc
+        ? detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path, cachedMimeHint || undefined)
+        : 'pdf',
+    [doc?.title, doc?.file_url, doc?.file_path, cachedMimeHint]
   );
-  const docExtension = useMemo(() => getDocExtension(doc), [doc]);
+  const docExtension = useMemo(
+    () => getDocExtension(doc) || mimeTypeToExtension(cachedMimeHint || undefined),
+    [doc, cachedMimeHint]
+  );
   const isCsvDoc = fileCategory === 'excel' && docExtension === 'csv';
   const parsedCsv = useMemo(
     () => (isCsvDoc && textContent !== null ? parseCsvRows(textContent) : null),
@@ -299,7 +386,7 @@ export default function PdfPreviewModal({
         delete (window as any).__closeNoteBasePdfIfOpen;
       }
     };
-  }, [doc]);
+  }, [doc?.id]);
 
   const getTouchesDistance = (e: React.TouchEvent) => {
     if (e.touches.length < 2) return 0;
@@ -418,7 +505,7 @@ export default function PdfPreviewModal({
     return () => {
       delete (window as any).onNativePinchZoom;
     };
-  }, [doc]);
+  }, [doc?.id]);
 
   useEffect(() => {
     if (!doc) {
@@ -562,9 +649,12 @@ export default function PdfPreviewModal({
       expectedCategory: 'pdf' | 'image' | 'html' | 'text' | 'pptx' | 'excel'
     ): Promise<{ blob: Blob; mimeType: string } | null> => {
       if (!targetUrl) return null;
-      const gId = extractGoogleDriveId(targetUrl);
+      const workspace = getGoogleWorkspaceUrls(targetUrl);
+      const gId = workspace ? null : extractGoogleDriveId(targetUrl);
       const urls: string[] = [];
-      if (gId) {
+      if (workspace) {
+        urls.push(workspace.exportUrl);
+      } else if (gId) {
         if (expectedCategory === 'image') {
           urls.push(
             `https://lh3.googleusercontent.com/d/${gId}=w2400`,
@@ -577,6 +667,17 @@ export default function PdfPreviewModal({
       } else if (/^https:\/\//i.test(targetUrl)) {
         urls.push(targetUrl);
       }
+
+      const normalizeDirectMime = (rawMime: string) => {
+        const clean = (rawMime || '').split(';')[0].trim().toLowerCase();
+        if (clean && clean !== 'application/octet-stream' && clean !== 'binary/octet-stream') {
+          return clean;
+        }
+        if (expectedCategory === 'pdf') return 'application/pdf';
+        if (expectedCategory === 'html') return 'text/html';
+        if (expectedCategory === 'text') return 'text/plain';
+        return '';
+      };
 
       for (const candidate of urls) {
         if (cancelled) return null;
@@ -598,25 +699,16 @@ export default function PdfPreviewModal({
             const headStr = new TextDecoder().decode(headBuf);
             if (!headStr.includes('%PDF-')) continue;
           }
-          if (expectedCategory === 'text') {
-            const headBuf = await blob.slice(0, 1024).arrayBuffer();
-            const headLower = new TextDecoder().decode(headBuf).toLowerCase();
-            const trimmedHead = headLower.trimStart();
-            const isDrivePage =
-              (trimmedHead.startsWith('<!doctype html') || trimmedHead.startsWith('<html')) &&
-              (headLower.includes('accounts.google.com') ||
-                headLower.includes('servicelogin') ||
-                headLower.includes('virus scan warning') ||
-                headLower.includes('quota exceeded') ||
-                headLower.includes('you need access') ||
-                headLower.includes('sign in - google accounts'));
-            if (isDrivePage) {
+          if (expectedCategory === 'text' || expectedCategory === 'html') {
+            const headBuf = await blob.slice(0, 2048).arrayBuffer();
+            const headText = new TextDecoder().decode(headBuf);
+            if (looksLikeDriveInterstitialHtml(headText)) {
               continue;
             }
           }
           return {
             blob,
-            mimeType: blob.type || ct || (expectedCategory === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+            mimeType: normalizeDirectMime(blob.type || ct),
           };
         } catch {
           // CORS or network restrictions fall through to verified cache relay below
@@ -640,7 +732,7 @@ export default function PdfPreviewModal({
             if (blob && blob.size > 0) {
               return {
                 blob,
-                mimeType: blob.type || ct || (expectedCategory === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+                mimeType: normalizeDirectMime(blob.type || ct),
               };
             }
           }
@@ -760,6 +852,11 @@ export default function PdfPreviewModal({
             );
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
+              if (!activeObjectUrl) {
+                const objUrl = URL.createObjectURL(direct.blob);
+                activeObjectUrl = objUrl;
+                setOfflineBlobUrl(objUrl);
+              }
               onWebLoadedRef.current?.(doc.id, true);
             }
           }
@@ -829,7 +926,7 @@ export default function PdfPreviewModal({
           const direct = await fetchViaAndroidDirectDrive(rawUrl);
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
-            if (htmlText && !cancelled) {
+            if (htmlText && !looksLikeDriveInterstitialHtml(htmlText) && !cancelled) {
               const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
@@ -845,7 +942,7 @@ export default function PdfPreviewModal({
           const direct = await fetchViaBrowserDirectDrive(rawUrl, 'html');
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
-            if (htmlText && !cancelled) {
+            if (htmlText && !looksLikeDriveInterstitialHtml(htmlText) && !cancelled) {
               const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
@@ -979,7 +1076,7 @@ export default function PdfPreviewModal({
         getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory),
         TRUSTED_DOCUMENT_EMBED_HOSTS
       );
-      setIsIframeLoading(Boolean(!offlineNow && officeEmbedCheck));
+      setIsIframeLoading(Boolean(!offlineNow && (officeEmbedCheck || (fileCategory === 'excel' && rawUrl))));
 
       (async () => {
         const expectedOfficeMime =
@@ -1049,10 +1146,16 @@ export default function PdfPreviewModal({
             ? await fetchViaAndroidDirectDrive(rawUrl)
             : await fetchViaBrowserDirectDrive(rawUrl, fileCategory);
           if (direct && !cancelled && direct.blob.size > 0) {
+            const resolvedDirectMime =
+              direct.mimeType &&
+              direct.mimeType !== 'application/octet-stream' &&
+              direct.mimeType !== 'binary/octet-stream'
+                ? direct.mimeType
+                : expectedOfficeMime;
             const saved = await saveOfflineFileBlob(
               doc.id,
               direct.blob,
-              direct.mimeType || expectedOfficeMime,
+              resolvedDirectMime,
               doc.title
             );
             if (cancelled) return;
@@ -1180,7 +1283,7 @@ export default function PdfPreviewModal({
           // Cache PDF directly from Google Drive in browser IndexedDB when CORS permits (zero Vercel traffic)
           const direct = await fetchViaBrowserDirectDrive(rawUrl, 'pdf');
           if (direct && !cancelled && direct.blob.size > 0) {
-            if (!trustedEmbedUrl) {
+            if (!activeObjectUrl) {
               const objUrl = URL.createObjectURL(direct.blob);
               activeObjectUrl = objUrl;
               setOfflinePdfBlob(direct.blob);
@@ -1191,6 +1294,11 @@ export default function PdfPreviewModal({
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
+              if (!activeObjectUrl) {
+                const objUrl = URL.createObjectURL(direct.blob);
+                activeObjectUrl = objUrl;
+                setOfflineBlobUrl(objUrl);
+              }
               onWebLoadedRef.current?.(doc.id, true);
             }
           } else if (!trustedEmbedUrl && !cancelled) {
@@ -1206,6 +1314,11 @@ export default function PdfPreviewModal({
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
             if (saved && !cancelled) {
               markDocAsCachedOffline(doc.id);
+              if (!activeObjectUrl) {
+                const objUrl = URL.createObjectURL(direct.blob);
+                activeObjectUrl = objUrl;
+                setOfflineBlobUrl(objUrl);
+              }
               onWebLoadedRef.current?.(doc.id, true);
             }
           }
@@ -1324,7 +1437,7 @@ export default function PdfPreviewModal({
     try {
       getAndroidBridge()?.setPdfDarkMode?.(docDarkActive);
     } catch {}
-  }, [doc, docDarkActive]);
+  }, [doc?.id, docDarkActive]);
 
   if (!doc) return null;
 
@@ -1417,7 +1530,8 @@ export default function PdfPreviewModal({
       ]);
       if (copied) {
         setGeminiContextCopied(true);
-        setTimeout(() => setGeminiContextCopied(false), 2500);
+        if (geminiCopyTimerRef.current) clearTimeout(geminiCopyTimerRef.current);
+        geminiCopyTimerRef.current = setTimeout(() => setGeminiContextCopied(false), 2500);
       }
       if (openedSplit) {
         return;
@@ -1457,7 +1571,8 @@ export default function PdfPreviewModal({
       }
       if (copied) {
         setGeminiContextCopied(true);
-        setTimeout(() => setGeminiContextCopied(false), 2500);
+        if (geminiCopyTimerRef.current) clearTimeout(geminiCopyTimerRef.current);
+        geminiCopyTimerRef.current = setTimeout(() => setGeminiContextCopied(false), 2500);
       }
     }
   };
@@ -1873,7 +1988,8 @@ export default function PdfPreviewModal({
                         void copyToClipboard(tsvText).then((ok) => {
                           if (ok) {
                             setTextCopied(true);
-                            setTimeout(() => setTextCopied(false), 1800);
+                            if (textCopyTimerRef.current) clearTimeout(textCopyTimerRef.current);
+                            textCopyTimerRef.current = setTimeout(() => setTextCopied(false), 1800);
                           }
                         });
                       }}
@@ -1982,7 +2098,8 @@ export default function PdfPreviewModal({
                         void copyToClipboard(textContent).then((ok) => {
                           if (ok) {
                             setTextCopied(true);
-                            setTimeout(() => setTextCopied(false), 1800);
+                            if (textCopyTimerRef.current) clearTimeout(textCopyTimerRef.current);
+                            textCopyTimerRef.current = setTimeout(() => setTextCopied(false), 1800);
                           }
                         });
                       }}
@@ -2039,7 +2156,11 @@ export default function PdfPreviewModal({
                       allow="fullscreen"
                     />
                   ) : (
-                    <div className="flex-1 flex items-center justify-center p-6 text-center text-sm text-slate-600">
+                    <div
+                      className={`flex-1 flex items-center justify-center p-6 text-center text-sm ${
+                        docDarkActive ? 'text-zinc-300' : 'text-slate-600'
+                      }`}
+                    >
                       Inline HTML preview is unavailable for this URL. Use Download or Open externally.
                     </div>
                   )}

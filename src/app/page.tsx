@@ -24,6 +24,7 @@ import {
 import { BranchOption, SemesterOption, YearOption } from '../types';
 import PortalAboutMenu from '../components/PortalAboutMenu';
 import NoteBaseLogoToggle from '../components/NoteBaseLogoToggle';
+import { isDeviceOffline } from '../lib/offlineCache';
 
 export default function NoteBaseHome() {
   const router = useRouter();
@@ -260,9 +261,7 @@ export default function NoteBaseHome() {
     }
 
     const targetUrl = `/results?${query}`;
-    const bridge = typeof window !== 'undefined' ? (window as any).NoteBaseAndroid : null;
-    const isOffline =
-      typeof navigator !== 'undefined' && (!navigator.onLine || (bridge?.isNetworkConnected && !bridge.isNetworkConnected()));
+    const isOffline = isDeviceOffline();
 
     if (isOffline) {
       window.location.assign(targetUrl);

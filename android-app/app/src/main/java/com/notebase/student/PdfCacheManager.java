@@ -52,6 +52,10 @@ public class PdfCacheManager {
         void onError(String reason);
     }
 
+    public interface EvictionListener {
+        void onEvicted(String docId);
+    }
+
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
     private static final int MAX_REDIRECTS = 6;
@@ -70,6 +74,11 @@ public class PdfCacheManager {
     private final ExecutorService downloadExecutor;
     private final Handler mainHandler;
     private final ConcurrentHashMap<String, List<LoadCallback>> pendingDownloads = new ConcurrentHashMap<>();
+    private volatile EvictionListener evictionListener;
+
+    public void setEvictionListener(EvictionListener listener) {
+        this.evictionListener = listener;
+    }
 
     private static final long MAX_PDF_DOWNLOAD_BYTES = 250L * 1024L * 1024L;
     private static final long MAX_DISK_CACHE_BYTES = 2L * 1024L * 1024L * 1024L;
@@ -98,6 +107,7 @@ public class PdfCacheManager {
     }
 
     private void trimCacheIfNeeded() {
+        java.util.ArrayList<String> evictedIds = null;
         synchronized (cacheLock) {
             File[] pdfs = cacheDir.listFiles((dir, name) -> name != null && name.endsWith(".pdf"));
             if (pdfs == null || pdfs.length == 0) return;
@@ -113,7 +123,10 @@ public class PdfCacheManager {
                 String name = f.getName();
                 String base = name.endsWith(".pdf") ? name.substring(0, name.length() - 4) : name;
                 //noinspection ResultOfMethodCallIgnored
-                f.delete();
+                if (f.delete()) {
+                    if (evictedIds == null) evictedIds = new java.util.ArrayList<>();
+                    evictedIds.add(base);
+                }
                 File meta = new File(cacheDir, base + ".meta");
                 if (meta.exists()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -121,6 +134,15 @@ public class PdfCacheManager {
                 }
                 total -= len;
             }
+        }
+        final EvictionListener listener = this.evictionListener;
+        if (listener != null && evictedIds != null && !evictedIds.isEmpty()) {
+            final java.util.ArrayList<String> notifyIds = evictedIds;
+            mainHandler.post(() -> {
+                for (String id : notifyIds) {
+                    listener.onEvicted(id);
+                }
+            });
         }
     }
 

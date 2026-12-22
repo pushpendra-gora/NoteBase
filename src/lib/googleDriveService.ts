@@ -51,7 +51,7 @@ export const GOOGLE_APPS_SCRIPT_TEMPLATE = `// =================================
 function verifyCallerSecret(providedSecret) {
   var expected = PropertiesService.getScriptProperties().getProperty('NOTEBASE_SCRIPT_SECRET');
   if (!expected || String(expected).trim() === '') {
-    return true;
+    return false;
   }
   var a = String(providedSecret || '');
   var b = String(expected);

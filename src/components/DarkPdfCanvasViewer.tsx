@@ -213,6 +213,7 @@ export default function DarkPdfCanvasViewer({
   const [pages, setPages] = useState<PageMeta[]>([]);
   const [resizeTick, setResizeTick] = useState(0);
   const [zoomPercent, setZoomPercent] = useState(100);
+  const [containerWidth, setContainerWidth] = useState<number>(780);
   const [isLoading, setIsLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
 
@@ -301,12 +302,18 @@ export default function DarkPdfCanvasViewer({
     const targetDocId = docId;
     void loadLocalPdfAnnotations(targetDocId).then((loaded) => {
       if (cancelled || currentDocIdRef.current !== targetDocId) return;
+      if (strokeRevisionRef.current > 0) return;
+      strokesRef.current = loaded;
       setStrokes(loaded);
       setSaveState(loaded.length > 0 ? 'saved' : 'idle');
     });
 
     return () => {
       cancelled = true;
+      if (rafDrawRef.current !== null) {
+        cancelAnimationFrame(rafDrawRef.current);
+        rafDrawRef.current = null;
+      }
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -347,6 +354,9 @@ export default function DarkPdfCanvasViewer({
     },
     [darkMode]
   );
+
+  const paintPageAnnotationsRef = useRef(paintPageAnnotations);
+  paintPageAnnotationsRef.current = paintPageAnnotations;
 
   // Repaint all visible annotation canvases when strokes, darkMode, zoom, or pages change
   useEffect(() => {
@@ -397,6 +407,7 @@ export default function DarkPdfCanvasViewer({
         if (strokesRef.current.length === 0) return;
         e.preventDefault();
         const next = strokesRef.current.slice(0, -1);
+        strokesRef.current = next;
         setStrokes(next);
         scheduleAutoSave(next);
       }
@@ -500,13 +511,17 @@ export default function DarkPdfCanvasViewer({
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || typeof ResizeObserver === 'undefined') return;
-    lastContainerWidthRef.current = container.clientWidth || 0;
+    if (!container) return;
+    const initialW = container.clientWidth || 780;
+    lastContainerWidthRef.current = initialW;
+    setContainerWidth(initialW);
+    if (typeof ResizeObserver === 'undefined') return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const ro = new ResizeObserver(() => {
       const nextWidth = container.clientWidth || 0;
       if (nextWidth <= 0 || Math.abs(nextWidth - lastContainerWidthRef.current) < 20) return;
       lastContainerWidthRef.current = nextWidth;
+      setContainerWidth(nextWidth);
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         renderedPagesRef.current.clear();
@@ -554,7 +569,21 @@ export default function DarkPdfCanvasViewer({
         const baseWidth = Math.max(280, Math.min(820, (container.clientWidth || 780) - 24));
         const zoomedWidth = Math.max(240, baseWidth * (zoomPercent / 100));
         const baseVp = page.getViewport({ scale: 1 });
-        const cssScale = zoomedWidth / (baseVp.width || 595);
+        const realW = baseVp.width || 595;
+        const realH = baseVp.height || 842;
+        const existingMeta = pages[pageNum - 1];
+        if (
+          existingMeta &&
+          (Math.abs(existingMeta.width / Math.max(1, existingMeta.height) - realW / Math.max(1, realH)) > 0.01 ||
+            Math.abs(existingMeta.width - realW) > 1)
+        ) {
+          setPages((prev) =>
+            prev.map((item) =>
+              item.pageNumber === pageNum ? { ...item, width: realW, height: realH } : item
+            )
+          );
+        }
+        const cssScale = zoomedWidth / realW;
         const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
         const renderVp = page.getViewport({ scale: cssScale * dpr });
 
@@ -572,7 +601,7 @@ export default function DarkPdfCanvasViewer({
         await task.promise;
         if (!cancelled) {
           renderedPagesRef.current.add(pageNum);
-          paintPageAnnotations(pageNum);
+          paintPageAnnotationsRef.current(pageNum);
         }
       } catch {
         // Ignore transient cancellation errors when switching pages/documents quickly
@@ -636,7 +665,7 @@ export default function DarkPdfCanvasViewer({
       renderTasksRef.current.clear();
       observer.disconnect();
     };
-  }, [pages, resizeTick, zoomPercent, paintPageAnnotations]);
+  }, [pages, resizeTick, zoomPercent]);
 
   // Pointer handlers for Highlight / Brush / Eraser on a specific page
   const getNormalizedPoint = (
@@ -672,6 +701,7 @@ export default function DarkPdfCanvasViewer({
   ) => {
     if (!enableAnnotations || activeTool === 'scroll') return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (activePointerIdRef.current !== null) return;
     const canvas = e.currentTarget;
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -753,6 +783,22 @@ export default function DarkPdfCanvasViewer({
     setStrokes(nextStrokes);
     paintPageAnnotations(pageNumber);
     scheduleAutoSave(nextStrokes);
+  };
+
+  const cancelActiveStroke = (
+    pageNumber: number,
+    e: React.PointerEvent<HTMLCanvasElement>
+  ) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    activePointerIdRef.current = null;
+    isErasingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+    if (activeDraftRef.current?.pageNumber === pageNumber) {
+      activeDraftRef.current = null;
+      paintPageAnnotations(pageNumber);
+    }
   };
 
   if (loadFailed) {
@@ -988,6 +1034,7 @@ export default function DarkPdfCanvasViewer({
               onClick={() => {
                 if (strokesRef.current.length === 0) return;
                 const next = strokesRef.current.slice(0, -1);
+                strokesRef.current = next;
                 setStrokes(next);
                 scheduleAutoSave(next);
               }}
@@ -1098,7 +1145,8 @@ export default function DarkPdfCanvasViewer({
           </div>
         )}
         {pages.map((p) => {
-          const targetPx = Math.round(820 * (zoomPercent / 100));
+          const baseWidth = Math.max(280, Math.min(820, (containerWidth || 780) - 24));
+          const targetPx = Math.max(240, Math.round(baseWidth * (zoomPercent / 100)));
           return (
             <div
               key={p.pageNumber}
@@ -1106,8 +1154,7 @@ export default function DarkPdfCanvasViewer({
                 darkMode ? 'bg-black' : 'bg-white shadow-md'
               }`}
               style={{
-                width: zoomPercent <= 100 ? `min(${targetPx}px, 100%)` : `${targetPx}px`,
-                maxWidth: zoomPercent <= 100 ? '100%' : 'none',
+                width: `${targetPx}px`,
                 aspectRatio: `${p.width} / ${p.height}`,
               }}
             >
@@ -1129,7 +1176,7 @@ export default function DarkPdfCanvasViewer({
                   onPointerDown={(e) => handleAnnotationPointerDown(p.pageNumber, e)}
                   onPointerMove={(e) => handleAnnotationPointerMove(p.pageNumber, e)}
                   onPointerUp={(e) => finishActiveStroke(p.pageNumber, e)}
-                  onPointerCancel={(e) => finishActiveStroke(p.pageNumber, e)}
+                  onPointerCancel={(e) => cancelActiveStroke(p.pageNumber, e)}
                   style={{
                     touchAction: activeTool === 'scroll' ? 'auto' : 'none',
                   }}

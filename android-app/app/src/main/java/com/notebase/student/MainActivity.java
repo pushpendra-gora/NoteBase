@@ -245,6 +245,15 @@ public class MainActivity extends AppCompatActivity {
         }
 
         pdfCacheManager = new PdfCacheManager(this);
+        pdfCacheManager.setEvictionListener(docId -> runOnUiThread(() -> {
+            if (!isFinishing() && !isDestroyed() && webView != null && isTrustedAppUrl(webView.getUrl())) {
+                webView.evaluateJavascript(
+                        "try{window.dispatchEvent(new CustomEvent('notebase-native-pdf-evicted',{detail:"
+                                + JSONObject.quote(docId) + "}));}catch(e){}",
+                        null
+                );
+            }
+        }));
         nativePdfViewerView = new NativePdfViewerView(this);
         pdfNativeContainer.addView(nativePdfViewerView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -427,13 +436,6 @@ public class MainActivity extends AppCompatActivity {
                 super.onPageStarted(view, url, favicon);
             }
 
-            @Override
-            public void onLoadResource(WebView view, String url) {
-                if (url != null && url.contains("/_next/static/") && view != null) {
-                    installBridgeWrapper(view, view.getUrl());
-                }
-                super.onLoadResource(view, url);
-            }
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
@@ -514,9 +516,13 @@ public class MainActivity extends AppCompatActivity {
                 if (isFinishing() || isDestroyed()) return true;
                 isEvaluatingBackPress = false;
                 if (view != null) {
+                    if (view == webView) {
+                        webView = null;
+                    }
                     try {
                         ViewGroup parent = (ViewGroup) view.getParent();
                         if (parent != null) parent.removeView(view);
+                        view.removeAllViews();
                         view.destroy();
                     } catch (Exception ignored) {}
                 }

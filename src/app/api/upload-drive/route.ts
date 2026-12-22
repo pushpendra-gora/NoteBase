@@ -4,6 +4,7 @@ import {
   consumeSingleUseTokenPersistent,
   createSignedSessionToken,
   isValidGoogleScriptUrl,
+  releaseSingleUseTokenPersistent,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -330,6 +331,15 @@ export async function POST(req: NextRequest) {
 
       // Verify uploaded file metadata & server-side magic bytes BEFORE making the file public
       let initPayload: ReturnType<typeof verifySignedSessionToken> = null;
+      let reservedJti: string | null = null;
+      const releaseReservedJti = async () => {
+        if (reservedJti && client) {
+          const jtiToRelease = reservedJti;
+          reservedJti = null;
+          await releaseSingleUseTokenPersistent(client, jtiToRelease);
+        }
+      };
+
       if (!adminSession && coordSession) {
         initPayload =
           typeof uploadInitToken === 'string' && uploadInitToken.trim()
@@ -416,44 +426,71 @@ export async function POST(req: NextRequest) {
               { status: 403 }
             );
           }
+          reservedJti = initPayload.jti;
         }
       }
 
       const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
-      const metaTokenRes = await fetch(targetScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'getTokenAndFolder',
-          folderId: targetFolderId || '',
-          ...(scriptSecret ? { secret: scriptSecret } : {}),
-        }),
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12_000),
-      });
-      const metaTokenText = await metaTokenRes.text();
+      let metaTokenText = '';
+      try {
+        const metaTokenRes = await fetch(targetScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'getTokenAndFolder',
+            folderId: targetFolderId || '',
+            ...(scriptSecret ? { secret: scriptSecret } : {}),
+          }),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(12_000),
+        });
+        metaTokenText = await metaTokenRes.text();
+      } catch {
+        await releaseReservedJti();
+        return NextResponse.json(
+          { success: false, error: 'Timed out contacting Google Drive Web App. Please retry.' },
+          { status: 502 }
+        );
+      }
       let metaTokenJson: any = null;
       try {
         metaTokenJson = JSON.parse(metaTokenText);
       } catch {}
 
       if (!metaTokenJson?.success || !metaTokenJson?.accessToken) {
+        await releaseReservedJti();
         return NextResponse.json(
           { success: false, error: 'Unable to obtain verification token from Google Drive Web App.' },
           { status: 502 }
         );
       }
 
-      const driveMetaRes = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?fields=id,name,mimeType,size,createdTime`,
-        {
-          headers: {
-            Authorization: `Bearer ${metaTokenJson.accessToken}`,
-          },
-          signal: AbortSignal.timeout(10_000),
-        }
-      );
+      let driveMetaRes: Response;
+      try {
+        driveMetaRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?fields=id,name,mimeType,size,createdTime`,
+          {
+            headers: {
+              Authorization: `Bearer ${metaTokenJson.accessToken}`,
+            },
+            signal: AbortSignal.timeout(10_000),
+          }
+        );
+      } catch {
+        await releaseReservedJti();
+        return NextResponse.json(
+          { success: false, error: 'Timed out verifying Google Drive file metadata. Please retry.' },
+          { status: 502 }
+        );
+      }
       if (!driveMetaRes.ok) {
+        if (driveMetaRes.status >= 500 || driveMetaRes.status === 429) {
+          await releaseReservedJti();
+          return NextResponse.json(
+            { success: false, error: 'Google Drive metadata check temporarily unavailable. Please retry.' },
+            { status: 502 }
+          );
+        }
         return NextResponse.json(
           { success: false, error: 'Forbidden. Unable to verify uploaded Google Drive file metadata.' },
           { status: 403 }
@@ -518,7 +555,7 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        // Fetch ONLY the first 4 KB from Google Drive to verify magic bytes & content safety server-side
+        // Fetch ONLY the first 4 KB from Google Drive to verify magic bytes & content safety server-side (fail-closed)
         try {
           const headRes = await fetch(
             `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
@@ -549,9 +586,34 @@ export async function POST(req: NextRequest) {
                 { status: 400 }
               );
             }
+          } else if (headRes.status >= 500 || headRes.status === 429) {
+            await releaseReservedJti();
+            return NextResponse.json(
+              {
+                success: false,
+                error: 'Google Drive temporarily failed content verification. Please retry finalization.',
+              },
+              { status: 502 }
+            );
+          } else {
+            await deleteOrphanDriveFile();
+            return NextResponse.json(
+              {
+                success: false,
+                error: 'Unable to verify uploaded file content on Google Drive.',
+              },
+              { status: headRes.status === 403 || headRes.status === 404 ? 403 : 400 }
+            );
           }
         } catch {
-          // Allow finalize if Drive media range probe times out transiently after metadata passes
+          await releaseReservedJti();
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Google Drive content verification timed out or could not be reached. Please retry.',
+            },
+            { status: 502 }
+          );
         }
 
         const finRes = await fetch(targetScriptUrl, {

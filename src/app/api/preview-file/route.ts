@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
-import { getClientIp } from '@/lib/serverAuth';
+import {
+  checkPersistentRateLimit,
+  getClientIp,
+  recordPersistentFailedAttempt,
+} from '@/lib/serverAuth';
 import { extractGoogleDriveFileId } from '@/lib/serverDrive';
 
 export const dynamic = 'force-dynamic';
@@ -10,25 +14,6 @@ const MAX_RELAY_BYTES = 25 * 1024 * 1024; // 25 MB cap per cached browser file
 const MAX_REDIRECTS = 6;
 const RELAY_RATE_WINDOW_MS = 5 * 60 * 1000;
 const RELAY_MAX_REQUESTS = 80;
-
-const relayRateMap = new Map<string, { count: number; resetAt: number }>();
-
-function checkRelayRateLimit(ip: string): boolean {
-  const now = Date.now();
-  if (relayRateMap.size > 2000) {
-    for (const [k, v] of relayRateMap.entries()) {
-      if (now > v.resetAt) relayRateMap.delete(k);
-    }
-  }
-  const existing = relayRateMap.get(ip);
-  if (!existing || now > existing.resetAt) {
-    relayRateMap.set(ip, { count: 1, resetAt: now + RELAY_RATE_WINDOW_MS });
-    return true;
-  }
-  if (existing.count >= RELAY_MAX_REQUESTS) return false;
-  existing.count += 1;
-  return true;
-}
 
 function isAllowedUpstreamUrl(rawUrl: string): boolean {
   try {
@@ -93,12 +78,16 @@ function looksLikeDriveErrorHtml(text: string): boolean {
  */
 export async function GET(req: NextRequest) {
   try {
-    if (!checkRelayRateLimit(getClientIp(req))) {
+    const client = getSupabaseClient();
+    const rateKey = `preview-relay:${getClientIp(req)}`;
+    const rateCheck = await checkPersistentRateLimit(client, rateKey, RELAY_MAX_REQUESTS);
+    if (!rateCheck.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many cache requests. Please wait a few minutes.' },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(rateCheck.retryAfterSec) } }
       );
     }
+    await recordPersistentFailedAttempt(client, rateKey, RELAY_MAX_REQUESTS, RELAY_RATE_WINDOW_MS);
 
     const { searchParams } = new URL(req.url);
     const docId = (searchParams.get('docId') || '').trim();
@@ -108,7 +97,6 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Valid docId is required.' }, { status: 400 });
     }
 
-    const client = getSupabaseClient();
     if (!client) {
       return NextResponse.json({ success: false, error: 'Database unavailable.' }, { status: 503 });
     }
@@ -131,8 +119,30 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Document not found.' }, { status: 404 });
     }
 
-    const driveId = extractGoogleDriveFileId(sourceUrl);
-    const candidates: string[] = driveId
+    const workspaceExportUrl = (() => {
+      try {
+        const parsed = new URL(sourceUrl);
+        if (parsed.hostname.toLowerCase() !== 'docs.google.com') return null;
+        const sheetMatch = parsed.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+        if (sheetMatch?.[1]) {
+          return `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/export?format=xlsx`;
+        }
+        const slideMatch = parsed.pathname.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/);
+        if (slideMatch?.[1]) {
+          return `https://docs.google.com/presentation/d/${slideMatch[1]}/export?format=pptx`;
+        }
+        const docMatch = parsed.pathname.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+        if (docMatch?.[1]) {
+          return `https://docs.google.com/document/d/${docMatch[1]}/export?format=pdf`;
+        }
+      } catch {}
+      return null;
+    })();
+
+    const driveId = workspaceExportUrl ? null : extractGoogleDriveFileId(sourceUrl);
+    const candidates: string[] = workspaceExportUrl
+      ? [workspaceExportUrl]
+      : driveId
       ? [
           `https://drive.usercontent.google.com/download?id=${driveId}&export=download&confirm=t`,
           `https://drive.google.com/uc?export=download&id=${driveId}&confirm=t`,
@@ -252,11 +262,32 @@ export async function GET(req: NextRequest) {
           }
 
           let finalCt = rawCt || 'application/octet-stream';
-          if (headStr.includes('%PDF-')) {
+          if (expectedCategory !== 'text' && expectedCategory !== 'html' && headStr.includes('%PDF-')) {
             finalCt = 'application/pdf';
           } else if (finalCt === 'application/octet-stream' || finalCt === 'binary/octet-stream') {
             if (expectedCategory === 'html') finalCt = 'text/html; charset=utf-8';
             else if (expectedCategory === 'text') finalCt = 'text/plain; charset=utf-8';
+            else if (expectedCategory === 'excel') {
+              const hasOle2 =
+                merged.byteLength >= 8 &&
+                merged[0] === 0xd0 &&
+                merged[1] === 0xcf &&
+                merged[2] === 0x11 &&
+                merged[3] === 0xe0;
+              finalCt = hasOle2
+                ? 'application/vnd.ms-excel'
+                : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+            } else if (expectedCategory === 'pptx') {
+              const hasOle2 =
+                merged.byteLength >= 8 &&
+                merged[0] === 0xd0 &&
+                merged[1] === 0xcf &&
+                merged[2] === 0x11 &&
+                merged[3] === 0xe0;
+              finalCt = hasOle2
+                ? 'application/vnd.ms-powerpoint'
+                : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+            }
           }
 
           return new NextResponse(merged, {

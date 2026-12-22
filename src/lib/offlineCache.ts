@@ -310,7 +310,12 @@ async function sanitizeAndNormalizeBlob(
     const bytes = new Uint8Array(await blob.slice(0, headLen).arrayBuffer());
     const asciiHead = new TextDecoder('latin1').decode(bytes);
 
-    if (asciiHead.includes('%PDF-')) {
+    if (
+      asciiHead.includes('%PDF-') &&
+      normalizedExpected !== 'text/plain' &&
+      normalizedExpected !== 'text/html' &&
+      normalizedExpected !== 'application/xhtml+xml'
+    ) {
       sniffedMime = 'application/pdf';
     } else if (
       bytes.length >= 8 &&
@@ -330,6 +335,34 @@ async function sanitizeAndNormalizeBlob(
       asciiHead.slice(8, 12) === 'WEBP'
     ) {
       sniffedMime = 'image/webp';
+    } else if (
+      bytes.length >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      bytes[2] === 0x03 &&
+      bytes[3] === 0x04
+    ) {
+      if (normalizedExpected.includes('presentation') || normalizedExpected.includes('powerpoint')) {
+        sniffedMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+      } else if (normalizedExpected.includes('spreadsheet') || normalizedExpected.includes('excel')) {
+        sniffedMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      }
+    } else if (
+      bytes.length >= 8 &&
+      bytes[0] === 0xd0 &&
+      bytes[1] === 0xcf &&
+      bytes[2] === 0x11 &&
+      bytes[3] === 0xe0 &&
+      bytes[4] === 0xa1 &&
+      bytes[5] === 0xb1 &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0xe1
+    ) {
+      if (normalizedExpected.includes('presentation') || normalizedExpected.includes('powerpoint')) {
+        sniffedMime = 'application/vnd.ms-powerpoint';
+      } else if (normalizedExpected.includes('spreadsheet') || normalizedExpected.includes('excel')) {
+        sniffedMime = 'application/vnd.ms-excel';
+      }
     }
 
     const trimmedLower = asciiHead.trimStart().slice(0, 128).toLowerCase();
@@ -361,11 +394,50 @@ async function sanitizeAndNormalizeBlob(
   } catch {}
 
   const finalMime =
-    sniffedMime || normalizedExpected || currentBlobType || 'application/octet-stream';
+    sniffedMime ||
+    (normalizedExpected && normalizedExpected !== 'application/octet-stream' && normalizedExpected !== 'binary/octet-stream'
+      ? normalizedExpected
+      : '') ||
+    (currentBlobType && currentBlobType !== 'application/octet-stream' && currentBlobType !== 'binary/octet-stream'
+      ? currentBlobType
+      : '') ||
+    'application/octet-stream';
   const typedBlob =
     blob.type.toLowerCase() === finalMime ? blob : new Blob([blob], { type: finalMime });
 
   return { blob: typedBlob, mimeType: finalMime };
+}
+
+export async function peekOfflineFileMime(docId: string): Promise<string | null> {
+  if (!docId) return null;
+  const db = await openOfflineDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (mime: string | null) => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve(mime);
+    };
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(docId);
+      let mime: string | null = null;
+      req.onsuccess = () => {
+        const res = req.result as StoredOfflineFileRecord | undefined;
+        if (res && res.blob instanceof Blob && res.blob.size > 0) {
+          mime = cleanMimeType(res.mimeType || res.blob.type) || null;
+        }
+      };
+      req.onerror = () => finish(null);
+      tx.oncomplete = () => finish(mime);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 export async function saveOfflineFileBlob(
@@ -593,9 +665,14 @@ export function unmarkDocCachedOffline(docId: string) {
 
 export function isDeviceOffline(): boolean {
   if (typeof window === 'undefined') return false;
+  if (!navigator.onLine) return true;
   const bridge = (window as any).NoteBaseAndroid;
-  const bridgeOnline = bridge?.isNetworkConnected ? Boolean(bridge.isNetworkConnected()) : true;
-  return !navigator.onLine || !bridgeOnline;
+  if (bridge && typeof bridge.isNetworkConnected === 'function' && isAndroidBridgeReady()) {
+    try {
+      if (!bridge.isNetworkConnected()) return true;
+    } catch {}
+  }
+  return false;
 }
 
 function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
