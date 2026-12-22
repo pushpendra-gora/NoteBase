@@ -1,17 +1,284 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { getSupabaseClient } from '@/lib/supabase';
+import { getClientIp } from '@/lib/serverAuth';
+import { extractGoogleDriveFileId } from '@/lib/serverDrive';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
+
+const MAX_RELAY_BYTES = 25 * 1024 * 1024; // 25 MB cap per cached browser file
+const MAX_REDIRECTS = 6;
+const RELAY_RATE_WINDOW_MS = 5 * 60 * 1000;
+const RELAY_MAX_REQUESTS = 80;
+
+const relayRateMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkRelayRateLimit(ip: string): boolean {
+  const now = Date.now();
+  if (relayRateMap.size > 2000) {
+    for (const [k, v] of relayRateMap.entries()) {
+      if (now > v.resetAt) relayRateMap.delete(k);
+    }
+  }
+  const existing = relayRateMap.get(ip);
+  if (!existing || now > existing.resetAt) {
+    relayRateMap.set(ip, { count: 1, resetAt: now + RELAY_RATE_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= RELAY_MAX_REQUESTS) return false;
+  existing.count += 1;
+  return true;
+}
+
+function isAllowedUpstreamUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const h = parsed.hostname.toLowerCase();
+    return (
+      h === 'drive.google.com' ||
+      h === 'drive.usercontent.google.com' ||
+      h === 'docs.google.com' ||
+      h === 'lh3.googleusercontent.com' ||
+      (h.startsWith('doc-') && h.endsWith('.googleusercontent.com')) ||
+      h.endsWith('.supabase.co') ||
+      h.endsWith('.supabase.in')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractDriveConfirmUrl(html: string, driveId: string): string | null {
+  const inputRegex = /<input\b([^>]*)>/gi;
+  const nameRegex = /\bname\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i;
+  const valRegex = /\bvalue\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i;
+  let confirm = '';
+  let uuid = '';
+  let m: RegExpExecArray | null;
+  while ((m = inputRegex.exec(html)) !== null) {
+    const attrs = m[1] || '';
+    const nm = nameRegex.exec(attrs);
+    const vm = valRegex.exec(attrs);
+    if (!nm || !vm) continue;
+    const name = (nm[1] || nm[2] || '').trim().toLowerCase();
+    const val = (vm[1] || vm[2] || '').trim();
+    if (name === 'confirm') confirm = val;
+    else if (name === 'uuid') uuid = val;
+  }
+  if (!confirm) return null;
+  let url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=${encodeURIComponent(confirm)}`;
+  if (uuid) url += `&uuid=${encodeURIComponent(uuid)}`;
+  return url;
+}
+
+function looksLikeDriveErrorHtml(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('accounts.google.com') ||
+    lower.includes('servicelogin') ||
+    lower.includes('sign in - google accounts') ||
+    lower.includes('virus scan warning') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('you need access') ||
+    lower.includes('request access') ||
+    lower.includes('file you have requested does not exist')
+  );
+}
 
 /**
- * Disabled intentionally: all document, image, and HTML previews stream directly
- * from Google Drive (`drive.google.com` / `drive.usercontent.google.com`), never through Vercel.
+ * Verified browser cache relay: fetches ONLY registered Supabase document files
+ * (never arbitrary URLs) up to 25 MB so Web browsers can save TXT, CSV, Excel,
+ * PPTX, HTML, Image, and PDF files offline in IndexedDB when Drive blocks CORS.
  */
-export async function GET() {
-  return NextResponse.json(
-    {
-      success: false,
-      error: 'Direct Google Drive preview is enabled. File bytes are never proxied through Vercel.',
-    },
-    { status: 410 }
-  );
+export async function GET(req: NextRequest) {
+  try {
+    if (!checkRelayRateLimit(getClientIp(req))) {
+      return NextResponse.json(
+        { success: false, error: 'Too many cache requests. Please wait a few minutes.' },
+        { status: 429 }
+      );
+    }
+
+    const { searchParams } = new URL(req.url);
+    const docId = (searchParams.get('docId') || '').trim();
+    const expectedCategory = (searchParams.get('expected') || '').trim().toLowerCase();
+
+    if (!docId || !/^[a-zA-Z0-9._-]{1,120}$/.test(docId)) {
+      return NextResponse.json({ success: false, error: 'Valid docId is required.' }, { status: 400 });
+    }
+
+    const client = getSupabaseClient();
+    if (!client) {
+      return NextResponse.json({ success: false, error: 'Database unavailable.' }, { status: 503 });
+    }
+
+    let sourceUrl = '';
+    for (const table of ['notes', 'pyqs', 'lab_manuals'] as const) {
+      const { data, error } = await client
+        .from(table)
+        .select('id, file_url, file_path')
+        .eq('id', docId)
+        .limit(1)
+        .maybeSingle();
+      if (!error && data) {
+        sourceUrl = String(data.file_url || data.file_path || '').trim();
+        break;
+      }
+    }
+
+    if (!sourceUrl) {
+      return NextResponse.json({ success: false, error: 'Document not found.' }, { status: 404 });
+    }
+
+    const driveId = extractGoogleDriveFileId(sourceUrl);
+    const candidates: string[] = driveId
+      ? [
+          `https://drive.usercontent.google.com/download?id=${driveId}&export=download&confirm=t`,
+          `https://drive.google.com/uc?export=download&id=${driveId}&confirm=t`,
+        ]
+      : isAllowedUpstreamUrl(sourceUrl)
+      ? [sourceUrl]
+      : [];
+
+    if (candidates.length === 0) {
+      return NextResponse.json({ success: false, error: 'Unsupported document host.' }, { status: 400 });
+    }
+
+    for (const startUrl of candidates) {
+      let currentUrl = startUrl;
+      for (let hop = 0; hop < MAX_REDIRECTS; hop++) {
+        if (!isAllowedUpstreamUrl(currentUrl)) break;
+        try {
+          const upstream = await fetch(currentUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(20_000),
+          });
+
+          if (
+            upstream.status === 301 ||
+            upstream.status === 302 ||
+            upstream.status === 303 ||
+            upstream.status === 307 ||
+            upstream.status === 308
+          ) {
+            const loc = upstream.headers.get('location');
+            if (!loc) break;
+            const nextUrl = new URL(loc, currentUrl).toString();
+            if (!isAllowedUpstreamUrl(nextUrl)) break;
+            currentUrl = nextUrl;
+            continue;
+          }
+
+          if (!upstream.ok) break;
+
+          const declaredLen = Number(upstream.headers.get('content-length') || 0);
+          if (Number.isFinite(declaredLen) && declaredLen > MAX_RELAY_BYTES) {
+            return NextResponse.json(
+              { success: false, error: 'File exceeds 25 MB browser cache relay limit.' },
+              { status: 413 }
+            );
+          }
+
+          const reader = upstream.body?.getReader();
+          if (!reader) break;
+          const chunks: Uint8Array[] = [];
+          let totalBytes = 0;
+          let tooLarge = false;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              totalBytes += value.byteLength;
+              if (totalBytes > MAX_RELAY_BYTES) {
+                tooLarge = true;
+                await reader.cancel().catch(() => {});
+                break;
+              }
+              chunks.push(value);
+            }
+          }
+          if (tooLarge) {
+            return NextResponse.json(
+              { success: false, error: 'File exceeds 25 MB browser cache relay limit.' },
+              { status: 413 }
+            );
+          }
+          if (totalBytes === 0) break;
+
+          const merged = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const c of chunks) {
+            merged.set(c, offset);
+            offset += c.byteLength;
+          }
+
+          const rawCt = (upstream.headers.get('content-type') || 'application/octet-stream')
+            .split(';')[0]
+            .trim()
+            .toLowerCase();
+          const headStr = new TextDecoder('utf-8', { fatal: false }).decode(merged.slice(0, 4096));
+          const trimmedLower = headStr.trimStart().slice(0, 128).toLowerCase();
+          const looksHtml =
+            rawCt.includes('html') ||
+            trimmedLower.startsWith('<!doctype html') ||
+            trimmedLower.startsWith('<html');
+
+          if (looksHtml && driveId) {
+            const fullHtml =
+              merged.byteLength <= 2 * 1024 * 1024
+                ? new TextDecoder('utf-8', { fatal: false }).decode(merged)
+                : headStr;
+            const confirmUrl = extractDriveConfirmUrl(fullHtml, driveId);
+            if (confirmUrl && confirmUrl !== currentUrl && isAllowedUpstreamUrl(confirmUrl)) {
+              currentUrl = confirmUrl;
+              continue;
+            }
+            if (looksLikeDriveErrorHtml(fullHtml)) {
+              break;
+            }
+          }
+
+          if (looksHtml && expectedCategory && expectedCategory !== 'html' && expectedCategory !== 'text') {
+            break;
+          }
+          if (expectedCategory === 'pdf' && !headStr.includes('%PDF-')) {
+            break;
+          }
+
+          let finalCt = rawCt || 'application/octet-stream';
+          if (headStr.includes('%PDF-')) {
+            finalCt = 'application/pdf';
+          } else if (finalCt === 'application/octet-stream' || finalCt === 'binary/octet-stream') {
+            if (expectedCategory === 'html') finalCt = 'text/html; charset=utf-8';
+            else if (expectedCategory === 'text') finalCt = 'text/plain; charset=utf-8';
+          }
+
+          return new NextResponse(merged, {
+            status: 200,
+            headers: {
+              'Content-Type': finalCt,
+              'Content-Length': String(merged.byteLength),
+              'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': 'private, max-age=3600',
+            },
+          });
+        } catch {
+          break;
+        }
+      }
+    }
+
+    return NextResponse.json(
+      { success: false, error: 'Unable to fetch document file for offline cache.' },
+      { status: 502 }
+    );
+  } catch {
+    return NextResponse.json({ success: false, error: 'Cache relay error.' }, { status: 500 });
+  }
 }

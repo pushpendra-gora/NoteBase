@@ -190,6 +190,8 @@ export default function PdfPreviewModal({
   const [imageFallbackStep, setImageFallbackStep] = useState(0);
   const [htmlContent, setHtmlContent] = useState<string | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
+  const [excelSheets, setExcelSheets] = useState<Array<{ name: string; rows: string[][]; truncated?: boolean }> | null>(null);
+  const [activeExcelSheetIdx, setActiveExcelSheetIdx] = useState(0);
   const [textCopied, setTextCopied] = useState(false);
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -211,6 +213,24 @@ export default function PdfPreviewModal({
     () => (isCsvDoc && textContent !== null ? parseCsvRows(textContent) : null),
     [isCsvDoc, textContent]
   );
+  const activeSpreadsheet = useMemo(() => {
+    if (isCsvDoc && parsedCsv !== null) {
+      return {
+        sheets: [{ name: 'CSV Sheet', rows: parsedCsv.rows, truncated: parsedCsv.truncated }],
+        activeIdx: 0,
+        badgeLabel: 'CSV Spreadsheet',
+      };
+    }
+    if (fileCategory === 'excel' && !isCsvDoc && excelSheets && excelSheets.length > 0) {
+      const idx = Math.min(activeExcelSheetIdx, excelSheets.length - 1);
+      return {
+        sheets: excelSheets,
+        activeIdx: idx,
+        badgeLabel: 'Excel Spreadsheet',
+      };
+    }
+    return null;
+  }, [isCsvDoc, parsedCsv, fileCategory, excelSheets, activeExcelSheetIdx]);
   const sanitizedHtml = useMemo(
     () => (htmlContent !== null ? sanitizePreviewHtml(htmlContent) : ''),
     [htmlContent]
@@ -409,6 +429,8 @@ export default function PdfPreviewModal({
       setImageFallbackStep(0);
       setHtmlContent(null);
       setTextContent(null);
+      setExcelSheets(null);
+      setActiveExcelSheetIdx(0);
       setTextCopied(false);
       setIsHtmlOfflineCached(false);
       setPreviewError(null);
@@ -426,6 +448,8 @@ export default function PdfPreviewModal({
     setImageFallbackStep(0);
     setHtmlContent(null);
     setTextContent(null);
+    setExcelSheets(null);
+    setActiveExcelSheetIdx(0);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
@@ -575,9 +599,18 @@ export default function PdfPreviewModal({
             if (!headStr.includes('%PDF-')) continue;
           }
           if (expectedCategory === 'text') {
-            const headBuf = await blob.slice(0, 512).arrayBuffer();
-            const headStr = new TextDecoder().decode(headBuf).trim().toLowerCase();
-            if (headStr.startsWith('<!doctype html') || headStr.startsWith('<html')) {
+            const headBuf = await blob.slice(0, 1024).arrayBuffer();
+            const headLower = new TextDecoder().decode(headBuf).toLowerCase();
+            const trimmedHead = headLower.trimStart();
+            const isDrivePage =
+              (trimmedHead.startsWith('<!doctype html') || trimmedHead.startsWith('<html')) &&
+              (headLower.includes('accounts.google.com') ||
+                headLower.includes('servicelogin') ||
+                headLower.includes('virus scan warning') ||
+                headLower.includes('quota exceeded') ||
+                headLower.includes('you need access') ||
+                headLower.includes('sign in - google accounts'));
+            if (isDrivePage) {
               continue;
             }
           }
@@ -586,10 +619,61 @@ export default function PdfPreviewModal({
             mimeType: blob.type || ct || (expectedCategory === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
           };
         } catch {
-          // CORS or network restrictions gracefully fall through to iframe/img
+          // CORS or network restrictions fall through to verified cache relay below
+        }
+      }
+
+      // Fallback for Web browsers when Google Drive blocks CORS: verified bounded (<=25 MB) registered-doc relay
+      if (!isApp && !isDesktopCacheBridgeActive() && doc?.id) {
+        try {
+          const relayRes = await fetch(
+            `/api/preview-file?docId=${encodeURIComponent(doc.id)}&expected=${encodeURIComponent(expectedCategory)}`,
+            {
+              method: 'GET',
+              credentials: 'same-origin',
+              signal: bgController.signal,
+            }
+          );
+          if (relayRes.ok) {
+            const ct = (relayRes.headers.get('content-type') || '').toLowerCase();
+            const blob = await relayRes.blob();
+            if (blob && blob.size > 0) {
+              return {
+                blob,
+                mimeType: blob.type || ct || (expectedCategory === 'pdf' ? 'application/pdf' : 'application/octet-stream'),
+              };
+            }
+          }
+        } catch {
+          // Ignore relay cancellation or >25MB fallback cleanly
         }
       }
       return null;
+    };
+
+    const parseExcelBlob = async (blob: Blob) => {
+      try {
+        const readXlsxFile = (await import('read-excel-file/universal-single-thread')).default;
+        const rawSheets = await readXlsxFile(blob);
+        const formatted = rawSheets.map((s) => {
+          const allRows = Array.isArray(s.data) ? s.data : [];
+          const rows = allRows.slice(0, 1500).map((row) =>
+            (Array.isArray(row) ? row : []).slice(0, 60).map((cell) => {
+              if (cell === null || cell === undefined) return '';
+              if (cell instanceof Date) return cell.toLocaleDateString();
+              return String(cell);
+            })
+          );
+          return {
+            name: s.sheet || 'Sheet',
+            rows,
+            truncated: allRows.length > 1500,
+          };
+        });
+        return formatted.length > 0 ? formatted : null;
+      } catch {
+        return null;
+      }
     };
 
     if (fileCategory === 'image') {
@@ -814,9 +898,16 @@ export default function PdfPreviewModal({
           });
           if (diskCached && !cancelled) {
             const decodedText = await diskCached.blob.text().catch(() => null);
-            const trimmedLower = (decodedText || '').trimStart().slice(0, 128).toLowerCase();
+            const lowerHead = (decodedText || '').slice(0, 2048).toLowerCase();
+            const trimmedLower = lowerHead.trimStart().slice(0, 128);
             const looksLikeHtmlInterstitial =
-              trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html');
+              (trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html')) &&
+              (lowerHead.includes('accounts.google.com') ||
+                lowerHead.includes('servicelogin') ||
+                lowerHead.includes('virus scan warning') ||
+                lowerHead.includes('quota exceeded') ||
+                lowerHead.includes('you need access') ||
+                lowerHead.includes('sign in - google accounts'));
             if (decodedText !== null && !looksLikeHtmlInterstitial) {
               const expectedMime = isCsvDoc ? 'text/csv' : 'text/plain';
               const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, expectedMime, doc.title);
@@ -848,9 +939,16 @@ export default function PdfPreviewModal({
           : await fetchViaBrowserDirectDrive(rawUrl, 'text');
         if (direct && !cancelled) {
           const decodedText = await direct.blob.text().catch(() => null);
-          const trimmedLower = (decodedText || '').trimStart().slice(0, 128).toLowerCase();
+          const lowerHead = (decodedText || '').slice(0, 2048).toLowerCase();
+          const trimmedLower = lowerHead.trimStart().slice(0, 128);
           const looksLikeHtmlInterstitial =
-            trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html');
+            (trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html')) &&
+            (lowerHead.includes('accounts.google.com') ||
+              lowerHead.includes('servicelogin') ||
+              lowerHead.includes('virus scan warning') ||
+              lowerHead.includes('quota exceeded') ||
+              lowerHead.includes('you need access') ||
+              lowerHead.includes('sign in - google accounts'));
           if (decodedText !== null && !looksLikeHtmlInterstitial) {
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, expectedMime, doc.title);
             if (saved && !cancelled) {
@@ -884,12 +982,37 @@ export default function PdfPreviewModal({
       setIsIframeLoading(Boolean(!offlineNow && officeEmbedCheck));
 
       (async () => {
-        const cached = await getOfflineFileBlob(doc.id);
+        const expectedOfficeMime =
+          fileCategory === 'excel'
+            ? docExtension === 'xls'
+              ? 'application/vnd.ms-excel'
+              : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : docExtension === 'ppt'
+            ? 'application/vnd.ms-powerpoint'
+            : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+
+        const tryRenderExcelOffline = async (sourceBlob: Blob) => {
+          if (fileCategory !== 'excel' || isCsvDoc) return false;
+          const sheets = await parseExcelBlob(sourceBlob);
+          if (sheets && !cancelled) {
+            setExcelSheets(sheets);
+            setActiveExcelSheetIdx(0);
+            setPreviewError(null);
+            setIsIframeLoading(false);
+            return true;
+          }
+          return false;
+        };
+
+        const cached = await getOfflineFileBlob(doc.id, expectedOfficeMime);
         if (cancelled) return;
         let hasOfflineCopy = Boolean(cached);
+        let parsedExcelInline = false;
         if (cached) {
           markDocAsCachedOffline(doc.id);
           onWebLoadedRef.current?.(doc.id, true);
+          parsedExcelInline = await tryRenderExcelOffline(cached.blob);
+          if (cancelled) return;
         } else if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
             cacheOnly: offlineNow,
@@ -900,20 +1023,24 @@ export default function PdfPreviewModal({
             const saved = await saveOfflineFileBlob(
               doc.id,
               diskCached.blob,
-              diskCached.mimeType || 'application/octet-stream',
+              diskCached.mimeType || expectedOfficeMime,
               doc.title
             );
+            if (cancelled) return;
             hasOfflineCopy = true;
             markDocAsCachedOffline(doc.id);
             onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
+            parsedExcelInline = await tryRenderExcelOffline(diskCached.blob);
+            if (cancelled) return;
           }
         }
         if (offlineNow) {
+          if (parsedExcelInline) return;
           setIsIframeLoading(false);
           setPreviewError(
             hasOfflineCopy
-              ? 'Saved offline on your device. Tap Download / Save File below to open it with your installed app (PowerPoint, Excel, WPS, or Google Slides/Sheets).'
-              : 'You are currently offline. Please connect to the internet to preview this presentation or spreadsheet.'
+              ? 'Saved offline on your device. Tap Download File Instead below to open it with your installed app (Excel, PowerPoint, or WPS).'
+              : 'You are currently offline. Please connect to the internet once to preview and cache this presentation or spreadsheet.'
           );
           return;
         }
@@ -925,16 +1052,20 @@ export default function PdfPreviewModal({
             const saved = await saveOfflineFileBlob(
               doc.id,
               direct.blob,
-              direct.mimeType || 'application/octet-stream',
+              direct.mimeType || expectedOfficeMime,
               doc.title
             );
-            if (saved && !cancelled) {
+            if (cancelled) return;
+            if (saved) {
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, true);
             }
+            if (!parsedExcelInline) {
+              await tryRenderExcelOffline(direct.blob);
+            }
           }
         }
-        if (!officeEmbedCheck && rawUrl) {
+        if (!officeEmbedCheck && rawUrl && !parsedExcelInline) {
           setIsIframeLoading(false);
           setPreviewError(
             'Inline preview is unavailable for this external URL. Use Download or Open externally.'
@@ -1685,28 +1816,61 @@ export default function PdfPreviewModal({
                     />
                   )}
                 </>
-              ) : isCsvDoc && parsedCsv !== null ? (
+              ) : activeSpreadsheet !== null ? (() => {
+                const currentSheet =
+                  activeSpreadsheet.sheets[activeSpreadsheet.activeIdx] || activeSpreadsheet.sheets[0];
+                const sheetRows = currentSheet?.rows || [];
+                const colCount = sheetRows.reduce((m, r) => Math.max(m, r.length), 0);
+                const headerCols = sheetRows[0]
+                  ? Array.from({ length: Math.max(colCount, sheetRows[0].length) }, (_, idx) => sheetRows[0][idx] ?? '')
+                  : [];
+                return (
                 <div
                   className={`flex-1 w-full h-full flex flex-col min-h-0 ${
                     docDarkActive ? 'bg-black text-zinc-100' : '!bg-white !text-slate-800'
                   }`}
                 >
                   <div
-                    className={`px-4 py-2 border-b flex items-center justify-between text-[11px] font-semibold shrink-0 ${
+                    className={`px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold shrink-0 ${
                       docDarkActive
                         ? 'bg-emerald-950/30 border-zinc-800 text-emerald-300'
                         : '!bg-emerald-50/70 !border-emerald-100 !text-emerald-800'
                     }`}
                   >
-                    <span>
-                      CSV Spreadsheet • {parsedCsv.rows.length} rows
-                      {parsedCsv.truncated ? ' (first 1,500 rows shown; Download for full sheet)' : ''}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span>
+                        {activeSpreadsheet.badgeLabel} • {sheetRows.length} rows
+                        {currentSheet?.truncated ? ' (first 1,500 rows shown)' : ''}
+                      </span>
+                      {activeSpreadsheet.sheets.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {activeSpreadsheet.sheets.map((sh, sIdx) => (
+                            <button
+                              key={`${sh.name}_${sIdx}`}
+                              type="button"
+                              onClick={() => setActiveExcelSheetIdx(sIdx)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
+                                sIdx === activeSpreadsheet.activeIdx
+                                  ? 'bg-emerald-600 text-white'
+                                  : docDarkActive
+                                  ? 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                                  : 'bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-100/60'
+                              }`}
+                            >
+                              {sh.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
-                        if (textContent === null) return;
-                        void copyToClipboard(textContent).then((ok) => {
+                        const tsvText =
+                          textContent !== null && isCsvDoc
+                            ? textContent
+                            : sheetRows.map((r) => r.join('\t')).join('\n');
+                        void copyToClipboard(tsvText).then((ok) => {
                           if (ok) {
                             setTextCopied(true);
                             setTimeout(() => setTextCopied(false), 1800);
@@ -1720,7 +1884,7 @@ export default function PdfPreviewModal({
                       }`}
                     >
                       {textCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                      <span>{textCopied ? 'Copied' : 'Copy CSV'}</span>
+                      <span>{textCopied ? 'Copied' : isCsvDoc ? 'Copy CSV' : 'Copy Sheet'}</span>
                     </button>
                   </div>
                   <div className="flex-1 overflow-auto [-webkit-overflow-scrolling:touch]">
@@ -1734,7 +1898,7 @@ export default function PdfPreviewModal({
                           docDarkActive ? 'bg-zinc-950 shadow-[0_1px_0_0_#27272a]' : '!bg-slate-100 shadow-[0_1px_0_0_#e2e8f0]'
                         }`}
                       >
-                        {parsedCsv.rows[0] && (
+                        {headerCols.length > 0 && (
                           <tr>
                             <th
                               className={`px-2.5 py-2 text-left text-[10px] font-bold border-r w-10 ${
@@ -1745,7 +1909,7 @@ export default function PdfPreviewModal({
                             >
                               #
                             </th>
-                            {parsedCsv.rows[0].map((cell, ci) => (
+                            {headerCols.map((cell, ci) => (
                               <th
                                 key={ci}
                                 className={`px-3 py-2 text-left font-bold border-r whitespace-nowrap ${
@@ -1759,7 +1923,7 @@ export default function PdfPreviewModal({
                         )}
                       </thead>
                       <tbody>
-                        {parsedCsv.rows.slice(1).map((row, ri) => (
+                        {sheetRows.slice(1).map((row, ri) => (
                           <tr
                             key={ri}
                             className={
@@ -1779,7 +1943,7 @@ export default function PdfPreviewModal({
                             >
                               {ri + 2}
                             </td>
-                            {(parsedCsv.rows[0] || row).map((_, ci) => (
+                            {headerCols.map((_, ci) => (
                               <td
                                 key={ci}
                                 className={`px-3 py-1.5 border-t border-r whitespace-nowrap max-w-[280px] truncate ${
@@ -1796,7 +1960,9 @@ export default function PdfPreviewModal({
                     </table>
                   </div>
                 </div>
-              ) : fileCategory === 'text' && textContent !== null ? (
+                );
+              })()
+              : fileCategory === 'text' && textContent !== null ? (
                 <div
                   className={`flex-1 w-full h-full flex flex-col min-h-0 ${
                     docDarkActive ? 'bg-black' : '!bg-white'

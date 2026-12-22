@@ -602,7 +602,9 @@ namespace NoteBaseDesktop
                                         cachedMime = ReadMimeMeta(metaPath);
 
                                         bool corruptPdf = expectedCategory == "pdf" && !LooksLikePdf(cachedBytes);
-                                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "text" || expectedCategory == "pptx" || expectedCategory == "excel") && LooksLikeHtml(cachedBytes, cachedMime);
+                                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel")
+                                            ? LooksLikeHtml(cachedBytes, cachedMime)
+                                            : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(cachedBytes, cachedMime) && cachedMime.ToLowerInvariant().Contains("html"));
                                         if (corruptPdf || corruptNonHtml)
                                         {
                                             cachedBytes = null;
@@ -655,7 +657,9 @@ namespace NoteBaseDesktop
                                         byte[] already = File.ReadAllBytes(binPath);
                                         string alreadyMime = ReadMimeMeta(metaPath);
                                         bool corruptPdfInner = expectedCategory == "pdf" && !LooksLikePdf(already);
-                                        bool corruptNonHtmlInner = (expectedCategory == "image" || expectedCategory == "text" || expectedCategory == "pptx" || expectedCategory == "excel") && LooksLikeHtml(already, alreadyMime);
+                                        bool corruptNonHtmlInner = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel")
+                                            ? LooksLikeHtml(already, alreadyMime)
+                                            : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(already, alreadyMime) && alreadyMime.ToLowerInvariant().Contains("html"));
                                         if (!corruptPdfInner && !corruptNonHtmlInner && already.Length > 0)
                                         {
                                             cachedBytes = already;
@@ -1093,6 +1097,25 @@ namespace NoteBaseDesktop
             return lowerPreview.StartsWith("<!doctype html") || lowerPreview.StartsWith("<html");
         }
 
+        private static bool LooksLikeDriveInterstitialHtml(byte[] bytes, string mime)
+        {
+            if (bytes == null || bytes.Length == 0) return false;
+            int len = Math.Min(bytes.Length, 4096);
+            string preview = Encoding.UTF8.GetString(bytes, 0, len).ToLowerInvariant();
+            if (preview.Contains("accounts.google.com")
+                || preview.Contains("servicelogin")
+                || preview.Contains("sign in - google accounts")
+                || preview.Contains("virus scan warning")
+                || preview.Contains("quota exceeded")
+                || preview.Contains("you need access")
+                || preview.Contains("request access")
+                || preview.Contains("file you have requested does not exist"))
+            {
+                return true;
+            }
+            return LooksLikeHtml(bytes, mime);
+        }
+
         private static string SniffMimeFromBytes(byte[] bytes, string reportedMime, string expectedCategory)
         {
             if (LooksLikePdf(bytes)) return "application/pdf";
@@ -1107,6 +1130,11 @@ namespace NoteBaseDesktop
                 {
                     return "image/webp";
                 }
+                if (bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04)
+                {
+                    if (expectedCategory == "excel") return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                    if (expectedCategory == "pptx") return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+                }
             }
 
             string clean = (reportedMime ?? "").Split(';')[0].Trim().ToLowerInvariant();
@@ -1117,6 +1145,8 @@ namespace NoteBaseDesktop
             if (expectedCategory == "pdf") return "application/pdf";
             if (expectedCategory == "html") return "text/html";
             if (expectedCategory == "text") return "text/plain";
+            if (expectedCategory == "excel") return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            if (expectedCategory == "pptx") return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             return "application/octet-stream";
         }
 
@@ -1249,10 +1279,14 @@ namespace NoteBaseDesktop
                                         || lowerHtml.Contains("you need access")
                                         || lowerHtml.Contains("request access")
                                         || lowerHtml.Contains("file you have requested does not exist");
-                                    if (isDriveError || expectedCategory != "html") break;
+                                    if (isDriveError || (expectedCategory != "html" && expectedCategory != "text")) break;
                                 }
 
-                                if (looksHtml && !string.IsNullOrEmpty(expectedCategory) && expectedCategory != "html")
+                                if (looksHtml && !string.IsNullOrEmpty(expectedCategory) && expectedCategory != "html" && expectedCategory != "text")
+                                {
+                                    break;
+                                }
+                                if (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(bytes, rawCt) && rawCt.Contains("html"))
                                 {
                                     break;
                                 }

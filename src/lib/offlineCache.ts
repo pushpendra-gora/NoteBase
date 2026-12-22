@@ -110,6 +110,10 @@ export async function fetchViaDesktopCache(
         ? 'text/html'
         : options?.expectedCategory === 'text'
         ? 'text/plain'
+        : options?.expectedCategory === 'excel'
+        ? ct || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        : options?.expectedCategory === 'pptx'
+        ? ct || 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
         : ct;
     const normalized = await sanitizeAndNormalizeBlob(rawBlob, expectedMimeHint);
     if (!normalized) return null;
@@ -330,19 +334,31 @@ async function sanitizeAndNormalizeBlob(
 
     const trimmedLower = asciiHead.trimStart().slice(0, 128).toLowerCase();
     looksHtml = trimmedLower.startsWith('<!doctype html') || trimmedLower.startsWith('<html');
-  } catch {}
+    const lowerHeadFull = asciiHead.toLowerCase();
+    const isDriveInterstitial =
+      looksHtml &&
+      (lowerHeadFull.includes('accounts.google.com') ||
+        lowerHeadFull.includes('servicelogin') ||
+        lowerHeadFull.includes('virus scan warning') ||
+        lowerHeadFull.includes('quota exceeded') ||
+        lowerHeadFull.includes('you need access') ||
+        lowerHeadFull.includes('sign in - google accounts'));
 
-  if (normalizedExpected === 'application/pdf' && sniffedMime !== 'application/pdf') {
-    return null;
-  }
-  if (
-    looksHtml &&
-    normalizedExpected &&
-    normalizedExpected !== 'text/html' &&
-    normalizedExpected !== 'application/xhtml+xml'
-  ) {
-    return null;
-  }
+    if (normalizedExpected === 'application/pdf' && sniffedMime !== 'application/pdf') {
+      return null;
+    }
+    if (
+      (isDriveInterstitial ||
+        (looksHtml &&
+          normalizedExpected &&
+          normalizedExpected !== 'text/html' &&
+          normalizedExpected !== 'application/xhtml+xml' &&
+          normalizedExpected !== 'text/plain' &&
+          normalizedExpected !== 'text/csv'))
+    ) {
+      return null;
+    }
+  } catch {}
 
   const finalMime =
     sniffedMime || normalizedExpected || currentBlobType || 'application/octet-stream';

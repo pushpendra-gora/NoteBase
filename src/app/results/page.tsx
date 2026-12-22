@@ -2284,9 +2284,25 @@ function ResultsContent() {
                         <Eye className="w-4 h-4" />
                         <span>
                           {docCategory === 'image'
-                            ? 'View Image'
+                            ? cachedPdfIds.has(doc.id)
+                              ? 'Open Saved Image'
+                              : 'View Image'
                             : docCategory === 'html'
-                            ? 'Open HTML'
+                            ? cachedPdfIds.has(doc.id)
+                              ? 'Open Saved HTML'
+                              : 'Open HTML'
+                            : docCategory === 'excel'
+                            ? cachedPdfIds.has(doc.id)
+                              ? 'Open Saved Sheet'
+                              : 'Open Sheet'
+                            : docCategory === 'pptx'
+                            ? cachedPdfIds.has(doc.id)
+                              ? 'Open Saved Slides'
+                              : 'Open Slides'
+                            : docCategory === 'text'
+                            ? cachedPdfIds.has(doc.id)
+                              ? 'Open Saved Text'
+                              : 'Open Text'
                             : cachedPdfIds.has(doc.id)
                             ? 'Open Saved PDF'
                             : 'Open PDF'}
@@ -2381,12 +2397,7 @@ function ResultsContent() {
           });
         }}
         onWebLoaded={(docId, isOfflineCached) => {
-          if (
-            isOfflineCached &&
-            activeDoc &&
-            activeDoc.id === docId &&
-            (activeDoc.file_url || activeDoc.file_path)
-          ) {
+          if (isOfflineCached && docId) {
             setCachedPdfIds((prev) => {
               if (prev.has(docId)) return prev;
               const next = new Set(prev);
