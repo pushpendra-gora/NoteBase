@@ -1,5 +1,5 @@
 export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
-export const MAX_HTML_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB max for HTML study notes
+export const MAX_HTML_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB max for HTML study notes
 
 export type AllowedFileCategory = 'pdf' | 'image' | 'html' | 'pptx' | 'excel' | 'text';
 
@@ -275,7 +275,7 @@ export function validateFileMetadataOnly(
         valid: false,
         error:
           rule.category === 'html'
-            ? 'HTML study note exceeds the maximum 5 MB upload limit.'
+            ? 'HTML study note exceeds the maximum 25 MB upload limit.'
             : 'File exceeds the maximum 500 MB Google Drive upload limit.',
       };
     }
@@ -414,23 +414,13 @@ export function inspectFileSignatureAndContent(
     }
     const text = new TextDecoder('utf-8', { fatal: false }).decode(headBytes).trim();
     const hasHtmlTag =
-      /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<(?:div|p|h[1-6]|section|article|main|header|footer|table|ul|ol|style|meta|title|link|span|a|img)[\s>/]/i.test(
-        text
-      );
-    const hasActiveScriptContent =
-      /<script[\s>/]|<\/script[\s>]|(?:href|xlink:href|src|action|formaction|poster|data)\s*=\s*['"]?\s*(?:javascript|vbscript):|(?:href|xlink:href|src|action|formaction|poster|data)\s*=\s*['"]?\s*data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)|<\s*(?:iframe|object|embed|base)\b|<[^>]+[\s/]on[a-z]{2,}\s*=|<meta[^>]+http-equiv\s*=\s*['"]?\s*(?:refresh|set-cookie|content-security-policy)\b/i.test(
+      /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<(?:div|p|h[1-6]|section|article|main|header|footer|nav|table|ul|ol|style|meta|title|link|span|a|img|svg|form|canvas|template)[\s>/]/i.test(
         text
       );
     if (!hasHtmlTag) {
       return {
         valid: false,
         error: 'Invalid HTML file rejected: file does not contain valid HTML markup.',
-      };
-    }
-    if (hasActiveScriptContent) {
-      return {
-        valid: false,
-        error: 'Unsafe HTML file rejected: executable scripts and active embeds are not permitted.',
       };
     }
     return metaCheck;

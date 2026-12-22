@@ -38,6 +38,8 @@ namespace NoteBaseDesktop
     internal static class DesktopCacheServer
     {
         private const int MAX_REDIRECTS = 6;
+        private const int MAX_HEADER_BYTES = 32 * 1024;
+        private const int MAX_ANNOTATION_BODY_BYTES = 16 * 1024 * 1024;
         private static readonly object CacheLock = new object();
         private static readonly object DownloadLockMapSync = new object();
         private static readonly Dictionary<string, object> DocDownloadLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -185,6 +187,100 @@ namespace NoteBaseDesktop
             }
         }
 
+        private static bool TryReadHttpRequest(
+            NetworkStream stream,
+            out string method,
+            out string rawTarget,
+            out Dictionary<string, string> headers,
+            out byte[] bodyBytes)
+        {
+            method = "";
+            rawTarget = "";
+            headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            bodyBytes = new byte[0];
+
+            var headerBuf = new MemoryStream();
+            byte[] chunk = new byte[4096];
+            int headerEndIndex = -1;
+
+            while (headerBuf.Length < MAX_HEADER_BYTES)
+            {
+                int read = stream.Read(chunk, 0, chunk.Length);
+                if (read <= 0) break;
+                headerBuf.Write(chunk, 0, read);
+
+                byte[] arr = headerBuf.GetBuffer();
+                int len = (int)headerBuf.Length;
+                for (int i = 0; i <= len - 4; i++)
+                {
+                    if (arr[i] == '\r' && arr[i + 1] == '\n' && arr[i + 2] == '\r' && arr[i + 3] == '\n')
+                    {
+                        headerEndIndex = i;
+                        break;
+                    }
+                }
+                if (headerEndIndex >= 0) break;
+            }
+
+            if (headerEndIndex < 0) return false;
+
+            byte[] fullBuf = headerBuf.ToArray();
+            string headerText = Encoding.ASCII.GetString(fullBuf, 0, headerEndIndex);
+            string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length == 0 || string.IsNullOrEmpty(lines[0])) return false;
+
+            string[] reqParts = lines[0].Split(' ');
+            if (reqParts.Length < 2) return false;
+            method = reqParts[0].ToUpperInvariant();
+            rawTarget = reqParts[1];
+
+            for (int i = 1; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (string.IsNullOrEmpty(line)) continue;
+                int colon = line.IndexOf(':');
+                if (colon > 0)
+                {
+                    string k = line.Substring(0, colon).Trim();
+                    string v = line.Substring(colon + 1).Trim();
+                    headers[k] = v;
+                }
+            }
+
+            int contentLength = 0;
+            if (headers.ContainsKey("Content-Length"))
+            {
+                int parsedLen;
+                if (int.TryParse(headers["Content-Length"], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedLen) && parsedLen > 0)
+                {
+                    if (parsedLen > MAX_ANNOTATION_BODY_BYTES) return false;
+                    contentLength = parsedLen;
+                }
+            }
+
+            if (contentLength > 0)
+            {
+                bodyBytes = new byte[contentLength];
+                int bodyStart = headerEndIndex + 4;
+                int leftover = Math.Max(0, fullBuf.Length - bodyStart);
+                int copied = Math.Min(leftover, contentLength);
+                if (copied > 0)
+                {
+                    Buffer.BlockCopy(fullBuf, bodyStart, bodyBytes, 0, copied);
+                }
+                int offset = copied;
+                while (offset < contentLength)
+                {
+                    int r = stream.Read(bodyBytes, offset, contentLength - offset);
+                    if (r <= 0) break;
+                    offset += r;
+                }
+                if (offset < contentLength) return false;
+            }
+
+            return true;
+        }
+
         private static void HandleClient(TcpClient tcp)
         {
             try
@@ -194,28 +290,12 @@ namespace NoteBaseDesktop
                 using (tcp)
                 using (NetworkStream stream = tcp.GetStream())
                 {
-                    var reader = new StreamReader(stream, Encoding.ASCII, false, 4096, true);
-                    string requestLine = reader.ReadLine();
-                    if (string.IsNullOrEmpty(requestLine)) return;
-
-                    string[] reqParts = requestLine.Split(' ');
-                    if (reqParts.Length < 2) return;
-                    string method = reqParts[0].ToUpperInvariant();
-                    string rawTarget = reqParts[1];
+                    string method;
+                    string rawTarget;
+                    Dictionary<string, string> headers;
+                    byte[] bodyBytes;
+                    if (!TryReadHttpRequest(stream, out method, out rawTarget, out headers, out bodyBytes)) return;
                     TouchActivity();
-
-                    var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    string line;
-                    while (!string.IsNullOrEmpty(line = reader.ReadLine()))
-                    {
-                        int colon = line.IndexOf(':');
-                        if (colon > 0)
-                        {
-                            string k = line.Substring(0, colon).Trim();
-                            string v = line.Substring(colon + 1).Trim();
-                            headers[k] = v;
-                        }
-                    }
 
                     string origin = headers.ContainsKey("Origin") ? headers["Origin"] : "";
                     string allowedOrigin = IsAllowedOrigin(origin) ? origin : "https://notebase-sigma.vercel.app";
@@ -299,6 +379,78 @@ namespace NoteBaseDesktop
                     if (method == "POST" && path == "/cache/remove")
                     {
                         RemoveFromCache(safeId);
+                        WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true}");
+                        return;
+                    }
+
+                    if (method == "GET" && path == "/annotations/get")
+                    {
+                        if (string.IsNullOrEmpty(docId))
+                        {
+                            WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Missing docId\"}");
+                            return;
+                        }
+                        string annPath = Path.Combine(_cacheDir, safeId + ".ann.json");
+                        string jsonPayload = "{\"ok\":true,\"strokes\":[]}";
+                        lock (CacheLock)
+                        {
+                            if (File.Exists(annPath))
+                            {
+                                try
+                                {
+                                    string stored = File.ReadAllText(annPath, Encoding.UTF8);
+                                    if (!string.IsNullOrEmpty(stored) && stored.TrimStart().StartsWith("{"))
+                                    {
+                                        jsonPayload = stored;
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                        WriteJsonResponse(stream, 200, allowedOrigin, jsonPayload);
+                        return;
+                    }
+
+                    if (method == "POST" && path == "/annotations/save")
+                    {
+                        if (string.IsNullOrEmpty(docId))
+                        {
+                            WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Missing docId\"}");
+                            return;
+                        }
+                        string rawJson = Encoding.UTF8.GetString(bodyBytes ?? new byte[0]).Trim();
+                        if (string.IsNullOrEmpty(rawJson) || !rawJson.StartsWith("{") || !rawJson.EndsWith("}"))
+                        {
+                            WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Invalid annotation payload\"}");
+                            return;
+                        }
+
+                        string annPath = Path.Combine(_cacheDir, safeId + ".ann.json");
+                        string tmpAnnPath = annPath + ".tmp";
+                        lock (CacheLock)
+                        {
+                            try
+                            {
+                                if (rawJson.Contains("\"clear\":true"))
+                                {
+                                    if (File.Exists(annPath)) File.Delete(annPath);
+                                }
+                                else
+                                {
+                                    File.WriteAllText(tmpAnnPath, rawJson, Encoding.UTF8);
+                                    if (File.Exists(annPath)) File.Delete(annPath);
+                                    File.Move(tmpAnnPath, annPath);
+                                }
+                            }
+                            finally
+                            {
+                                try
+                                {
+                                    if (File.Exists(tmpAnnPath)) File.Delete(tmpAnnPath);
+                                }
+                                catch { }
+                            }
+                        }
                         WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true}");
                         return;
                     }
@@ -504,8 +656,10 @@ namespace NoteBaseDesktop
                 {
                     string binPath = Path.Combine(_cacheDir, safeId + ".bin");
                     string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
+                    string annPath = Path.Combine(_cacheDir, safeId + ".ann.json");
                     if (File.Exists(binPath)) File.Delete(binPath);
                     if (File.Exists(metaPath)) File.Delete(metaPath);
+                    if (File.Exists(annPath)) File.Delete(annPath);
                 }
                 catch { }
             }

@@ -1752,7 +1752,7 @@ public class MainActivity extends AppCompatActivity {
 
         private void fetchDirectDriveBase64Internal(String requestId, String rawUrl) {
             if (pdfCacheManager == null || requestId == null || rawUrl == null) return;
-            pdfCacheManager.fetchDirectAssetAsync(rawUrl, 10 * 1024 * 1024, new PdfCacheManager.DirectAssetCallback() {
+            pdfCacheManager.fetchDirectAssetAsync(rawUrl, 20 * 1024 * 1024, new PdfCacheManager.DirectAssetCallback() {
                 @Override
                 public void onSuccess(byte[] data, String contentType) {
                     if (isFinishing() || isDestroyed() || webView == null) return;

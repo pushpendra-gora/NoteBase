@@ -194,6 +194,7 @@ export default function PdfPreviewModal({
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [offlineBlobUrl, setOfflineBlobUrl] = useState<string | null>(null);
+  const [offlinePdfBlob, setOfflinePdfBlob] = useState<Blob | null>(null);
   const { isDark } = useNoteBaseTheme();
   const [docDarkOverride, setDocDarkOverride] = useState<boolean | null>(null);
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
@@ -408,6 +409,7 @@ export default function PdfPreviewModal({
       setIsHtmlOfflineCached(false);
       setPreviewError(null);
       setOfflineBlobUrl(null);
+      setOfflinePdfBlob(null);
       setUseWebPdfFallback(false);
       setIsIframeLoading(false);
       return;
@@ -434,6 +436,7 @@ export default function PdfPreviewModal({
     const bgController = new AbortController();
     const directDriveCleanups = new Set<() => void>();
     setOfflineBlobUrl(null);
+    setOfflinePdfBlob(null);
 
     const bridge = getAndroidBridge();
     const isApp = isAndroidStudentApp();
@@ -528,7 +531,7 @@ export default function PdfPreviewModal({
 
     const fetchViaBrowserDirectDrive = async (
       targetUrl: string,
-      expectedCategory: 'pdf' | 'image' | 'html' | 'text'
+      expectedCategory: 'pdf' | 'image' | 'html' | 'text' | 'pptx' | 'excel'
     ): Promise<{ blob: Blob; mimeType: string } | null> => {
       if (!targetUrl) return null;
       const gId = extractGoogleDriveId(targetUrl);
@@ -635,7 +638,7 @@ export default function PdfPreviewModal({
           return;
         }
         // Online inside Android App: fetch directly from Google Drive via native bridge (zero Vercel traffic)
-        if (isApp && bridge?.fetchDirectDriveBase64) {
+        if (isApp) {
           const direct = await fetchViaAndroidDirectDrive(rawUrl);
           if (direct && !cancelled && direct.blob.size > 0) {
             const saved = await saveOfflineFileBlob(
@@ -907,6 +910,23 @@ export default function PdfPreviewModal({
           );
           return;
         }
+        if (!hasOfflineCopy && rawUrl) {
+          const direct = isApp
+            ? await fetchViaAndroidDirectDrive(rawUrl)
+            : await fetchViaBrowserDirectDrive(rawUrl, fileCategory);
+          if (direct && !cancelled && direct.blob.size > 0) {
+            const saved = await saveOfflineFileBlob(
+              doc.id,
+              direct.blob,
+              direct.mimeType || 'application/octet-stream',
+              doc.title
+            );
+            if (saved && !cancelled) {
+              markDocAsCachedOffline(doc.id);
+              onWebLoadedRef.current?.(doc.id, true);
+            }
+          }
+        }
         if (!officeEmbedCheck && rawUrl) {
           setIsIframeLoading(false);
           setPreviewError(
@@ -957,6 +977,7 @@ export default function PdfPreviewModal({
                 : new Blob([cached.blob], { type: 'application/pdf' });
             const objUrl = URL.createObjectURL(pdfBlob);
             activeObjectUrl = objUrl;
+            setOfflinePdfBlob(pdfBlob);
             setOfflineBlobUrl(objUrl);
             setPreviewError(null);
             setIsIframeLoading(false);
@@ -997,6 +1018,7 @@ export default function PdfPreviewModal({
               onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
               const objUrl = URL.createObjectURL(pdfBlob);
               activeObjectUrl = objUrl;
+              setOfflinePdfBlob(pdfBlob);
               setOfflineBlobUrl(objUrl);
               setPreviewError(null);
               setIsIframeLoading(false);
@@ -1022,6 +1044,7 @@ export default function PdfPreviewModal({
             if (!trustedEmbedUrl) {
               const objUrl = URL.createObjectURL(direct.blob);
               activeObjectUrl = objUrl;
+              setOfflinePdfBlob(direct.blob);
               setOfflineBlobUrl(objUrl);
               setPreviewError(null);
               setIsIframeLoading(false);
@@ -1300,6 +1323,14 @@ export default function PdfPreviewModal({
     }
   };
 
+  const isDesktopApp = isDesktopCacheBridgeActive();
+  const useInteractiveDesktopPdfCanvas =
+    !isAndroidStudentApp() &&
+    Boolean(offlineBlobUrl) &&
+    fileCategory === 'pdf' &&
+    !darkPdfCanvasFallback &&
+    (docDarkActive || isDesktopApp);
+
   return (
     <div
       className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0 animate-in fade-in duration-200 overflow-hidden ${
@@ -1311,7 +1342,7 @@ export default function PdfPreviewModal({
         {/* Static Header inside Framed Border */}
         <div className="bg-slate-50 border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 shrink-0 z-30 select-none">
           <div className="space-y-0.5 min-w-0 flex-1">
-            <div className="flex items-center space-x-1.5 min-w-0">
+            <div className="hidden md:flex items-center space-x-1.5 min-w-0">
               <span
                 className={`text-[9px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 rounded shrink-0 ${
                   isPyq
@@ -1348,7 +1379,7 @@ export default function PdfPreviewModal({
               <button
                 type="button"
                 onClick={handleOpenSideGemini}
-                className="inline-flex items-center space-x-1 px-2 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                className="hidden md:inline-flex items-center space-x-1 px-2 sm:px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer"
                 title="Copy PDF details and open Gemini side-by-side"
               >
                 {geminiContextCopied ? (
@@ -1377,7 +1408,7 @@ export default function PdfPreviewModal({
               </button>
             )}
             {fileCategory === 'image' && hasPdfSource && (
-              <div className="inline-flex items-center bg-slate-200/70 rounded-xl p-0.5 mr-1">
+              <div className="hidden md:inline-flex items-center bg-slate-200/70 rounded-xl p-0.5 mr-1">
                 <button
                   type="button"
                   onClick={() => adjustZoom(-25)}
@@ -1415,7 +1446,7 @@ export default function PdfPreviewModal({
                 <button
                   type="button"
                   onClick={() => openSafeExternalUrl(rawSourceUrl)}
-                  className="inline-flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                  className="hidden md:inline-flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold transition-all shadow-sm cursor-pointer"
                   title="Open in Drive / External App"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
@@ -1426,7 +1457,7 @@ export default function PdfPreviewModal({
               <button
                 type="button"
                 onClick={onDownload}
-                className="inline-flex items-center space-x-1.5 px-2.5 sm:px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                className="hidden md:inline-flex items-center space-x-1.5 px-2.5 sm:px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition-all shadow-sm cursor-pointer"
                 title="Download File"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -1473,12 +1504,26 @@ export default function PdfPreviewModal({
           {hasPdfSource ? (
             <>
               {isIframeLoading && (
-                <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-white space-y-3 pointer-events-none">
-                  <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shadow-sm">
+                <div
+                  className={`absolute inset-0 z-10 flex flex-col items-center justify-center space-y-3 pointer-events-none ${
+                    docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-white'
+                  }`}
+                >
+                  <div
+                    className={`w-10 h-10 sm:w-12 sm:h-12 rounded-2xl flex items-center justify-center shadow-sm ${
+                      docDarkActive && !isLecturePreview
+                        ? 'bg-indigo-950/70 text-indigo-300'
+                        : 'bg-indigo-50 text-indigo-600'
+                    }`}
+                  >
                     <Loader2 className="w-5 h-5 sm:w-6 sm:h-6 animate-spin" />
                   </div>
                   <div className="space-y-1 text-center px-4">
-                    <p className="text-xs sm:text-sm font-bold text-slate-800">
+                    <p
+                      className={`text-xs sm:text-sm font-bold ${
+                        docDarkActive && !isLecturePreview ? 'text-slate-100' : 'text-slate-800'
+                      }`}
+                    >
                       {doc.type === 'Lectures'
                         ? 'Loading Video Preview...'
                         : fileCategory === 'image'
@@ -1831,15 +1876,14 @@ export default function PdfPreviewModal({
                     }}
                     className="flex-1 w-full h-full flex flex-col"
                   >
-                    {!isAndroidStudentApp() &&
-                    offlineBlobUrl &&
-                    docDarkActive &&
-                    fileCategory === 'pdf' &&
-                    !darkPdfCanvasFallback &&
-                    docEmbedDarkFilter ? (
+                    {useInteractiveDesktopPdfCanvas && offlineBlobUrl ? (
                       <DarkPdfCanvasViewer
+                        docId={doc.id}
                         blobUrl={offlineBlobUrl}
-                        darkFilter={docEmbedDarkFilter}
+                        pdfBlob={offlinePdfBlob}
+                        darkFilter={docEmbedDarkFilter || ''}
+                        darkMode={docDarkActive}
+                        enableAnnotations={isDesktopApp}
                         onReady={() => {
                           setIsIframeLoading(false);
                           onWebLoadedRef.current?.(doc.id, true);

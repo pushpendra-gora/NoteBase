@@ -3,9 +3,32 @@
 import { NoteDocument } from '../types';
 
 const DB_NAME = 'notebase_offline_files_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'files';
+const ANNOTATIONS_STORE_NAME = 'annotations';
 const DESKTOP_BRIDGE_STORAGE_KEY = 'notebase_desktop_cache_bridge_v1';
+
+export interface PdfAnnotationPoint {
+  x: number;
+  y: number;
+}
+
+export interface PdfInkStroke {
+  id: string;
+  pageNumber: number;
+  tool: 'highlighter' | 'pen';
+  color: string;
+  widthNorm: number;
+  opacity: number;
+  points: PdfAnnotationPoint[];
+  createdAt: number;
+}
+
+interface StoredAnnotationRecord {
+  id: string;
+  strokes: PdfInkStroke[];
+  updatedAt: number;
+}
 
 export interface DesktopCacheBridgeConfig {
   port: number;
@@ -239,6 +262,9 @@ function openOfflineDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(ANNOTATIONS_STORE_NAME)) {
+          db.createObjectStore(ANNOTATIONS_STORE_NAME, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -547,4 +573,175 @@ export function isDeviceOffline(): boolean {
   const bridge = (window as any).NoteBaseAndroid;
   const bridgeOnline = bridge?.isNetworkConnected ? Boolean(bridge.isNetworkConnected()) : true;
   return !navigator.onLine || !bridgeOnline;
+}
+
+function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: PdfInkStroke[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    const pageNumber = Number(s.pageNumber);
+    const tool = s.tool === 'highlighter' || s.tool === 'pen' ? s.tool : null;
+    const color = typeof s.color === 'string' && s.color.trim().length <= 32 ? s.color.trim() : '';
+    const widthNorm = Number(s.widthNorm);
+    const opacity = Number(s.opacity);
+    const rawPts = Array.isArray(s.points) ? s.points : [];
+    if (
+      !Number.isInteger(pageNumber) ||
+      pageNumber <= 0 ||
+      !tool ||
+      !color ||
+      !Number.isFinite(widthNorm) ||
+      widthNorm <= 0 ||
+      !Number.isFinite(opacity) ||
+      opacity <= 0 ||
+      rawPts.length === 0
+    ) {
+      continue;
+    }
+    const points: PdfAnnotationPoint[] = [];
+    for (const pt of rawPts) {
+      if (!pt || typeof pt !== 'object') continue;
+      const x = Number((pt as Record<string, unknown>).x);
+      const y = Number((pt as Record<string, unknown>).y);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        points.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) });
+      }
+    }
+    if (points.length === 0) continue;
+    valid.push({
+      id: typeof s.id === 'string' && s.id ? s.id : `${pageNumber}_${valid.length}`,
+      pageNumber,
+      tool,
+      color,
+      widthNorm: Math.min(0.1, widthNorm),
+      opacity: Math.max(0.05, Math.min(1, opacity)),
+      points,
+      createdAt: Number.isFinite(Number(s.createdAt)) ? Number(s.createdAt) : Date.now(),
+    });
+  }
+  return valid;
+}
+
+async function saveAnnotationsToIdb(docId: string, strokes: PdfInkStroke[]): Promise<boolean> {
+  if (!docId) return false;
+  const db = await openOfflineDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve(ok);
+    };
+    try {
+      const tx = db.transaction(ANNOTATIONS_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(ANNOTATIONS_STORE_NAME);
+      if (strokes.length === 0) {
+        store.delete(docId);
+      } else {
+        const record: StoredAnnotationRecord = { id: docId, strokes, updatedAt: Date.now() };
+        store.put(record);
+      }
+      tx.oncomplete = () => finish(true);
+      tx.onerror = () => finish(false);
+      tx.onabort = () => finish(false);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function loadAnnotationsFromIdb(docId: string): Promise<PdfInkStroke[]> {
+  if (!docId) return [];
+  const db = await openOfflineDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: PdfInkStroke[]) => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve(res);
+    };
+    try {
+      const tx = db.transaction(ANNOTATIONS_STORE_NAME, 'readonly');
+      const store = tx.objectStore(ANNOTATIONS_STORE_NAME);
+      const req = store.get(docId);
+      let found: PdfInkStroke[] = [];
+      req.onsuccess = () => {
+        const rec = req.result as StoredAnnotationRecord | undefined;
+        if (rec && Array.isArray(rec.strokes)) {
+          found = sanitizeAnnotationStrokes(rec.strokes);
+        }
+      };
+      req.onerror = () => finish([]);
+      tx.oncomplete = () => finish(found);
+      tx.onerror = () => finish([]);
+      tx.onabort = () => finish([]);
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+export async function loadLocalPdfAnnotations(docId: string): Promise<PdfInkStroke[]> {
+  if (!docId) return [];
+  const cfg = getDesktopCacheConfig();
+  if (cfg) {
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${cfg.port}/annotations/get?docId=${encodeURIComponent(docId)}`,
+        {
+          method: 'GET',
+          headers: { 'X-NoteBase-Token': cfg.token },
+          signal: AbortSignal.timeout(2500),
+        }
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const diskStrokes = sanitizeAnnotationStrokes(data?.strokes);
+        if (diskStrokes.length > 0) {
+          saveAnnotationsToIdb(docId, diskStrokes).catch(() => {});
+          return diskStrokes;
+        }
+      }
+    } catch {}
+  }
+  return loadAnnotationsFromIdb(docId);
+}
+
+export async function saveLocalPdfAnnotations(
+  docId: string,
+  strokes: PdfInkStroke[]
+): Promise<boolean> {
+  if (!docId) return false;
+  const clean = sanitizeAnnotationStrokes(strokes);
+  const idbSaved = await saveAnnotationsToIdb(docId, clean);
+  let diskSaved = false;
+  const cfg = getDesktopCacheConfig();
+  if (cfg) {
+    try {
+      const payload =
+        clean.length === 0
+          ? JSON.stringify({ clear: true })
+          : JSON.stringify({ ok: true, docId, updatedAt: Date.now(), strokes: clean });
+      const res = await fetch(
+        `http://127.0.0.1:${cfg.port}/annotations/save?docId=${encodeURIComponent(docId)}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-NoteBase-Token': cfg.token,
+          },
+          body: payload,
+          signal: AbortSignal.timeout(4000),
+        }
+      );
+      diskSaved = res.ok;
+    } catch {}
+  }
+  return diskSaved || idbSaved;
 }

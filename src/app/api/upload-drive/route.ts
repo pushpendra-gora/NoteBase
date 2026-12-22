@@ -13,6 +13,7 @@ import {
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
+  MAX_HTML_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
   validateFileMetadataOnly,
 } from '@/lib/fileValidation';
@@ -484,10 +485,10 @@ export async function POST(req: NextRequest) {
             ? Number(driveMeta.size)
             : undefined;
 
-        if (isHtmlUpload && typeof driveSize === 'number' && driveSize > 5 * 1024 * 1024) {
+        if (isHtmlUpload && typeof driveSize === 'number' && driveSize > MAX_HTML_UPLOAD_BYTES) {
           await deleteOrphanDriveFile();
           return NextResponse.json(
-            { success: false, error: 'HTML study notes must be 5 MB or smaller.' },
+            { success: false, error: 'HTML study notes must be 25 MB or smaller.' },
             { status: 400 }
           );
         }

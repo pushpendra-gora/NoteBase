@@ -4970,16 +4970,8 @@ export default function AdminPage() {
                     )}
                   </div>
 
-                  {/* Password & Credentials Box */}
-                  <div className="pt-2 border-t border-slate-100/80 flex items-center justify-between text-xs">
-                    <div className="flex items-center space-x-1.5 bg-white/90 border border-slate-200/80 px-2.5 py-1 rounded-xl shadow-xs">
-                      <Key className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                      <span className="text-[10px] font-semibold text-slate-500">Password:</span>
-                      <span className="font-mono font-bold text-slate-700 text-[11px] tracking-wide">
-                        Protected (Encrypted)
-                      </span>
-                    </div>
-
+                  {/* Actions Row */}
+                  <div className="pt-2 border-t border-slate-100/80 flex items-center justify-end text-xs">
                     <div className="flex items-center space-x-1">
                       <button
                         type="button"
