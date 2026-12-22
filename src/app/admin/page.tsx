@@ -146,13 +146,14 @@ export default function AdminPage() {
   const [loginError, setLoginError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Admin Stored ID with LocalStorage persistence
-  const [storedAdminId, setStoredAdminId] = useState<string>(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('notehub_admin_id') || 'admin';
-    }
-    return 'admin';
-  });
+  // Admin Stored ID with LocalStorage persistence (deferred to effect to avoid SSR hydration mismatch)
+  const [storedAdminId, setStoredAdminId] = useState<string>('admin');
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('notehub_admin_id');
+      if (saved) setStoredAdminId(saved);
+    } catch {}
+  }, []);
 
   // Admin Profile / Change ID & Password Modal State
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
@@ -7036,7 +7037,8 @@ create index if not exists idx_coordinator_messages_target on public.coordinator
 
 alter table public.coordinator_messages enable row level security;
 drop policy if exists "Allow all for coordinator_messages" on public.coordinator_messages;
-create policy "Allow all for coordinator_messages" on public.coordinator_messages for all using (true) with check (true);`;
+drop policy if exists "Deny anon for coordinator_messages" on public.coordinator_messages;
+create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);`;
 
           const availableTalkBranches =
             talkTargetYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;

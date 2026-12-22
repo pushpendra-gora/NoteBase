@@ -140,12 +140,6 @@ export async function POST(req: NextRequest) {
     // 1. ACTION: LOGIN
     if (action === 'login') {
       if (!isSafeCredentialInput(id, 64) || !isSafeCredentialInput(password, 128)) {
-        await notifyAdminLoginAttempt(req, {
-          success: false,
-          adminId: typeof id === 'string' ? id : '',
-          outcome: 'invalid_input',
-          detail: 'Invalid Admin ID or Password format.',
-        });
         return NextResponse.json(
           { success: false, error: 'Please enter valid Admin ID and Password.' },
           { status: 400 }
@@ -154,12 +148,6 @@ export async function POST(req: NextRequest) {
 
       const client = getSupabaseClient();
       if (!client) {
-        await notifyAdminLoginAttempt(req, {
-          success: false,
-          adminId: id.trim(),
-          outcome: 'db_uninitialized',
-          detail: 'Database service unavailable during login.',
-        });
         return NextResponse.json(
           { success: false, error: 'Database service is unavailable. Verify server environment configuration.' },
           { status: 503 }
@@ -168,23 +156,18 @@ export async function POST(req: NextRequest) {
 
       const cleanId = id.trim();
       const ipKey = `admin-login:${getClientIp(req)}`;
-      const acctKey = `admin-acct:${cleanId.toLowerCase()}`;
-      const [ipLimit, acctLimit] = await Promise.all([
-        checkPersistentRateLimit(client, ipKey),
-        checkPersistentRateLimit(client, acctKey, 5),
-      ]);
-      if (!ipLimit.allowed || !acctLimit.allowed) {
-        const retrySec = Math.max(ipLimit.retryAfterSec, acctLimit.retryAfterSec);
+      const ipLimit = await checkPersistentRateLimit(client, ipKey);
+      if (!ipLimit.allowed) {
         await notifyAdminLoginAttempt(req, {
           success: false,
           adminId: cleanId,
           outcome: 'rate_limited',
-          detail: `Login attempt while temporarily locked (${formatRetryDuration(retrySec)} remaining).`,
+          detail: `Login attempt from throttled IP (${formatRetryDuration(ipLimit.retryAfterSec)} remaining).`,
         });
         return NextResponse.json(
           {
             success: false,
-            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(retrySec)}.`,
+            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(ipLimit.retryAfterSec)}.`,
           },
           { status: 429 }
         );
@@ -211,37 +194,32 @@ export async function POST(req: NextRequest) {
           : (await verifyDummyPasswordAsync(), false);
 
       if (!isIdMatch || !isPassMatch || !creds) {
-        const [ipAttempt, acctAttempt] = await Promise.all([
-          recordPersistentFailedAttempt(client, ipKey),
-          recordPersistentFailedAttempt(client, acctKey, 5),
-        ]);
-        if (ipAttempt.locked || acctAttempt.locked) {
-          const retryAfter = Math.max(ipAttempt.retryAfterSec, acctAttempt.retryAfterSec);
+        const ipAttempt = await recordPersistentFailedAttempt(client, ipKey);
+        if (ipAttempt.locked) {
           await notifyAdminLoginAttempt(req, {
             success: false,
             adminId: cleanId,
             outcome: 'wrong_credentials_locked',
-            detail: `Invalid Admin ID/Password triggered lockout (${formatRetryDuration(retryAfter)}).`,
+            detail: `Invalid Admin ID/Password triggered IP lockout (${formatRetryDuration(ipAttempt.retryAfterSec)}).`,
           });
           return NextResponse.json(
             {
               success: false,
-              error: `Too many incorrect login attempts. Admin login is locked for ${formatRetryDuration(retryAfter)}.`,
+              error: `Too many incorrect login attempts. Please try again after ${formatRetryDuration(ipAttempt.retryAfterSec)}.`,
             },
             { status: 429 }
           );
         }
-        const remaining = Math.min(ipAttempt.attemptsRemaining, acctAttempt.attemptsRemaining);
         await notifyAdminLoginAttempt(req, {
           success: false,
           adminId: cleanId,
           outcome: 'wrong_credentials',
-          detail: `Invalid Admin ID or Password (${remaining} attempt(s) remaining before lockout).`,
+          detail: `Invalid Admin ID or Password (${ipAttempt.attemptsRemaining} attempt(s) remaining on IP).`,
         });
         return NextResponse.json(
           {
             success: false,
-            error: `Invalid Admin ID or Password. ${remaining} attempt(s) remaining before a 15-minute lockout.`,
+            error: 'Invalid Admin ID or Password.',
           },
           { status: 401 }
         );
@@ -249,7 +227,6 @@ export async function POST(req: NextRequest) {
 
       await Promise.all([
         resetPersistentRateLimit(client, ipKey),
-        resetPersistentRateLimit(client, acctKey),
         upgradeAdminPasswordHash(client, creds.id, password, creds.password),
       ]);
 

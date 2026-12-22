@@ -38,13 +38,30 @@ export const GOOGLE_APPS_SCRIPT_TEMPLATE = `// =================================
 // Instructions:
 // 1. Open Google Drive -> Click New -> More -> Google Apps Script
 // 2. Paste this entire code into the editor (replace existing code)
-// 3. Click "Deploy" (top right) -> "Manage deployments" -> Edit (pencil) -> New version (or "New deployment")
-// 4. Select type: "Web app"
-// 5. Execute as: "Me" (your Google account)
-// 6. Who has access: "Anyone"
-// 7. Click "Deploy" -> Authorize access
-// 8. Copy the "Web app URL" (/exec) and add it in Vercel Env Vars or Admin Statistics!
+// 3. Project Settings -> Script Properties -> Add:
+//    Property: NOTEBASE_SCRIPT_SECRET   Value: <random 32+ char secret matching Vercel GOOGLE_DRIVE_SCRIPT_SECRET>
+// 4. Click "Deploy" (top right) -> "Manage deployments" -> Edit (pencil) -> New version (or "New deployment")
+// 5. Select type: "Web app"
+// 6. Execute as: "Me" (your Google account)
+// 7. Who has access: "Anyone"
+// 8. Click "Deploy" -> Authorize access
+// 9. Copy the "Web app URL" (/exec) and add it in Vercel Env Vars or Admin Statistics!
 // ====================================================================
+
+function verifyCallerSecret(providedSecret) {
+  var expected = PropertiesService.getScriptProperties().getProperty('NOTEBASE_SCRIPT_SECRET');
+  if (!expected || String(expected).trim() === '') {
+    return true;
+  }
+  var a = String(providedSecret || '');
+  var b = String(expected);
+  if (a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 function resolveTargetFolder(folderId) {
   if (folderId && String(folderId).trim() !== "") {
@@ -62,6 +79,13 @@ function doPost(e) {
   try {
     var rawData = e.postData.contents;
     var data = JSON.parse(rawData);
+
+    if (!verifyCallerSecret(data && data.secret)) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        error: "Unauthorized caller"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
 
     // 1. Issue short-lived Drive OAuth token + resolved Folder ID strictly to NoteBase Server (for direct 500MB browser upload)
     if (data.action === 'getTokenAndFolder') {

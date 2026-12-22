@@ -336,10 +336,15 @@ export async function deleteFileFromGoogleDriveServer(
 
   for (const webhookUrl of webhookUrls) {
     try {
+      const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
       const res = await fetch(webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ action: 'delete', fileId }),
+        body: JSON.stringify({
+          action: 'delete',
+          fileId,
+          ...(scriptSecret ? { secret: scriptSecret } : {}),
+        }),
         redirect: 'follow',
         signal: AbortSignal.timeout(10_000),
       });

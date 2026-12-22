@@ -41,15 +41,24 @@ export function saveStoredCoordinators(list: CoordinatorRecord[]) {
  */
 export function normalizeBranch(str: string): string {
   const raw = str.toLowerCase().replace(/[\s\-_()&]/g, '');
+  const spaced = str.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   if (
     raw.includes('aiml') ||
     raw.includes('aiandml') ||
     raw.includes('artificialintelligencemachinelearning') ||
-    (raw.includes('ai') && raw.includes('ml'))
+    (/\bai\b/.test(spaced) && /\bml\b/.test(spaced))
   ) {
     return 'cse_aiml';
   }
-  if (raw.includes('ds') || raw.includes('datascience')) return 'cse_ds';
+  if (
+    raw === 'ds' ||
+    raw === 'cseds' ||
+    raw === 'cse_ds' ||
+    /\bds\b/.test(spaced) ||
+    raw.includes('datascience')
+  ) {
+    return 'cse_ds';
+  }
   if (raw === 'it' || raw.includes('informationtechnology')) return 'it';
   if (raw.includes('petroleum')) return 'petroleum';
   if (raw.includes('chemical')) return 'chemical';

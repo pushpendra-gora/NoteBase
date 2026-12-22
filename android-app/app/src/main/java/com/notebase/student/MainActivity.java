@@ -25,6 +25,7 @@ import android.view.ViewGroup;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -319,9 +320,12 @@ public class MainActivity extends AppCompatActivity {
                 }
 
                 if (url.startsWith("vnd.youtube:") || isYouTubeHostUrl(url)) {
-                    // Allow embedded iframe initial loads (/embed/ without user gesture) inline;
+                    // Allow embedded iframe initial loads (/embed/ path without user gesture) inline;
                     // open external YouTube watch links (or user-tapped links inside embed) in YouTube app
-                    if (!isMainFrame && (!hasGesture || url.toLowerCase(Locale.US).contains("/embed/"))) {
+                    String ytPath = null;
+                    try { ytPath = Uri.parse(url).getPath(); } catch (Exception ignored) {}
+                    boolean isEmbedPath = ytPath != null && ytPath.toLowerCase(Locale.US).startsWith("/embed/");
+                    if (!isMainFrame && (!hasGesture || isEmbedPath)) {
                         return false;
                     }
                     launchYouTubeApp(url);
@@ -381,12 +385,20 @@ public class MainActivity extends AppCompatActivity {
                     return true;
                 }
 
+                if (!isMainFrame && (url.startsWith("https://") || url.startsWith("http://"))) {
+                    return !isAllowedWebViewHost(url);
+                }
+
                 if (isMainFrame && (url.startsWith("https://") || url.startsWith("http://")) && !isAllowedWebViewHost(url)) {
                     if (url.startsWith("https://")) {
                         try {
                             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                         } catch (Exception ignored) {}
                     }
+                    return true;
+                }
+
+                if (isMainFrame && !url.startsWith("https://") && !url.startsWith("about:blank")) {
                     return true;
                 }
 
@@ -496,6 +508,22 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
             }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (isFinishing() || isDestroyed()) return true;
+                isEvaluatingBackPress = false;
+                if (view != null) {
+                    try {
+                        ViewGroup parent = (ViewGroup) view.getParent();
+                        if (parent != null) parent.removeView(view);
+                        view.destroy();
+                    } catch (Exception ignored) {}
+                }
+                Toast.makeText(MainActivity.this, "Reloading NoteBase view...", Toast.LENGTH_SHORT).show();
+                recreate();
+                return true;
+            }
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
@@ -596,9 +624,14 @@ public class MainActivity extends AppCompatActivity {
 
                 if (closedNativePdfSync) {
                     isEvaluatingBackPress = true;
+                    Runnable backTimeout = () -> isEvaluatingBackPress = false;
+                    mainHandler.postDelayed(backTimeout, 500L);
                     webView.evaluateJavascript(
                             "window.__closeNoteBasePdfIfOpen ? window.__closeNoteBasePdfIfOpen() : false",
-                            value -> isEvaluatingBackPress = false
+                            value -> {
+                                mainHandler.removeCallbacks(backTimeout);
+                                isEvaluatingBackPress = false;
+                            }
                     );
                     return;
                 }
@@ -607,9 +640,19 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
                 isEvaluatingBackPress = true;
+                Runnable modalBackTimeout = () -> {
+                    if (!isEvaluatingBackPress || isFinishing() || isDestroyed()) return;
+                    isEvaluatingBackPress = false;
+                    navigateBackFromWebView();
+                };
+                mainHandler.postDelayed(modalBackTimeout, 500L);
                 webView.evaluateJavascript(
                         "window.__closeNoteBaseModalIfOpen ? window.__closeNoteBaseModalIfOpen() : false",
                         value -> {
+                            mainHandler.removeCallbacks(modalBackTimeout);
+                            if (!isEvaluatingBackPress) {
+                                return;
+                            }
                             isEvaluatingBackPress = false;
                             if (isFinishing() || isDestroyed()) {
                                 return;
@@ -661,12 +704,12 @@ public class MainActivity extends AppCompatActivity {
                 + "isPdfCachedOnDisk:function(a){return b.isPdfCachedOnDisk(t,a);},"
                 + "getCachedPdfMeta:function(a){return b.getCachedPdfMeta(t,a);},"
                 + "removeCachedPdf:function(a){return b.removeCachedPdf(t,a);},"
-                + "needsStoragePermission:function(){return b.needsStoragePermission();},"
+                + "needsStoragePermission:function(){return b.needsStoragePermission(t);},"
                 + "downloadPdf:function(a,u,f){return b.downloadPdf(t,a,u,f);},"
                 + "saveBase64ToDownloads:function(d,f,m){return b.saveBase64ToDownloads(t,d,f,m);},"
                 + "openYouTubeVideo:function(u){return b.openYouTubeVideo(t,u);},"
                 + "fetchDirectDriveBase64:function(r,u){return b.fetchDirectDriveBase64(t,r,u);},"
-                + "isNetworkConnected:function(){return b.isNetworkConnected();}"
+                + "isNetworkConnected:function(){return b.isNetworkConnected(t);}"
                 + "};"
                 + "try{window.dispatchEvent(new Event('notebase-bridge-ready'));}catch(e){}"
                 + "})();";
@@ -727,8 +770,8 @@ public class MainActivity extends AppCompatActivity {
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Coordinator.apk".equals(path)
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Admin.apk".equals(path);
             }
-            return "objects.githubusercontent.com".equals(host)
-                    || "release-assets.githubusercontent.com".equals(host);
+            return ("objects.githubusercontent.com".equals(host) || "release-assets.githubusercontent.com".equals(host))
+                    && path.toLowerCase(Locale.US).contains("notebase");
         } catch (Exception e) {
             return false;
         }
@@ -797,10 +840,14 @@ public class MainActivity extends AppCompatActivity {
         }
         String normalizedPath = path.replaceAll("/+$", "");
         if (isCoordinator) {
-            return "/coordinator".equals(normalizedPath) || "/coordinator/dashboard".equals(normalizedPath);
+            return "/coordinator".equals(normalizedPath)
+                    || "/coordinator/login".equals(normalizedPath)
+                    || "/coordinator/dashboard".equals(normalizedPath);
         }
         if (isAdmin) {
-            return "/admin".equals(normalizedPath);
+            return "/admin".equals(normalizedPath)
+                    || "/admin/login".equals(normalizedPath)
+                    || "/admin/dashboard".equals(normalizedPath);
         }
         return normalizedPath.isEmpty();
     }
@@ -907,6 +954,10 @@ public class MainActivity extends AppCompatActivity {
                     mimes.add("text/csv");
                 } else if (".txt".equals(t)) {
                     mimes.add("text/plain");
+                } else if (".doc".equals(t)) {
+                    mimes.add("application/msword");
+                } else if (".docx".equals(t)) {
+                    mimes.add("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
                 }
             }
         }
@@ -992,9 +1043,7 @@ public class MainActivity extends AppCompatActivity {
         Network network = connectivityManager.getActiveNetwork();
         if (network == null) return false;
         NetworkCapabilities caps = connectivityManager.getNetworkCapabilities(network);
-        return caps != null
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }
 
     private void updateWebViewCacheMode(boolean online) {
@@ -1315,6 +1364,12 @@ public class MainActivity extends AppCompatActivity {
             request.setMimeType(finalMime);
             if (userAgent != null && !userAgent.isEmpty()) {
                 request.addRequestHeader("User-Agent", userAgent);
+            }
+            if (isTrustedAppUrl(url)) {
+                String cookies = CookieManager.getInstance().getCookie(url);
+                if (cookies != null && !cookies.isEmpty()) {
+                    request.addRequestHeader("Cookie", cookies);
+                }
             }
             request.setTitle(fileName);
             request.setDescription("Saving NoteBase document to your device...");
@@ -1654,8 +1709,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
-        public boolean needsStoragePermission() {
-            return isBridgeOriginTrusted() && !hasLegacyWritePermission();
+        public boolean needsStoragePermission(String tokenArg) {
+            return isValidBridgeRequest(tokenArg) && !hasLegacyWritePermission();
         }
 
         @JavascriptInterface
@@ -1703,8 +1758,9 @@ public class MainActivity extends AppCompatActivity {
             if (pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) {
                 return false;
             }
-            if (base64Data.length() > 35 * 1024 * 1024) return false;
-            if ("application/vnd.android.package-archive".equalsIgnoreCase(mimeType)) return false;
+            if (base64Data.length() > 22 * 1024 * 1024) return false;
+            String normalizedMime = mimeType != null ? mimeType.split(";")[0].trim().toLowerCase(Locale.US) : "";
+            if ("application/vnd.android.package-archive".equals(normalizedMime)) return false;
             if (!hasLegacyWritePermission()) {
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
@@ -1721,7 +1777,7 @@ public class MainActivity extends AppCompatActivity {
                 try {
                     byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
                     ok = pdfCacheManager.saveBytesToDownloads(decoded, filename, mimeType);
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
                 final boolean saved = ok;
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
@@ -1785,8 +1841,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
-        public boolean isNetworkConnected() {
-            return isBridgeOriginTrusted() && isDeviceOnline();
+        public boolean isNetworkConnected(String tokenArg) {
+            return isValidBridgeRequest(tokenArg) && isDeviceOnline();
         }
     }
 }

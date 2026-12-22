@@ -1,3 +1,5 @@
+import DOMPurify from 'dompurify';
+
 /**
  * Validates that a URL is an explicit http://, https://, or gdrive:// reference
  * and blocks dangerous protocols such as javascript:, data:, vbscript:, or file:.
@@ -78,19 +80,15 @@ export function normalizeTrustedEmbedUrl(
  */
 export function sanitizePreviewHtml(rawHtml: string): string {
   if (!rawHtml || typeof rawHtml !== 'string') return '';
-  return rawHtml
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<script\b[^>]*\/?>/gi, '')
-    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<iframe\b[^>]*\/?>/gi, '')
-    .replace(/<(object|embed)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<(object|embed|base)\b[^>]*\/?>/gi, '')
-    .replace(/<meta\b[^>]*http-equiv[^>]*>/gi, '')
-    .replace(/[\s/]on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, ' ')
-    .replace(
-      /(href|xlink:href|src|action|formaction|poster|data)\s*=\s*(?:(['"])\s*(?:javascript:|vbscript:|data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml))[\s\S]*?\2|(?:javascript:|vbscript:|data\s*:\s*(?:text\/html|application\/xhtml\+xml|image\/svg\+xml))[^\s>]*)/gi,
-      '$1="#"'
-    );
+  if (typeof window !== 'undefined') {
+    return DOMPurify.sanitize(rawHtml, {
+      WHOLE_DOCUMENT: true,
+      FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base', 'meta', 'form', 'noscript'],
+      FORBID_ATTR: ['formaction', 'srcdoc'],
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+    });
+  }
+  return '';
 }
 
 export function openSafeExternalUrl(rawUrl?: string | null): boolean {

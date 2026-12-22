@@ -227,10 +227,13 @@ export default function DarkPdfCanvasViewer({
 
   const strokesRef = useRef<PdfInkStroke[]>([]);
   strokesRef.current = strokes;
+  const currentDocIdRef = useRef<string | undefined>(docId);
+  currentDocIdRef.current = docId;
   const activeDraftRef = useRef<PdfInkStroke | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const isErasingRef = useRef<boolean>(false);
-  const dirtyRef = useRef<boolean>(false);
+  const strokeRevisionRef = useRef<number>(0);
+  const savedRevisionRef = useRef<number>(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafDrawRef = useRef<number | null>(null);
 
@@ -246,10 +249,20 @@ export default function DarkPdfCanvasViewer({
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      setSaveState('saving');
+      const revisionAtStart = strokeRevisionRef.current;
+      if (currentDocIdRef.current === targetDocId) {
+        setSaveState('saving');
+      }
       const ok = await saveLocalPdfAnnotations(targetDocId, targetStrokes);
-      dirtyRef.current = false;
-      setSaveState(ok ? 'saved' : 'error');
+      if (currentDocIdRef.current !== targetDocId) return;
+      if (ok) {
+        savedRevisionRef.current = Math.max(savedRevisionRef.current, revisionAtStart);
+        if (strokeRevisionRef.current === savedRevisionRef.current) {
+          setSaveState('saved');
+        }
+      } else {
+        setSaveState('error');
+      }
     },
     [enableAnnotations]
   );
@@ -257,13 +270,13 @@ export default function DarkPdfCanvasViewer({
   const scheduleAutoSave = useCallback(
     (nextStrokes: PdfInkStroke[]) => {
       if (!enableAnnotations || !docId) return;
-      dirtyRef.current = true;
+      strokeRevisionRef.current += 1;
       setSaveState('saving');
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       const targetDocId = docId;
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null;
-        void persistStrokesNow(targetDocId, nextStrokes);
+        void persistStrokesNow(targetDocId, strokesRef.current.length === nextStrokes.length ? nextStrokes : strokesRef.current);
       }, 450);
     },
     [docId, enableAnnotations, persistStrokesNow]
@@ -275,7 +288,8 @@ export default function DarkPdfCanvasViewer({
     activeDraftRef.current = null;
     activePointerIdRef.current = null;
     isErasingRef.current = false;
-    dirtyRef.current = false;
+    strokeRevisionRef.current = 0;
+    savedRevisionRef.current = 0;
     setConfirmClearAll(false);
     setStrokes([]);
     setSaveState('idle');
@@ -286,7 +300,7 @@ export default function DarkPdfCanvasViewer({
 
     const targetDocId = docId;
     void loadLocalPdfAnnotations(targetDocId).then((loaded) => {
-      if (cancelled) return;
+      if (cancelled || currentDocIdRef.current !== targetDocId) return;
       setStrokes(loaded);
       setSaveState(loaded.length > 0 ? 'saved' : 'idle');
     });
@@ -297,9 +311,8 @@ export default function DarkPdfCanvasViewer({
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      if (dirtyRef.current) {
+      if (strokeRevisionRef.current > savedRevisionRef.current) {
         void saveLocalPdfAnnotations(targetDocId, strokesRef.current);
-        dirtyRef.current = false;
       }
     };
   }, [docId, enableAnnotations]);
@@ -441,7 +454,11 @@ export default function DarkPdfCanvasViewer({
         } catch {}
       });
       renderTasksRef.current.clear();
+      const loadedDoc = pdfDocRef.current;
       pdfDocRef.current = null;
+      if (loadedDoc && typeof loadedDoc.destroy === 'function') {
+        void loadedDoc.destroy().catch(() => {});
+      }
       if (loadingTask && typeof loadingTask.destroy === 'function') {
         void loadingTask.destroy().catch(() => {});
       }
@@ -481,22 +498,25 @@ export default function DarkPdfCanvasViewer({
     if (!pdfDoc || !container || pages.length === 0) return;
 
     let cancelled = false;
+    const epochInFlight = new Set<number>();
 
     const renderPageNumber = async (pageNum: number) => {
       if (
         cancelled ||
         renderedPagesRef.current.has(pageNum) ||
-        renderingPagesRef.current.has(pageNum)
+        epochInFlight.has(pageNum)
       ) {
         return;
       }
       const canvas = canvasRefs.current.get(pageNum);
       if (!canvas) return;
-      renderingPagesRef.current.add(pageNum);
+      epochInFlight.add(pageNum);
 
       let renderTask: { promise: Promise<void>; cancel: () => void } | null = null;
+      let pageObj: { cleanup?: () => void } | null = null;
       try {
         const page = await pdfDoc.getPage(pageNum);
+        pageObj = page;
         if (cancelled) return;
         const baseWidth = Math.max(280, Math.min(820, (container.clientWidth || 780) - 24));
         const zoomedWidth = Math.max(240, baseWidth * (zoomPercent / 100));
@@ -527,7 +547,10 @@ export default function DarkPdfCanvasViewer({
         if (renderTask) {
           renderTasksRef.current.delete(renderTask);
         }
-        renderingPagesRef.current.delete(pageNum);
+        try {
+          pageObj?.cleanup?.();
+        } catch {}
+        epochInFlight.delete(pageNum);
       }
     };
 
@@ -1061,7 +1084,7 @@ export default function DarkPdfCanvasViewer({
                   else canvasRefs.current.delete(p.pageNumber);
                 }}
                 style={darkMode && darkFilter ? { filter: darkFilter } : undefined}
-                className="block w-full h-full bg-white"
+                className="block w-full h-full !bg-white"
               />
               {enableAnnotations && (
                 <canvas

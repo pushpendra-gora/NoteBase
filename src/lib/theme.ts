@@ -62,7 +62,10 @@ export function useNoteBaseTheme(): {
 
   useEffect(() => {
     const initial = getStoredTheme();
-    applyNoteBaseTheme(initial);
+    const domDark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+    if ((initial === 'dark') !== domDark) {
+      applyNoteBaseTheme(initial);
+    }
     setTheme(initial);
 
     const onThemeChange = (e: Event) => {

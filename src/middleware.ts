@@ -144,6 +144,9 @@ async function isSessionStillActiveInDb(
     clearTimeout(timeout);
 
     if (!res.ok) {
+      if (!serviceKey && process.env.NODE_ENV !== 'production' && (res.status === 401 || res.status === 403)) {
+        return 'error';
+      }
       return res.status >= 500 ? 'error' : 'invalid';
     }
     const rows = (await res.json()) as Array<{
@@ -188,9 +191,15 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     return false;
   }
 
-  const rawForwardedProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase();
+  const trustProxyHeaders =
+    process.env.VERCEL === '1' || process.env.TRUST_PROXY_HEADERS === '1';
+  const rawForwardedProto = trustProxyHeaders
+    ? (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
+    : '';
   const forwardedProto = rawForwardedProto === 'http' || rawForwardedProto === 'https' ? rawForwardedProto : '';
-  const rawForwardedHost = (req.headers.get('x-forwarded-host') || '').split(',')[0].trim().toLowerCase();
+  const rawForwardedHost = trustProxyHeaders
+    ? (req.headers.get('x-forwarded-host') || '').split(',')[0].trim().toLowerCase()
+    : '';
   const validForwardedHost =
     rawForwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(rawForwardedHost) ? rawForwardedHost : '';
 
@@ -239,7 +248,7 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     }
   }
 
-  return fetchSite === 'same-origin' || fetchSite === 'same-site' || fetchSite === 'none';
+  return fetchSite === 'same-origin';
 }
 
 export async function middleware(req: NextRequest) {

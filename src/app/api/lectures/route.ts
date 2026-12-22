@@ -119,13 +119,20 @@ export async function POST(req: NextRequest) {
     }
     const body = parsed.body;
     const rawId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : '';
+    if (rawId && !/^[a-zA-Z0-9._-]{1,120}$/.test(rawId)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid lecture ID format.' },
+        { status: 400 }
+      );
+    }
     const id = rawId || `lec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
     const semester = typeof body.semester === 'string' ? body.semester.trim() : '';
     const year = typeof body.year === 'string' ? body.year.trim() : '';
     const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
-    const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : new Date().toISOString().split('T')[0];
+    const rawDate = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : '';
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : new Date().toISOString().split('T')[0];
     const faculty = typeof body.faculty === 'string' ? body.faculty.trim().slice(0, 120) : '';
     const rawLink = typeof body.link === 'string' ? body.link.trim() : '';
 

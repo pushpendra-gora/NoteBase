@@ -172,8 +172,15 @@ export async function openGeminiViaDesktopBridge(geminiUrl: string): Promise<boo
   const cfg = getDesktopCacheConfig();
   if (!cfg || !geminiUrl) return false;
   try {
+    const parsed = new URL(geminiUrl);
+    if (
+      parsed.protocol !== 'https:' ||
+      (parsed.hostname !== 'gemini.google.com' && parsed.hostname !== 'aistudio.google.com')
+    ) {
+      return false;
+    }
     const res = await fetch(
-      `http://127.0.0.1:${cfg.port}/open-gemini-split?url=${encodeURIComponent(geminiUrl)}`,
+      `http://127.0.0.1:${cfg.port}/open-gemini-split?url=${encodeURIComponent(parsed.toString())}`,
       {
         method: 'POST',
         headers: { 'X-NoteBase-Token': cfg.token },
@@ -624,7 +631,11 @@ function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
   return valid;
 }
 
-async function saveAnnotationsToIdb(docId: string, strokes: PdfInkStroke[]): Promise<boolean> {
+async function saveAnnotationsToIdb(
+  docId: string,
+  strokes: PdfInkStroke[],
+  updatedAt = Date.now()
+): Promise<boolean> {
   if (!docId) return false;
   const db = await openOfflineDb();
   if (!db) return false;
@@ -639,12 +650,8 @@ async function saveAnnotationsToIdb(docId: string, strokes: PdfInkStroke[]): Pro
     try {
       const tx = db.transaction(ANNOTATIONS_STORE_NAME, 'readwrite');
       const store = tx.objectStore(ANNOTATIONS_STORE_NAME);
-      if (strokes.length === 0) {
-        store.delete(docId);
-      } else {
-        const record: StoredAnnotationRecord = { id: docId, strokes, updatedAt: Date.now() };
-        store.put(record);
-      }
+      const record: StoredAnnotationRecord = { id: docId, strokes, updatedAt };
+      store.put(record);
       tx.oncomplete = () => finish(true);
       tx.onerror = () => finish(false);
       tx.onabort = () => finish(false);
@@ -654,13 +661,13 @@ async function saveAnnotationsToIdb(docId: string, strokes: PdfInkStroke[]): Pro
   });
 }
 
-async function loadAnnotationsFromIdb(docId: string): Promise<PdfInkStroke[]> {
-  if (!docId) return [];
+async function loadAnnotationRecordFromIdb(docId: string): Promise<StoredAnnotationRecord | null> {
+  if (!docId) return null;
   const db = await openOfflineDb();
-  if (!db) return [];
+  if (!db) return null;
   return new Promise((resolve) => {
     let settled = false;
-    const finish = (res: PdfInkStroke[]) => {
+    const finish = (res: StoredAnnotationRecord | null) => {
       if (settled) return;
       settled = true;
       try { db.close(); } catch {}
@@ -670,47 +677,65 @@ async function loadAnnotationsFromIdb(docId: string): Promise<PdfInkStroke[]> {
       const tx = db.transaction(ANNOTATIONS_STORE_NAME, 'readonly');
       const store = tx.objectStore(ANNOTATIONS_STORE_NAME);
       const req = store.get(docId);
-      let found: PdfInkStroke[] = [];
+      let found: StoredAnnotationRecord | null = null;
       req.onsuccess = () => {
         const rec = req.result as StoredAnnotationRecord | undefined;
         if (rec && Array.isArray(rec.strokes)) {
-          found = sanitizeAnnotationStrokes(rec.strokes);
+          found = {
+            id: docId,
+            strokes: sanitizeAnnotationStrokes(rec.strokes),
+            updatedAt: Number.isFinite(Number(rec.updatedAt)) ? Number(rec.updatedAt) : 0,
+          };
         }
       };
-      req.onerror = () => finish([]);
+      req.onerror = () => finish(null);
       tx.oncomplete = () => finish(found);
-      tx.onerror = () => finish([]);
-      tx.onabort = () => finish([]);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      finish([]);
+      finish(null);
     }
   });
 }
 
 export async function loadLocalPdfAnnotations(docId: string): Promise<PdfInkStroke[]> {
   if (!docId) return [];
-  const cfg = getDesktopCacheConfig();
-  if (cfg) {
-    try {
-      const res = await fetch(
-        `http://127.0.0.1:${cfg.port}/annotations/get?docId=${encodeURIComponent(docId)}`,
-        {
-          method: 'GET',
-          headers: { 'X-NoteBase-Token': cfg.token },
-          signal: AbortSignal.timeout(2500),
-        }
-      );
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        const diskStrokes = sanitizeAnnotationStrokes(data?.strokes);
-        if (diskStrokes.length > 0) {
-          saveAnnotationsToIdb(docId, diskStrokes).catch(() => {});
-          return diskStrokes;
-        }
+  const [idbRec, diskData] = await Promise.all([
+    loadAnnotationRecordFromIdb(docId),
+    (async () => {
+      const cfg = getDesktopCacheConfig();
+      if (!cfg) return null;
+      try {
+        const res = await fetch(
+          `http://127.0.0.1:${cfg.port}/annotations/get?docId=${encodeURIComponent(docId)}`,
+          {
+            method: 'GET',
+            headers: { 'X-NoteBase-Token': cfg.token },
+            signal: AbortSignal.timeout(2500),
+          }
+        );
+        if (!res.ok) return null;
+        return await res.json().catch(() => null);
+      } catch {
+        return null;
       }
-    } catch {}
+    })(),
+  ]);
+
+  if (diskData) {
+    const diskStrokes = sanitizeAnnotationStrokes(diskData?.strokes);
+    const diskUpdatedAt = Number.isFinite(Number(diskData?.updatedAt))
+      ? Number(diskData.updatedAt)
+      : 0;
+    if (idbRec && idbRec.updatedAt > diskUpdatedAt) {
+      return idbRec.strokes;
+    }
+    if (diskStrokes.length > 0) {
+      saveAnnotationsToIdb(docId, diskStrokes, diskUpdatedAt || Date.now()).catch(() => {});
+      return diskStrokes;
+    }
   }
-  return loadAnnotationsFromIdb(docId);
+  return idbRec ? idbRec.strokes : [];
 }
 
 export async function saveLocalPdfAnnotations(
@@ -719,15 +744,16 @@ export async function saveLocalPdfAnnotations(
 ): Promise<boolean> {
   if (!docId) return false;
   const clean = sanitizeAnnotationStrokes(strokes);
-  const idbSaved = await saveAnnotationsToIdb(docId, clean);
+  const now = Date.now();
+  const idbSaved = await saveAnnotationsToIdb(docId, clean, now);
   let diskSaved = false;
   const cfg = getDesktopCacheConfig();
   if (cfg) {
     try {
       const payload =
         clean.length === 0
-          ? JSON.stringify({ clear: true })
-          : JSON.stringify({ ok: true, docId, updatedAt: Date.now(), strokes: clean });
+          ? JSON.stringify({ clear: true, updatedAt: now })
+          : JSON.stringify({ ok: true, docId, updatedAt: now, strokes: clean });
       const res = await fetch(
         `http://127.0.0.1:${cfg.port}/annotations/save?docId=${encodeURIComponent(docId)}`,
         {

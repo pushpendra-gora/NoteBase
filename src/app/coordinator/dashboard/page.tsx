@@ -2111,7 +2111,7 @@ function DashboardContent() {
           typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
             ? (window as any).NoteBaseAndroid
             : null;
-        if (bridge?.saveBase64ToDownloads) {
+        if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
           const buf = await localCached.blob.arrayBuffer();
           const bytes = new Uint8Array(buf);
           let binary = '';

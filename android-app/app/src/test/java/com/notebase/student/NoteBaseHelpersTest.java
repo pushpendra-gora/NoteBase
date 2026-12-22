@@ -126,11 +126,13 @@ public class NoteBaseHelpersTest {
         assertFalse(MainActivity.isRootPortalUrl("https://evil.com/", false));
 
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator", true));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/login", true));
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/dashboard?branch=CSE", true));
         assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", true));
         assertFalse(MainActivity.isRootPortalUrl("https://evil.com/coordinator", true));
 
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/admin", false, true));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/admin/dashboard", false, true));
         assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", false, true));
         assertFalse(MainActivity.isRootPortalUrl("https://evil.com/admin", false, true));
     }
@@ -148,22 +150,11 @@ public class NoteBaseHelpersTest {
     }
 
     @Test
-    public void isRootPortalUrl_distinguishesStudentAndCoordinatorRoots() {
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", false));
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app", false));
-        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/results?year=1st", false));
-
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator", true));
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/dashboard?branch=CSE", true));
-        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", true));
-    }
-
-    @Test
     public void resolveMimeTypesFromAcceptTypes_mapsExtensionsAndPreservesMimes() {
         String[] result = MainActivity.resolveMimeTypesFromAcceptTypes(
-                new String[]{".pdf,.png,image/jpeg,.html,text/html,.pptx,.xlsx,.csv,.txt"}
+                new String[]{".pdf,.png,image/jpeg,.html,text/html,.pptx,.xlsx,.csv,.txt,.doc,.docx"}
         );
-        assertEquals(8, result.length);
+        assertEquals(10, result.length);
         assertEquals("application/pdf", result[0]);
         assertEquals("image/png", result[1]);
         assertEquals("image/jpeg", result[2]);
@@ -172,6 +163,8 @@ public class NoteBaseHelpersTest {
         assertEquals("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", result[5]);
         assertEquals("text/csv", result[6]);
         assertEquals("text/plain", result[7]);
+        assertEquals("application/msword", result[8]);
+        assertEquals("application/vnd.openxmlformats-officedocument.wordprocessingml.document", result[9]);
     }
 
     @Test

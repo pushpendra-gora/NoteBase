@@ -41,9 +41,7 @@ import {
   getSavedOfflineDocsMap,
   isAndroidBridgeReady,
   isAndroidStudentApp,
-  isDesktopCacheBridgeActive,
   isDeviceOffline,
-  isDocCachedOnDesktopDisk,
   removeDesktopCachedFile,
   removeOfflineFileBlob,
   waitForAndroidBridgeReady,
@@ -545,7 +543,7 @@ function ResultsContent() {
     return () => {
       active = false;
     };
-  }, [activeDoc]);
+  }, []);
 
   // Locally saved & previously opened document metadata
   const allSavedOfflineDocs = useMemo<NoteDocument[]>(() => {
@@ -1218,12 +1216,12 @@ function ResultsContent() {
         : bridge;
       if (isScopeStale?.()) return;
       const hasNativeDiskChecker = typeof diskBridge?.isPdfCachedOnDisk === 'function';
-      const desktopBridgeOn = isDesktopCacheBridgeActive();
+      const desktopIdSet = new Set(desktopIds);
 
       for (const doc of fetchedDocs) {
         try {
           const onDisk = hasNativeDiskChecker ? Boolean(diskBridge.isPdfCachedOnDisk(doc.id)) : false;
-          const onDesktopDisk = desktopBridgeOn ? await isDocCachedOnDesktopDisk(doc.id) : false;
+          const onDesktopDisk = desktopIdSet.has(doc.id);
           const inIdb = idbBlobSet.has(doc.id);
           if (onDisk || onDesktopDisk || inIdb) {
             detectedDiskOrIdbIds.add(doc.id);
@@ -1603,7 +1601,7 @@ function ResultsContent() {
       const localCached = await getOfflineFileBlob(doc.id);
       if (localCached) {
         const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? getAndroidBridge() : null;
-        if (bridge?.saveBase64ToDownloads) {
+        if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
           try {
             const buf = await localCached.blob.arrayBuffer();
             const bytes = new Uint8Array(buf);

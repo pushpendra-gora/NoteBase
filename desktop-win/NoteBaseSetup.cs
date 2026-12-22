@@ -97,6 +97,7 @@ namespace NoteBaseSetup
         {
             try
             {
+                string installDir = Path.GetFullPath(GetDefaultInstallDir()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
                 string procName = Path.GetFileNameWithoutExtension(SetupMeta.AppExeName);
                 if (string.IsNullOrEmpty(procName)) return;
                 foreach (Process p in Process.GetProcessesByName(procName))
@@ -104,6 +105,12 @@ namespace NoteBaseSetup
                     try
                     {
                         if (p.Id == Process.GetCurrentProcess().Id) continue;
+                        string exePath = "";
+                        try { exePath = p.MainModule != null ? Path.GetFullPath(p.MainModule.FileName) : ""; } catch { }
+                        if (string.IsNullOrEmpty(exePath) || !exePath.StartsWith(installDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
                         try { p.CloseMainWindow(); } catch { }
                         if (!p.WaitForExit(1500))
                         {
@@ -199,7 +206,9 @@ namespace NoteBaseSetup
                 if (removeProfileData)
                 {
                     string webProfile = Path.Combine(installDir, "WebProfile");
+                    string fileCache = Path.Combine(installDir, "FileCache");
                     if (Directory.Exists(webProfile)) Directory.Delete(webProfile, true);
+                    if (Directory.Exists(fileCache)) Directory.Delete(fileCache, true);
                 }
             }
             catch { }
@@ -214,12 +223,13 @@ namespace NoteBaseSetup
                 string selfExe = Assembly.GetExecutingAssembly().Location;
                 if (!string.IsNullOrEmpty(selfExe) && selfExe.StartsWith(installDir, StringComparison.OrdinalIgnoreCase))
                 {
+                    string systemCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
                     string cmdArgs = removeProfileData
                         ? string.Format("/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{0}\"", installDir)
-                        : string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" & rmdir \"{1}\"", selfExe, installDir);
+                        : string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" & rmdir \"{1}\" 2>nul", selfExe, installDir);
                     Process.Start(new ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
+                        FileName = File.Exists(systemCmd) ? systemCmd : "cmd.exe",
                         Arguments = cmdArgs,
                         WindowStyle = ProcessWindowStyle.Hidden,
                         CreateNoWindow = true,
@@ -256,22 +266,33 @@ namespace NoteBaseSetup
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             if (shellType == null)
             {
-                throw new InvalidOperationException("Windows Script Host COM component is unavailable.");
+                return;
             }
             dynamic shell = Activator.CreateInstance(shellType);
+            dynamic shortcut = null;
             try
             {
-                dynamic shortcut = shell.CreateShortcut(shortcutPath);
+                shortcut = shell.CreateShortcut(shortcutPath);
                 shortcut.TargetPath = targetPath;
                 shortcut.WorkingDirectory = workingDir;
                 shortcut.IconLocation = iconPath + ",0";
                 shortcut.Description = description;
                 shortcut.Save();
-                Marshal.FinalReleaseComObject(shortcut);
+            }
+            catch
+            {
+                // Gracefully skip shortcut creation if Windows Script Host is disabled by policy
             }
             finally
             {
-                Marshal.FinalReleaseComObject(shell);
+                if (shortcut != null)
+                {
+                    try { Marshal.FinalReleaseComObject(shortcut); } catch { }
+                }
+                if (shell != null)
+                {
+                    try { Marshal.FinalReleaseComObject(shell); } catch { }
+                }
             }
         }
 
@@ -549,6 +570,7 @@ namespace NoteBaseSetup
 
             if (isUninstall)
             {
+                bool removeUserData = false;
                 if (!isSilent)
                 {
                     DialogResult res = MessageBox.Show(
@@ -558,18 +580,28 @@ namespace NoteBaseSetup
                         MessageBoxIcon.Question
                     );
                     if (res != DialogResult.Yes) return 0;
+
+                    DialogResult dataRes = MessageBox.Show(
+                        "Do you want to KEEP your offline cached files and PDF highlights/brush annotations on this PC?\n\nClick YES to keep your offline notes & highlights.\nClick NO to permanently delete all cached offline files and annotations.",
+                        "Offline Notes & Annotations",
+                        MessageBoxButtons.YesNoCancel,
+                        MessageBoxIcon.Question
+                    );
+                    if (dataRes == DialogResult.Cancel) return 0;
+                    removeUserData = (dataRes == DialogResult.No);
                 }
-                InstallerCore.Uninstall(true);
+                InstallerCore.Uninstall(removeUserData);
                 if (!isSilent)
                 {
                     MessageBox.Show(
-                        SetupMeta.AppTitle + " has been uninstalled cleanly.",
+                        SetupMeta.AppTitle + " has been uninstalled cleanly." +
+                        (removeUserData ? "" : "\n\nYour offline cached files and PDF annotations were preserved."),
                         "Uninstall Complete",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Information
                     );
                 }
-                InstallerCore.ScheduleSelfCleanup(true);
+                InstallerCore.ScheduleSelfCleanup(removeUserData);
                 return 0;
             }
 

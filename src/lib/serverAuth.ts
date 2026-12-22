@@ -60,7 +60,7 @@ function sanitizeIpCandidate(raw: string | null | undefined): string | null {
 }
 
 export function getClientIp(req: NextRequest): string {
-  // Only trust Vercel's platform-injected edge header when running on Vercel
+  // Only trust Vercel platform edge headers on Vercel, or proxy headers when explicitly trusted
   if (process.env.VERCEL === '1') {
     const vercelIp = req.headers.get('x-vercel-forwarded-for');
     if (vercelIp) {
@@ -69,24 +69,19 @@ export function getClientIp(req: NextRequest): string {
       if (candidate) return candidate;
     }
   }
-  const forwarded = req.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const parts = forwarded.split(',');
-    const rightmost = sanitizeIpCandidate(parts[parts.length - 1]);
-    if (rightmost) return rightmost;
+  if (process.env.VERCEL === '1' || process.env.TRUST_PROXY_HEADERS === '1') {
+    const forwarded = req.headers.get('x-forwarded-for');
+    if (forwarded) {
+      const parts = forwarded.split(',');
+      const rightmost = sanitizeIpCandidate(parts[parts.length - 1]);
+      if (rightmost) return rightmost;
+    }
+    const realIp = sanitizeIpCandidate(req.headers.get('x-real-ip'));
+    if (realIp) return realIp;
   }
-  const realIp = sanitizeIpCandidate(req.headers.get('x-real-ip'));
-  if (realIp) return realIp;
 
-  // Derive a per-client fingerprint when upstream proxy IP headers are absent
-  // so distinct clients cannot share a single global 'unknown' lockout bucket.
-  const fpSource = [
-    req.headers.get('user-agent') || '',
-    req.headers.get('accept-language') || '',
-    req.headers.get('sec-ch-ua') || '',
-  ].join('|');
-  const fpHash = crypto.createHash('sha256').update(fpSource).digest('hex').slice(0, 12);
-  return `local-${fpHash}`;
+  // Fallback to a single fixed local bucket rather than spoofable User-Agent headers
+  return 'local-client';
 }
 
 export const LOGIN_MAX_FAILED_ATTEMPTS = 3;
@@ -769,7 +764,7 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
   try {
     const { data, error } = await client
       .from('coordinators')
-      .select('id, name, status, active_session_id, session_expires_at')
+      .select('id, name, year, branch, status, active_session_id, session_expires_at')
       .eq('id', payload.id)
       .limit(1)
       .maybeSingle();
@@ -784,6 +779,8 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
     return {
       ...payload,
       name: data.name || payload.name,
+      year: data.year || payload.year,
+      branch: data.branch || payload.branch,
     };
   } catch {
     return null;

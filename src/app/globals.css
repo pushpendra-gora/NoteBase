@@ -93,7 +93,7 @@ html.dark [class*="shadow-indigo"] {
 }
 
 /* Card, sidebar, header, dropdown, and modal surfaces (pure dark charcoal on black) */
-html.dark .bg-white:not(iframe) {
+html.dark .bg-white:not(iframe):not(canvas) {
   background-color: #0b0b0d !important;
 }
 

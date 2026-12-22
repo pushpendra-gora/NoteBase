@@ -1,9 +1,41 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getClientIp } from '@/lib/serverAuth';
 import type { YouTubePlaylistVideo } from '@/lib/youtube';
 
 export const dynamic = 'force-dynamic';
 
 const VALID_PLAYLIST_ID_REGEX = /^[a-zA-Z0-9_-]{8,120}$/;
+const YT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const ytRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkYoutubeRateLimit(ip: string): boolean {
+  const now = Date.now();
+  if (ytRateBuckets.size > 1000) {
+    for (const [k, v] of ytRateBuckets.entries()) {
+      if (now > v.resetAt) ytRateBuckets.delete(k);
+    }
+  }
+  const existing = ytRateBuckets.get(ip);
+  if (!existing || now > existing.resetAt) {
+    ytRateBuckets.set(ip, { count: 1, resetAt: now + 5 * 60 * 1000 });
+    return true;
+  }
+  if (existing.count >= 40) return false;
+  existing.count += 1;
+  return true;
+}
+
+async function readBoundedText(res: Response, maxBytes = YT_MAX_RESPONSE_BYTES): Promise<string> {
+  const declaredLen = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    throw new Error('Upstream response too large');
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    throw new Error('Upstream response exceeded size limit');
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+}
 
 function extractBalancedJsonObject(source: string, startBraceIdx: number): string | null {
   if (startBraceIdx < 0 || startBraceIdx >= source.length || source[startBraceIdx] !== '{') {
@@ -169,6 +201,13 @@ function parseRssFeedVideos(xml: string): { title: string; videos: YouTubePlayli
 
 export async function GET(req: NextRequest) {
   try {
+    if (!checkYoutubeRateLimit(getClientIp(req))) {
+      return NextResponse.json(
+        { success: false, error: 'Too many playlist requests. Please wait a few minutes.' },
+        { status: 429 }
+      );
+    }
+
     const { searchParams } = new URL(req.url);
     const listId = (searchParams.get('list') || '').trim();
 
@@ -197,12 +236,13 @@ export async function GET(req: NextRequest) {
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
             'Accept-Language': 'en-US,en;q=0.9',
           },
+          redirect: 'error',
           signal: AbortSignal.timeout(8_000),
         }
       );
 
       if (pageRes.ok) {
-        const html = await pageRes.text();
+        const html = await readBoundedText(pageRes);
         const ytData = parseYtInitialDataFromHtml(html);
         if (ytData) {
           playlistTitle =
@@ -238,10 +278,12 @@ export async function GET(req: NextRequest) {
                   },
                   continuation: nextToken,
                 }),
+                redirect: 'error',
                 signal: AbortSignal.timeout(4_500),
               });
               if (contRes.ok) {
-                const contJson = await contRes.json().catch(() => null);
+                const contText = await readBoundedText(contRes);
+                const contJson = JSON.parse(contText);
                 const continuationItems = findNestedByKey(contJson, 'continuationItems');
                 for (const ci of continuationItems) {
                   if (Array.isArray(ci)) {
@@ -269,11 +311,12 @@ export async function GET(req: NextRequest) {
               'User-Agent':
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
             },
+            redirect: 'error',
             signal: AbortSignal.timeout(6_000),
           }
         );
         if (rssRes.ok) {
-          const xml = await rssRes.text();
+          const xml = await readBoundedText(rssRes);
           const parsedRss = parseRssFeedVideos(xml);
           if (!playlistTitle && parsedRss.title) {
             playlistTitle = parsedRss.title;

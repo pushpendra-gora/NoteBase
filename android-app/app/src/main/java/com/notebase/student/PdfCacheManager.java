@@ -71,6 +71,9 @@ public class PdfCacheManager {
     private final Handler mainHandler;
     private final ConcurrentHashMap<String, List<LoadCallback>> pendingDownloads = new ConcurrentHashMap<>();
 
+    private static final long MAX_PDF_DOWNLOAD_BYTES = 250L * 1024L * 1024L;
+    private static final long MAX_DISK_CACHE_BYTES = 2L * 1024L * 1024L * 1024L;
+
     public PdfCacheManager(Context context) {
         this.appContext = context.getApplicationContext();
         this.cacheDir = new File(appContext.getFilesDir(), "pdf_cache");
@@ -78,8 +81,47 @@ public class PdfCacheManager {
             //noinspection ResultOfMethodCallIgnored
             this.cacheDir.mkdirs();
         }
+        cleanupStaleTempFiles();
         this.downloadExecutor = Executors.newFixedThreadPool(4);
         this.mainHandler = new Handler(Looper.getMainLooper());
+    }
+
+    private void cleanupStaleTempFiles() {
+        synchronized (cacheLock) {
+            File[] temps = cacheDir.listFiles((dir, name) -> name != null && name.endsWith(".tmp"));
+            if (temps == null) return;
+            for (File f : temps) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private void trimCacheIfNeeded() {
+        synchronized (cacheLock) {
+            File[] pdfs = cacheDir.listFiles((dir, name) -> name != null && name.endsWith(".pdf"));
+            if (pdfs == null || pdfs.length == 0) return;
+            long total = 0L;
+            for (File f : pdfs) {
+                total += f.length();
+            }
+            if (total <= MAX_DISK_CACHE_BYTES) return;
+            Arrays.sort(pdfs, Comparator.comparingLong(File::lastModified));
+            for (File f : pdfs) {
+                if (total <= MAX_DISK_CACHE_BYTES) break;
+                long len = f.length();
+                String name = f.getName();
+                String base = name.endsWith(".pdf") ? name.substring(0, name.length() - 4) : name;
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                File meta = new File(cacheDir, base + ".meta");
+                if (meta.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    meta.delete();
+                }
+                total -= len;
+            }
+        }
     }
 
     public static String sanitizeDocId(String docId) {
@@ -132,7 +174,7 @@ public class PdfCacheManager {
                     || "drive.usercontent.google.com".equals(lower)
                     || "docs.google.com".equals(lower)
                     || "lh3.googleusercontent.com".equals(lower)
-                    || lower.endsWith(".googleusercontent.com")
+                    || (lower.startsWith("doc-") && lower.endsWith(".googleusercontent.com"))
                     || "notebase-sigma.vercel.app".equals(lower);
         } catch (Exception ignored) {
             return false;
@@ -469,15 +511,24 @@ public class PdfCacheManager {
 
                         byte[] buf = new byte[16 * 1024];
                         int n;
+                        long lastIndeterminateBytes = 0L;
                         while ((n = rawIn.read(buf)) != -1) {
-                            out.write(buf, 0, n);
                             totalWritten += n;
+                            if (totalWritten > MAX_PDF_DOWNLOAD_BYTES) {
+                                return false;
+                            }
+                            out.write(buf, 0, n);
                             if (contentLength > 0) {
                                 int pct = (int) Math.min(99, (totalWritten * 100L) / contentLength);
                                 if (pct - lastReportedPct >= 5) {
                                     lastReportedPct = pct;
                                     postProgress(callback, pct);
                                 }
+                            } else if (totalWritten - lastIndeterminateBytes >= 512L * 1024L) {
+                                lastIndeterminateBytes = totalWritten;
+                                int approxPct = Math.min(90, lastReportedPct + 5);
+                                lastReportedPct = approxPct;
+                                postProgress(callback, approxPct);
                             }
                         }
                         out.getFD().sync();
@@ -486,23 +537,26 @@ public class PdfCacheManager {
                         }
                     }
 
+                    boolean stored = false;
                     synchronized (cacheLock) {
                         if (tempFile.renameTo(targetFile)) {
                             //noinspection ResultOfMethodCallIgnored
                             targetFile.setLastModified(System.currentTimeMillis());
-                            postProgress(callback, 100);
-                            return true;
-                        }
-                        if (targetFile.exists()) {
+                            stored = true;
+                        } else if (targetFile.exists()) {
                             //noinspection ResultOfMethodCallIgnored
                             targetFile.delete();
                             if (tempFile.renameTo(targetFile)) {
                                 //noinspection ResultOfMethodCallIgnored
                                 targetFile.setLastModified(System.currentTimeMillis());
-                                postProgress(callback, 100);
-                                return true;
+                                stored = true;
                             }
                         }
+                    }
+                    if (stored) {
+                        trimCacheIfNeeded();
+                        postProgress(callback, 100);
+                        return true;
                     }
                     return false;
                 }

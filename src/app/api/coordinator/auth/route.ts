@@ -177,14 +177,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Scope rate limiting strictly to canonical (IP + Year + Branch) so aliases cannot bypass lockouts
-    const rateKey = `coord-login:${getClientIp(req)}:${cleanYear.toLowerCase()}::${normalizeBranch(cleanBranch)}`;
-    const limit = await checkPersistentRateLimit(client, rateKey);
-    if (!limit.allowed) {
+    // Scope rate limiting to both (IP + Year + Branch) and broader distributed branch scope
+    const scopeSuffix = `${cleanYear.toLowerCase()}::${normalizeBranch(cleanBranch)}`;
+    const rateKey = `coord-login:${getClientIp(req)}:${scopeSuffix}`;
+    const scopeRateKey = `coord-scope:${scopeSuffix}`;
+    const [limit, scopeLimit] = await Promise.all([
+      checkPersistentRateLimit(client, rateKey),
+      checkPersistentRateLimit(client, scopeRateKey, 25),
+    ]);
+    if (!limit.allowed || !scopeLimit.allowed) {
+      const retrySec = Math.max(limit.retryAfterSec, scopeLimit.retryAfterSec);
       return NextResponse.json(
         {
           success: false,
-          error: `Too many wrong password attempts for ${cleanYear} - ${cleanBranch}. Please try again after ${formatRetryDuration(limit.retryAfterSec)}.`,
+          error: `Too many wrong password attempts for ${cleanYear} - ${cleanBranch}. Please try again after ${formatRetryDuration(retrySec)}.`,
         },
         { status: 429 }
       );
@@ -222,12 +228,16 @@ export async function POST(req: NextRequest) {
     }
 
     if (!matchingCoord) {
-      const attempt = await recordPersistentFailedAttempt(client, rateKey);
-      if (attempt.locked) {
+      const [attempt, scopeAttempt] = await Promise.all([
+        recordPersistentFailedAttempt(client, rateKey),
+        recordPersistentFailedAttempt(client, scopeRateKey, 25),
+      ]);
+      if (attempt.locked || scopeAttempt.locked) {
+        const retrySec = Math.max(attempt.retryAfterSec, scopeAttempt.retryAfterSec);
         return NextResponse.json(
           {
             success: false,
-            error: `3 incorrect login attempts for ${cleanYear} - ${cleanBranch}. Login locked for ${formatRetryDuration(attempt.retryAfterSec)}.`,
+            error: `Too many incorrect login attempts for ${cleanYear} - ${cleanBranch}. Login locked for ${formatRetryDuration(retrySec)}.`,
           },
           { status: 429 }
         );
@@ -235,7 +245,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           success: false,
-          error: `Invalid credentials for ${cleanYear} - ${cleanBranch}. ${attempt.attemptsRemaining} attempt(s) remaining before a 15-minute lockout.`,
+          error: `Invalid credentials for ${cleanYear} - ${cleanBranch}.`,
         },
         { status: 401 }
       );
@@ -254,7 +264,10 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    await resetPersistentRateLimit(client, rateKey);
+    await Promise.all([
+      resetPersistentRateLimit(client, rateKey),
+      resetPersistentRateLimit(client, scopeRateKey),
+    ]);
 
     // Always issue a brand-new revocable session token ID (`jti`) on every fresh login
     // Sign before mutating DB so missing signing secret fails cleanly without dirty session state

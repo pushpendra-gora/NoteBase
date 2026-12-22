@@ -40,15 +40,20 @@ namespace NoteBaseDesktop
         private const int MAX_REDIRECTS = 6;
         private const int MAX_HEADER_BYTES = 32 * 1024;
         private const int MAX_ANNOTATION_BODY_BYTES = 16 * 1024 * 1024;
+        private const long MAX_DOWNLOAD_BYTES = 500L * 1024 * 1024;
+        private const long MAX_DISK_CACHE_BYTES = 6L * 1024 * 1024 * 1024;
+        private const int MAX_CONCURRENT_CLIENTS = 48;
         private static readonly object CacheLock = new object();
         private static readonly object DownloadLockMapSync = new object();
         private static readonly Dictionary<string, object> DocDownloadLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        private static readonly SemaphoreSlim ClientConcurrency = new SemaphoreSlim(MAX_CONCURRENT_CLIENTS, MAX_CONCURRENT_CLIENTS);
 
         private static string _cacheDir;
         private static string _sessionToken;
         private static string _browserPath;
         private static bool _browserIsEdge;
         private static string _profileDir;
+        private static int _lastGeminiPid;
         private static TcpListener _listener;
         private static volatile bool _running;
         private static long _lastActivityUtcTicks = DateTime.UtcNow.Ticks;
@@ -67,6 +72,10 @@ namespace NoteBaseDesktop
         {
             lock (DownloadLockMapSync)
             {
+                if (DocDownloadLocks.Count > 256)
+                {
+                    DocDownloadLocks.Clear();
+                }
                 object docLock;
                 if (!DocDownloadLocks.TryGetValue(safeId, out docLock))
                 {
@@ -115,6 +124,9 @@ namespace NoteBaseDesktop
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         public static void ConfigureDesktopBrowser(string browserPath, bool isEdge, string profileDir)
         {
             _browserPath = browserPath;
@@ -131,10 +143,19 @@ namespace NoteBaseDesktop
 
         public static int Start(string cacheDir, out string sessionToken)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
+            try
+            {
+                // TLS 1.2 + TLS 1.3 (12288 on .NET 4.8+) without legacy TLS 1.0/1.1
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
+            }
+            catch
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            }
 
             _cacheDir = cacheDir;
             Directory.CreateDirectory(_cacheDir);
+            CleanupStaleTempFiles();
 
             byte[] rnd = new byte[24];
             using (var rng = RandomNumberGenerator.Create())
@@ -145,6 +166,7 @@ namespace NoteBaseDesktop
             sessionToken = _sessionToken;
 
             _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.ExclusiveAddressUse = true;
             _listener.Start();
             _running = true;
 
@@ -177,7 +199,22 @@ namespace NoteBaseDesktop
                 try
                 {
                     TcpClient client = _listener.AcceptTcpClient();
-                    ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+                    if (!ClientConcurrency.Wait(250))
+                    {
+                        try { client.Close(); } catch { }
+                        continue;
+                    }
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try
+                        {
+                            HandleClient(client);
+                        }
+                        finally
+                        {
+                            try { ClientConcurrency.Release(); } catch { }
+                        }
+                    });
                 }
                 catch
                 {
@@ -187,23 +224,36 @@ namespace NoteBaseDesktop
             }
         }
 
+        private static bool HasControlChars(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] < 0x20 || s[i] == 0x7f) return true;
+            }
+            return false;
+        }
+
         private static bool TryReadHttpRequest(
             NetworkStream stream,
             out string method,
             out string rawTarget,
             out Dictionary<string, string> headers,
-            out byte[] bodyBytes)
+            out byte[] bodyBytes,
+            out int errorStatus)
         {
             method = "";
             rawTarget = "";
             headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             bodyBytes = new byte[0];
+            errorStatus = 400;
 
             var headerBuf = new MemoryStream();
             byte[] chunk = new byte[4096];
             int headerEndIndex = -1;
+            var headerWatch = Stopwatch.StartNew();
 
-            while (headerBuf.Length < MAX_HEADER_BYTES)
+            while (headerBuf.Length < MAX_HEADER_BYTES && headerWatch.ElapsedMilliseconds < 15000)
             {
                 int read = stream.Read(chunk, 0, chunk.Length);
                 if (read <= 0) break;
@@ -233,29 +283,48 @@ namespace NoteBaseDesktop
             if (reqParts.Length < 2) return false;
             method = reqParts[0].ToUpperInvariant();
             rawTarget = reqParts[1];
+            if (string.IsNullOrEmpty(rawTarget) || !rawTarget.StartsWith("/") || HasControlChars(rawTarget)) return false;
 
+            bool seenContentLength = false;
             for (int i = 1; i < lines.Length; i++)
             {
                 string line = lines[i];
                 if (string.IsNullOrEmpty(line)) continue;
                 int colon = line.IndexOf(':');
-                if (colon > 0)
+                if (colon <= 0) return false;
+                string k = line.Substring(0, colon).Trim();
+                string v = line.Substring(colon + 1).Trim();
+                if (string.IsNullOrEmpty(k) || HasControlChars(k) || HasControlChars(v)) return false;
+                if (string.Equals(k, "Content-Length", StringComparison.OrdinalIgnoreCase))
                 {
-                    string k = line.Substring(0, colon).Trim();
-                    string v = line.Substring(colon + 1).Trim();
-                    headers[k] = v;
+                    if (seenContentLength) return false;
+                    seenContentLength = true;
                 }
+                headers[k] = v;
+            }
+
+            if (headers.ContainsKey("Transfer-Encoding") &&
+                headers["Transfer-Encoding"].IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                errorStatus = 501;
+                return false;
             }
 
             int contentLength = 0;
             if (headers.ContainsKey("Content-Length"))
             {
-                int parsedLen;
-                if (int.TryParse(headers["Content-Length"], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedLen) && parsedLen > 0)
+                long parsedLen;
+                if (!long.TryParse(headers["Content-Length"], NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedLen) || parsedLen < 0)
                 {
-                    if (parsedLen > MAX_ANNOTATION_BODY_BYTES) return false;
-                    contentLength = parsedLen;
+                    errorStatus = 400;
+                    return false;
                 }
+                if (parsedLen > MAX_ANNOTATION_BODY_BYTES)
+                {
+                    errorStatus = 413;
+                    return false;
+                }
+                contentLength = (int)parsedLen;
             }
 
             if (contentLength > 0)
@@ -269,7 +338,8 @@ namespace NoteBaseDesktop
                     Buffer.BlockCopy(fullBuf, bodyStart, bodyBytes, 0, copied);
                 }
                 int offset = copied;
-                while (offset < contentLength)
+                var bodyWatch = Stopwatch.StartNew();
+                while (offset < contentLength && bodyWatch.ElapsedMilliseconds < 45000)
                 {
                     int r = stream.Read(bodyBytes, offset, contentLength - offset);
                     if (r <= 0) break;
@@ -294,23 +364,33 @@ namespace NoteBaseDesktop
                     string rawTarget;
                     Dictionary<string, string> headers;
                     byte[] bodyBytes;
-                    if (!TryReadHttpRequest(stream, out method, out rawTarget, out headers, out bodyBytes)) return;
+                    int reqErrorStatus;
+                    if (!TryReadHttpRequest(stream, out method, out rawTarget, out headers, out bodyBytes, out reqErrorStatus))
+                    {
+                        try { WriteJsonResponse(stream, reqErrorStatus, "", "{\"error\":\"Invalid request\"}"); } catch { }
+                        return;
+                    }
                     TouchActivity();
 
-                    string origin = headers.ContainsKey("Origin") ? headers["Origin"] : "";
-                    string allowedOrigin = IsAllowedOrigin(origin) ? origin : "https://notebase-sigma.vercel.app";
+                    string origin = headers.ContainsKey("Origin") ? headers["Origin"].Trim() : "";
+                    bool originAllowed = string.IsNullOrEmpty(origin) || IsAllowedOrigin(origin);
+                    string responseOrigin = !string.IsNullOrEmpty(origin) && originAllowed
+                        ? origin
+                        : (string.IsNullOrEmpty(origin) ? "https://notebase-sigma.vercel.app" : "");
+
+                    if (!originAllowed)
+                    {
+                        WriteJsonResponse(stream, 403, "", "{\"error\":\"Forbidden origin\"}");
+                        return;
+                    }
 
                     if (method == "OPTIONS")
                     {
-                        WriteOptionsResponse(stream, allowedOrigin);
+                        WriteOptionsResponse(stream, responseOrigin);
                         return;
                     }
 
-                    if (!string.IsNullOrEmpty(origin) && !IsAllowedOrigin(origin))
-                    {
-                        WriteJsonResponse(stream, 403, allowedOrigin, "{\"error\":\"Forbidden origin\"}");
-                        return;
-                    }
+                    string allowedOrigin = responseOrigin;
 
                     Uri targetUri;
                     if (!Uri.TryCreate("http://127.0.0.1" + rawTarget, UriKind.Absolute, out targetUri))
@@ -320,9 +400,7 @@ namespace NoteBaseDesktop
                     }
 
                     var query = ParseQueryString(targetUri.Query);
-                    string reqToken = headers.ContainsKey("X-NoteBase-Token")
-                        ? headers["X-NoteBase-Token"]
-                        : (query.ContainsKey("token") ? query["token"] : "");
+                    string reqToken = headers.ContainsKey("X-NoteBase-Token") ? headers["X-NoteBase-Token"] : "";
 
                     if (!FixedTimeEquals(reqToken, _sessionToken))
                     {
@@ -425,21 +503,40 @@ namespace NoteBaseDesktop
                             return;
                         }
 
+                        bool shouldClear = false;
+                        try
+                        {
+                            var parsedPayload = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
+                            if (parsedPayload == null)
+                            {
+                                WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Invalid JSON payload\"}");
+                                return;
+                            }
+                            if (parsedPayload.ContainsKey("clear") && parsedPayload["clear"] is bool && (bool)parsedPayload["clear"])
+                            {
+                                shouldClear = true;
+                            }
+                        }
+                        catch
+                        {
+                            WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Invalid JSON payload\"}");
+                            return;
+                        }
+
                         string annPath = Path.Combine(_cacheDir, safeId + ".ann.json");
-                        string tmpAnnPath = annPath + ".tmp";
+                        string tmpAnnPath = annPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                         lock (CacheLock)
                         {
                             try
                             {
-                                if (rawJson.Contains("\"clear\":true"))
+                                if (shouldClear)
                                 {
                                     if (File.Exists(annPath)) File.Delete(annPath);
                                 }
                                 else
                                 {
                                     File.WriteAllText(tmpAnnPath, rawJson, Encoding.UTF8);
-                                    if (File.Exists(annPath)) File.Delete(annPath);
-                                    File.Move(tmpAnnPath, annPath);
+                                    AtomicReplaceFile(tmpAnnPath, annPath);
                                 }
                             }
                             finally
@@ -557,8 +654,9 @@ namespace NoteBaseDesktop
                                     {
                                         byte[] already = File.ReadAllBytes(binPath);
                                         string alreadyMime = ReadMimeMeta(metaPath);
-                                        bool badPdf = expectedCategory == "pdf" && !LooksLikePdf(already);
-                                        if (!badPdf && already.Length > 0)
+                                        bool corruptPdfInner = expectedCategory == "pdf" && !LooksLikePdf(already);
+                                        bool corruptNonHtmlInner = (expectedCategory == "image" || expectedCategory == "text" || expectedCategory == "pptx" || expectedCategory == "excel") && LooksLikeHtml(already, alreadyMime);
+                                        if (!corruptPdfInner && !corruptNonHtmlInner && already.Length > 0)
                                         {
                                             cachedBytes = already;
                                             cachedMime = SniffMimeFromBytes(already, alreadyMime, expectedCategory);
@@ -592,25 +690,113 @@ namespace NoteBaseDesktop
 
         private static bool IsAllowedOrigin(string origin)
         {
-            if (string.IsNullOrEmpty(origin)) return false;
-            string o = origin.Trim().ToLowerInvariant();
-            return o == "https://notebase-sigma.vercel.app"
-                || o.StartsWith("http://localhost:")
-                || o.StartsWith("http://127.0.0.1:");
+            if (string.IsNullOrEmpty(origin) || HasControlChars(origin)) return false;
+            Uri uri;
+            if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out uri)) return false;
+            if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+            string host = uri.Host.ToLowerInvariant();
+            if (uri.Scheme == Uri.UriSchemeHttps && host == "notebase-sigma.vercel.app" && uri.IsDefaultPort && uri.PathAndQuery == "/")
+            {
+                return true;
+            }
+            if (uri.Scheme == Uri.UriSchemeHttp && (host == "localhost" || host == "127.0.0.1") && uri.PathAndQuery == "/")
+            {
+                return true;
+            }
+            return false;
         }
 
         private static bool FixedTimeEquals(string a, string b)
         {
-            if (a == null || b == null || a.Length != b.Length) return false;
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b) || a.Length != b.Length) return false;
             int diff = 0;
             for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
             return diff == 0;
         }
 
+        private static readonly HashSet<string> ReservedDosNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
         private static string SanitizeDocId(string docId)
         {
             if (string.IsNullOrEmpty(docId)) return "unknown_doc";
-            return Regex.Replace(docId.Trim(), @"[^a-zA-Z0-9._-]", "_");
+            string clean = Regex.Replace(docId.Trim(), @"[^a-zA-Z0-9._-]", "_");
+            clean = clean.Trim('.');
+            if (string.IsNullOrEmpty(clean)) return "unknown_doc";
+            if (clean.Length > 120) clean = clean.Substring(0, 120);
+            int dotIdx = clean.IndexOf('.');
+            string baseName = dotIdx >= 0 ? clean.Substring(0, dotIdx) : clean;
+            if (ReservedDosNames.Contains(baseName))
+            {
+                clean = "nb_" + clean;
+            }
+            return clean;
+        }
+
+        private static void AtomicReplaceFile(string tmpPath, string targetPath)
+        {
+            if (File.Exists(targetPath))
+            {
+                try
+                {
+                    File.Replace(tmpPath, targetPath, null);
+                    return;
+                }
+                catch { }
+                File.Delete(targetPath);
+            }
+            File.Move(tmpPath, targetPath);
+        }
+
+        private static void CleanupStaleTempFiles()
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(_cacheDir, "*.tmp"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void TrimCacheIfNeeded()
+        {
+            lock (CacheLock)
+            {
+                try
+                {
+                    var files = new List<FileInfo>();
+                    long total = 0;
+                    foreach (string f in Directory.GetFiles(_cacheDir, "*.bin"))
+                    {
+                        var fi = new FileInfo(f);
+                        total += fi.Length;
+                        files.Add(fi);
+                    }
+                    if (total <= MAX_DISK_CACHE_BYTES) return;
+                    files.Sort(delegate(FileInfo a, FileInfo b) { return a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc); });
+                    foreach (var fi in files)
+                    {
+                        if (total <= MAX_DISK_CACHE_BYTES) break;
+                        long len = fi.Length;
+                        string id = Path.GetFileNameWithoutExtension(fi.Name);
+                        try
+                        {
+                            fi.Delete();
+                            string meta = Path.Combine(_cacheDir, id + ".meta");
+                            if (File.Exists(meta)) File.Delete(meta);
+                            total -= len;
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
         }
 
         private static string ReadMimeMeta(string metaPath)
@@ -620,6 +806,7 @@ namespace NoteBaseDesktop
                 if (File.Exists(metaPath))
                 {
                     string m = File.ReadAllText(metaPath, Encoding.UTF8).Trim();
+                    m = Regex.Replace(m, @"[\r\n\x00-\x1f\x7f]", "");
                     if (!string.IsNullOrEmpty(m)) return m;
                 }
             }
@@ -671,14 +858,14 @@ namespace NoteBaseDesktop
             string t = rawUrl.Trim();
             Match m = GdriveSchemeRegex.Match(t);
             if (m.Success) return m.Groups[1].Value;
-            m = DriveDRegex.Match(t);
-            if (m.Success) return m.Groups[1].Value;
             Uri parsed;
-            if (Uri.TryCreate(t, UriKind.Absolute, out parsed))
+            if (Uri.TryCreate(t, UriKind.Absolute, out parsed) && parsed.Scheme == Uri.UriSchemeHttps && parsed.IsDefaultPort)
             {
                 string host = parsed.Host.ToLowerInvariant();
-                if (host == "drive.google.com" || host == "drive.usercontent.google.com" || host == "docs.google.com")
+                if (host == "drive.google.com" || host == "drive.usercontent.google.com" || host == "docs.google.com" || host == "lh3.googleusercontent.com")
                 {
+                    m = DriveDRegex.Match(parsed.AbsolutePath);
+                    if (m.Success) return m.Groups[1].Value;
                     m = DriveIdRegex.Match(t);
                     if (m.Success) return m.Groups[1].Value;
                 }
@@ -690,13 +877,13 @@ namespace NoteBaseDesktop
         {
             Uri parsed;
             if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out parsed)) return false;
-            if (parsed.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
+            if (parsed.Scheme != Uri.UriSchemeHttps || !parsed.IsDefaultPort || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
             string h = parsed.Host.ToLowerInvariant();
             return h == "drive.google.com"
                 || h == "drive.usercontent.google.com"
                 || h == "docs.google.com"
                 || h == "lh3.googleusercontent.com"
-                || h.EndsWith(".googleusercontent.com")
+                || (h.StartsWith("doc-") && h.EndsWith(".googleusercontent.com"))
                 || h.EndsWith(".supabase.co")
                 || h.EndsWith(".supabase.in")
                 || h == "notebase-sigma.vercel.app";
@@ -713,7 +900,7 @@ namespace NoteBaseDesktop
             }
             Uri parsed;
             if (!Uri.TryCreate(trimmed, UriKind.Absolute, out parsed)) return false;
-            if (parsed.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
+            if (parsed.Scheme != Uri.UriSchemeHttps || !parsed.IsDefaultPort || !string.IsNullOrEmpty(parsed.UserInfo)) return false;
             string h = parsed.Host.ToLowerInvariant();
             return h == "gemini.google.com" || h == "aistudio.google.com";
         }
@@ -749,7 +936,7 @@ namespace NoteBaseDesktop
             }
         }
 
-        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, bool chromiumOnly, params string[] keywords)
+        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, bool chromiumOnly, uint requiredPidA, uint requiredPidB, params string[] keywords)
         {
             IntPtr found = IntPtr.Zero;
             try
@@ -758,6 +945,12 @@ namespace NoteBaseDesktop
                 {
                     if (hWnd == excludeHwnd || !IsWindowVisible(hWnd)) return true;
                     if (chromiumOnly && !IsChromiumTopLevelWindow(hWnd)) return true;
+                    if (requiredPidA > 0 || requiredPidB > 0)
+                    {
+                        uint wPid = 0;
+                        GetWindowThreadProcessId(hWnd, out wPid);
+                        if (wPid == 0 || (wPid != requiredPidA && wPid != requiredPidB)) return true;
+                    }
                     int len = GetWindowTextLength(hWnd);
                     if (len <= 0) return true;
                     var sb = new StringBuilder(len + 1);
@@ -812,17 +1005,23 @@ namespace NoteBaseDesktop
                 int rightX = work.Left + leftW;
                 int rightW = workW - leftW;
 
-                IntPtr noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, PortalConfig.AppTitle, "NoteBase");
+                IntPtr noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, 0, 0, PortalConfig.AppTitle, "NoteBase");
+                uint noteBasePid = 0;
                 if (noteBaseHwnd != IntPtr.Zero)
                 {
+                    GetWindowThreadProcessId(noteBaseHwnd, out noteBasePid);
                     SnapWindowToRect(noteBaseHwnd, work.Left, work.Top, leftW, workH);
                 }
 
-                IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, "Gemini", "Google Gemini");
-                if (existingGemini != IntPtr.Zero)
+                uint geminiPid = _lastGeminiPid > 0 ? (uint)_lastGeminiPid : 0;
+                if (noteBasePid > 0 || geminiPid > 0)
                 {
-                    SnapWindowToRect(existingGemini, rightX, work.Top, rightW, workH);
-                    return true;
+                    IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, geminiPid, "Gemini", "Google Gemini");
+                    if (existingGemini != IntPtr.Zero)
+                    {
+                        SnapWindowToRect(existingGemini, rightX, work.Top, rightW, workH);
+                        return true;
+                    }
                 }
 
                 if (!string.IsNullOrEmpty(_browserPath) && File.Exists(_browserPath) && !string.IsNullOrEmpty(_profileDir))
@@ -846,14 +1045,17 @@ namespace NoteBaseDesktop
                         UseShellExecute = false,
                         WorkingDirectory = Path.GetDirectoryName(_browserPath) ?? Environment.CurrentDirectory
                     };
-                    Process.Start(psi);
+                    Process spawned = Process.Start(psi);
+                    uint spawnedPid = (spawned != null && !spawned.HasExited) ? (uint)spawned.Id : 0;
+                    if (spawnedPid > 0) _lastGeminiPid = (int)spawnedPid;
 
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
                         for (int attempt = 0; attempt < 20; attempt++)
                         {
                             Thread.Sleep(220);
-                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, "Gemini", "Google Gemini", "Sign in - Google");
+                            if (noteBasePid == 0 && spawnedPid == 0) break;
+                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, spawnedPid, "Gemini", "Google Gemini", "Sign in - Google");
                             if (gHwnd != IntPtr.Zero)
                             {
                                 SnapWindowToRect(gHwnd, rightX, work.Top, rightW, workH);
@@ -996,12 +1198,27 @@ namespace NoteBaseDesktop
 
                             if (code < 200 || code >= 300) break;
 
-                            string rawCt = (res.ContentType ?? "application/octet-stream").Split(';')[0].Trim();
+                            if (res.ContentLength > MAX_DOWNLOAD_BYTES) break;
+                            string rawCt = Regex.Replace((res.ContentType ?? "application/octet-stream").Split(';')[0].Trim(), @"[\r\n\x00-\x1f\x7f]", "");
                             using (Stream respStream = res.GetResponseStream())
                             using (var ms = new MemoryStream())
                             {
                                 if (respStream == null) break;
-                                respStream.CopyTo(ms);
+                                byte[] buf = new byte[65536];
+                                long totalRead = 0;
+                                int bytesRead;
+                                bool overflow = false;
+                                while ((bytesRead = respStream.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    totalRead += bytesRead;
+                                    if (totalRead > MAX_DOWNLOAD_BYTES)
+                                    {
+                                        overflow = true;
+                                        break;
+                                    }
+                                    ms.Write(buf, 0, bytesRead);
+                                }
+                                if (overflow) break;
                                 byte[] bytes = ms.ToArray();
                                 if (bytes.Length == 0) break;
                                 if (res.ContentLength > 0 && bytes.Length < res.ContentLength)
@@ -1055,10 +1272,10 @@ namespace NoteBaseDesktop
                                     File.WriteAllBytes(tmpPath, bytes);
                                     lock (CacheLock)
                                     {
-                                        if (File.Exists(binPath)) File.Delete(binPath);
-                                        File.Move(tmpPath, binPath);
+                                        AtomicReplaceFile(tmpPath, binPath);
                                         File.WriteAllText(metaPath, ct, Encoding.UTF8);
                                     }
+                                    TrimCacheIfNeeded();
                                 }
                                 finally
                                 {
@@ -1117,17 +1334,21 @@ namespace NoteBaseDesktop
 
         private static void WriteOptionsResponse(NetworkStream stream, string origin)
         {
-            string head = string.Format(
-                CultureInfo.InvariantCulture,
+            string corsLine = !string.IsNullOrEmpty(origin)
+                ? string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Access-Control-Allow-Origin: {0}\r\n" +
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                    "Access-Control-Allow-Headers: X-NoteBase-Token, Content-Type\r\n" +
+                    "Access-Control-Allow-Private-Network: true\r\n" +
+                    "Access-Control-Max-Age: 600\r\n",
+                    origin
+                  )
+                : "";
+            string head =
                 "HTTP/1.1 204 No Content\r\n" +
-                "Access-Control-Allow-Origin: {0}\r\n" +
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: X-NoteBase-Token, Content-Type\r\n" +
-                "Access-Control-Allow-Private-Network: true\r\n" +
-                "Access-Control-Max-Age: 600\r\n" +
-                "Connection: close\r\n\r\n",
-                origin
-            );
+                corsLine +
+                "Connection: close\r\n\r\n";
             byte[] hb = Encoding.ASCII.GetBytes(head);
             stream.Write(hb, 0, hb.Length);
         }
@@ -1140,18 +1361,27 @@ namespace NoteBaseDesktop
 
         private static void WriteBinaryResponse(NetworkStream stream, int statusCode, string origin, string contentType, byte[] body)
         {
-            string reason = statusCode == 200 ? "OK" : statusCode == 401 ? "Unauthorized" : statusCode == 403 ? "Forbidden" : statusCode == 404 ? "Not Found" : "Error";
+            string reason = statusCode == 200 ? "OK" : statusCode == 400 ? "Bad Request" : statusCode == 401 ? "Unauthorized" : statusCode == 403 ? "Forbidden" : statusCode == 404 ? "Not Found" : statusCode == 413 ? "Payload Too Large" : statusCode == 501 ? "Not Implemented" : "Error";
+            string safeCt = Regex.Replace(contentType ?? "application/octet-stream", @"[\r\n\x00-\x1f\x7f]", "");
+            if (string.IsNullOrEmpty(safeCt)) safeCt = "application/octet-stream";
             string dispositionLine = "";
-            if (statusCode == 200 && !string.IsNullOrEmpty(contentType) && !contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+            if (statusCode == 200 && !safeCt.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
             {
-                string ext = contentType == "application/pdf" ? ".pdf"
-                    : contentType == "image/png" ? ".png"
-                    : contentType == "image/jpeg" ? ".jpg"
-                    : contentType == "image/webp" ? ".webp"
-                    : contentType == "image/gif" ? ".gif"
+                string ext = safeCt == "application/pdf" ? ".pdf"
+                    : safeCt == "image/png" ? ".png"
+                    : safeCt == "image/jpeg" ? ".jpg"
+                    : safeCt == "image/webp" ? ".webp"
+                    : safeCt == "image/gif" ? ".gif"
                     : "";
                 dispositionLine = string.Format(CultureInfo.InvariantCulture, "Content-Disposition: inline; filename=\"document{0}\"\r\n", ext);
             }
+            string corsLines = !string.IsNullOrEmpty(origin)
+                ? string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Access-Control-Allow-Origin: {0}\r\nAccess-Control-Allow-Private-Network: true\r\n",
+                    origin
+                  )
+                : "";
             string head = string.Format(
                 CultureInfo.InvariantCulture,
                 "HTTP/1.1 {0} {1}\r\n" +
@@ -1159,20 +1389,39 @@ namespace NoteBaseDesktop
                 "Content-Length: {3}\r\n" +
                 "{4}" +
                 "X-Content-Type-Options: nosniff\r\n" +
-                "Access-Control-Allow-Origin: {5}\r\n" +
-                "Access-Control-Allow-Private-Network: true\r\n" +
+                "{5}" +
                 "Cache-Control: no-store\r\n" +
                 "Connection: close\r\n\r\n",
                 statusCode,
                 reason,
-                contentType,
+                safeCt,
                 body.Length,
                 dispositionLine,
-                origin
+                corsLines
             );
             byte[] hb = Encoding.ASCII.GetBytes(head);
             stream.Write(hb, 0, hb.Length);
             if (body.Length > 0) stream.Write(body, 0, body.Length);
+        }
+
+        public static bool ProbeHealth(int port, string token)
+        {
+            if (port <= 0 || string.IsNullOrEmpty(token)) return false;
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/health", port));
+                req.Method = "GET";
+                req.Timeout = 1500;
+                req.Headers["X-NoteBase-Token"] = token;
+                using (var res = (HttpWebResponse)req.GetResponse())
+                {
+                    return (int)res.StatusCode == 200;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
@@ -1204,25 +1453,44 @@ namespace NoteBaseDesktop
                         try
                         {
                             string metaJson = new JavaScriptSerializer().Serialize(new { port = cachePort, token = sessionToken });
-                            File.WriteAllText(bridgeMetaPath, metaJson, Encoding.UTF8);
+                            string tmpBridge = bridgeMetaPath + ".tmp";
+                            File.WriteAllText(tmpBridge, metaJson, Encoding.UTF8);
+                            if (File.Exists(bridgeMetaPath))
+                            {
+                                try { File.Replace(tmpBridge, bridgeMetaPath, null); } catch { File.Delete(bridgeMetaPath); File.Move(tmpBridge, bridgeMetaPath); }
+                            }
+                            else
+                            {
+                                File.Move(tmpBridge, bridgeMetaPath);
+                            }
                         }
                         catch { }
                     }
                     else
                     {
-                        try
+                        for (int waitAttempt = 0; waitAttempt < 6; waitAttempt++)
                         {
-                            if (File.Exists(bridgeMetaPath))
+                            try
                             {
-                                var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(bridgeMetaPath, Encoding.UTF8));
-                                if (parsed != null && parsed.ContainsKey("port") && parsed.ContainsKey("token"))
+                                if (File.Exists(bridgeMetaPath))
                                 {
-                                    cachePort = Convert.ToInt32(parsed["port"]);
-                                    sessionToken = Convert.ToString(parsed["token"]);
+                                    var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(bridgeMetaPath, Encoding.UTF8));
+                                    if (parsed != null && parsed.ContainsKey("port") && parsed.ContainsKey("token"))
+                                    {
+                                        int candidatePort = Convert.ToInt32(parsed["port"]);
+                                        string candidateToken = Convert.ToString(parsed["token"]);
+                                        if (DesktopCacheServer.ProbeHealth(candidatePort, candidateToken))
+                                        {
+                                            cachePort = candidatePort;
+                                            sessionToken = candidateToken;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
+                            catch { }
+                            Thread.Sleep(250);
                         }
-                        catch { }
                     }
 
                     string launchUrl = PortalConfig.PortalUrl;

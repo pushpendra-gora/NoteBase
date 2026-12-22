@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $iconPath = Join-Path $repoRoot 'src\app\favicon.ico'
+$manifestPath = Join-Path $PSScriptRoot 'app.manifest'
 $launcherSrc = Join-Path $PSScriptRoot 'NoteBaseLauncher.cs'
 $setupSrc = Join-Path $PSScriptRoot 'NoteBaseSetup.cs'
 $outDir = Join-Path $repoRoot 'desktop-installers'
@@ -34,6 +35,7 @@ foreach ($p in $portals) {
 
   & $csc /nologo /optimize+ /target:winexe /platform:anycpu /define:$($p.Define) `
     "/win32icon:$iconPath" `
+    "/win32manifest:$manifestPath" `
     "/r:System.Web.Extensions.dll" `
     "/r:System.Windows.Forms.dll" `
     "/out:$launcherOut" `
@@ -44,6 +46,7 @@ foreach ($p in $portals) {
 
   & $csc /nologo /optimize+ /target:winexe /platform:anycpu /define:$($p.Define) `
     "/win32icon:$iconPath" `
+    "/win32manifest:$manifestPath" `
     "/r:System.Core.dll" `
     "/r:Microsoft.CSharp.dll" `
     "/r:System.Drawing.dll" `

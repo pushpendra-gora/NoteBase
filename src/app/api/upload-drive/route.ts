@@ -13,6 +13,7 @@ import {
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
+  inspectFileSignatureAndContent,
   MAX_HTML_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
   validateFileMetadataOnly,
@@ -146,12 +147,14 @@ export async function POST(req: NextRequest) {
       const cleanMime = metaCheck.canonicalMime || 'application/pdf';
 
       // Ask Apps Script (server-to-server) for short-lived OAuth token + destination folder ID
+      const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
       const tokenRes = await fetch(targetScriptUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
           action: 'getTokenAndFolder',
           folderId: targetFolderId || '',
+          ...(scriptSecret ? { secret: scriptSecret } : {}),
         }),
         redirect: 'follow',
         signal: AbortSignal.timeout(12_000),
@@ -208,23 +211,27 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Derive browser Origin from verified forwarded/request origin so reverse proxies & tunnels keep Drive CORS working
+      // Derive browser Origin from verified forwarded/request origin only behind a trusted proxy
       const requestUrlOrigin = new URL(req.url).origin;
-      const forwardedProto = (req.headers.get('x-forwarded-proto') || '')
-        .split(',')[0]
-        .trim()
-        .replace(/[^a-zA-Z]/g, '');
-      const forwardedHost = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '')
-        .split(',')[0]
-        .trim();
+      const trustForwardedOrigin =
+        process.env.VERCEL === '1' || process.env.TRUST_PROXY_HEADERS === '1';
       let expectedOrigin = requestUrlOrigin;
-      if (forwardedHost && !/[\r\n\s/\\]/.test(forwardedHost)) {
-        const proto = forwardedProto === 'http' || forwardedProto === 'https'
-          ? forwardedProto
-          : requestUrlOrigin.startsWith('http://')
-            ? 'http'
-            : 'https';
-        expectedOrigin = `${proto}://${forwardedHost}`;
+      if (trustForwardedOrigin) {
+        const forwardedProto = (req.headers.get('x-forwarded-proto') || '')
+          .split(',')[0]
+          .trim()
+          .replace(/[^a-zA-Z]/g, '');
+        const forwardedHost = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '')
+          .split(',')[0]
+          .trim();
+        if (forwardedHost && !/[\r\n\s/\\]/.test(forwardedHost)) {
+          const proto = forwardedProto === 'http' || forwardedProto === 'https'
+            ? forwardedProto
+            : requestUrlOrigin.startsWith('http://')
+              ? 'http'
+              : 'https';
+          expectedOrigin = `${proto}://${forwardedHost}`;
+        }
       }
       const headerOrigin = (req.headers.get('origin') || '').trim();
       let reqOrigin = expectedOrigin;
@@ -412,12 +419,14 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
       const metaTokenRes = await fetch(targetScriptUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
         body: JSON.stringify({
           action: 'getTokenAndFolder',
           folderId: targetFolderId || '',
+          ...(scriptSecret ? { secret: scriptSecret } : {}),
         }),
         redirect: 'follow',
         signal: AbortSignal.timeout(12_000),
@@ -509,12 +518,49 @@ export async function POST(req: NextRequest) {
           );
         }
 
+        // Fetch ONLY the first 4 KB from Google Drive to verify magic bytes & content safety server-side
+        try {
+          const headRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
+            {
+              headers: {
+                Authorization: `Bearer ${metaTokenJson.accessToken}`,
+                Range: 'bytes=0-4095',
+              },
+              signal: AbortSignal.timeout(10_000),
+            }
+          );
+          if (headRes.ok || headRes.status === 206) {
+            const headBuf = await headRes.arrayBuffer();
+            const headBytes = new Uint8Array(headBuf.slice(0, 4096));
+            const sigCheck = inspectFileSignatureAndContent(
+              resolvedDriveName,
+              driveMeta?.mimeType || undefined,
+              headBytes,
+              driveSize
+            );
+            if (!sigCheck.valid) {
+              await deleteOrphanDriveFile();
+              return NextResponse.json(
+                {
+                  success: false,
+                  error: sigCheck.error || 'Uploaded file content failed security inspection and was removed.',
+                },
+                { status: 400 }
+              );
+            }
+          }
+        } catch {
+          // Allow finalize if Drive media range probe times out transiently after metadata passes
+        }
+
         const finRes = await fetch(targetScriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             action: 'finalizeFile',
             fileId: cleanFileId,
+            ...(scriptSecret ? { secret: scriptSecret } : {}),
           }),
           redirect: 'follow',
           signal: AbortSignal.timeout(12_000),

@@ -327,6 +327,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (typeof id === 'string' && id.trim() && !/^[a-zA-Z0-9._-]{1,120}$/.test(id.trim())) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid document ID format.' },
+        { status: 400 }
+      );
+    }
+
     const rawFileUrl = typeof file_url === 'string' ? file_url.trim() : '';
     const safeFileUrl = rawFileUrl ? normalizeTrustedDocumentUrl(rawFileUrl) : null;
     if (rawFileUrl && !safeFileUrl) {
@@ -609,7 +616,7 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     console.error('API /api/documents POST error:', err);
     return NextResponse.json(
-      { success: false, error: err?.message || 'Internal server error while saving document.' },
+      { success: false, error: 'Internal server error while saving document.' },
       { status: 500 }
     );
   }

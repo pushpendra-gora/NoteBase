@@ -361,15 +361,27 @@ public class NativePdfViewerView extends View {
 
                 int[] widths = new int[count];
                 int[] heights = new int[count];
+                int probeLimit = Math.min(count, 8);
+                int fallbackW = 595;
+                int fallbackH = 842;
                 for (int i = 0; i < count; i++) {
                     if (gen != documentGeneration || isViewDestroyed) {
                         closeQuietly(rendererLock, renderer, pfd);
                         return;
                     }
-                    PdfRenderer.Page page = renderer.openPage(i);
-                    widths[i] = Math.max(1, page.getWidth());
-                    heights[i] = Math.max(1, page.getHeight());
-                    page.close();
+                    if (i < probeLimit) {
+                        PdfRenderer.Page page = renderer.openPage(i);
+                        widths[i] = Math.max(1, page.getWidth());
+                        heights[i] = Math.max(1, page.getHeight());
+                        if (i == 0) {
+                            fallbackW = widths[0];
+                            fallbackH = heights[0];
+                        }
+                        page.close();
+                    } else {
+                        widths[i] = fallbackW;
+                        heights[i] = fallbackH;
+                    }
                 }
 
                 final ParcelFileDescriptor finalPfd = pfd;

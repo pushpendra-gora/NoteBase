@@ -211,6 +211,10 @@ export default function PdfPreviewModal({
     () => (isCsvDoc && textContent !== null ? parseCsvRows(textContent) : null),
     [isCsvDoc, textContent]
   );
+  const sanitizedHtml = useMemo(
+    () => (htmlContent !== null ? sanitizePreviewHtml(htmlContent) : ''),
+    [htmlContent]
+  );
 
   const rawSourceUrl = useMemo(() => (doc ? resolveRawPdfSourceUrl(doc) : ''), [doc]);
   const driveFileId = useMemo(
@@ -616,6 +620,7 @@ export default function PdfPreviewModal({
               diskCached.mimeType || 'image/png',
               doc.title
             );
+            if (cancelled) return;
             markDocAsCachedOffline(doc.id);
             const objUrl = URL.createObjectURL(diskCached.blob);
             activeObjectUrl = objUrl;
@@ -713,6 +718,7 @@ export default function PdfPreviewModal({
             const htmlText = await diskCached.blob.text().catch(() => '');
             if (htmlText && !cancelled) {
               const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, 'text/html', doc.title);
+              if (cancelled) return;
               markDocAsCachedOffline(doc.id);
               setIsHtmlOfflineCached(true);
               setHtmlContent(htmlText);
@@ -814,6 +820,7 @@ export default function PdfPreviewModal({
             if (decodedText !== null && !looksLikeHtmlInterstitial) {
               const expectedMime = isCsvDoc ? 'text/csv' : 'text/plain';
               const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, expectedMime, doc.title);
+              if (cancelled) return;
               markDocAsCachedOffline(doc.id);
               setIsHtmlOfflineCached(true);
               setTextContent(decodedText);
@@ -1014,6 +1021,7 @@ export default function PdfPreviewModal({
                   ? diskCached.blob
                   : new Blob([diskCached.blob], { type: 'application/pdf' });
               const saved = await saveOfflineFileBlob(doc.id, pdfBlob, 'application/pdf', doc.title);
+              if (cancelled) return;
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
               const objUrl = URL.createObjectURL(pdfBlob);
@@ -1604,6 +1612,8 @@ export default function PdfPreviewModal({
                         src={trustedFallbackEmbedUrl || undefined}
                         title={doc.title}
                         loading="eager"
+                        sandbox="allow-scripts allow-same-origin allow-popups"
+                        referrerPolicy="no-referrer"
                         onLoad={() => {
                           setIsIframeLoading(false);
                           onWebLoaded?.(doc.id, false);
@@ -1836,8 +1846,9 @@ export default function PdfPreviewModal({
                   {htmlContent !== null ? (
                     <iframe
                       title={doc.title}
-                      srcDoc={sanitizePreviewHtml(htmlContent)}
+                      srcDoc={sanitizedHtml}
                       sandbox=""
+                      referrerPolicy="no-referrer"
                       onLoad={() => {
                         setIsIframeLoading(false);
                         onWebLoadedRef.current?.(doc.id, isHtmlOfflineCached);
