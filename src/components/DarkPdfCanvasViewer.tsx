@@ -43,6 +43,7 @@ interface DarkPdfCanvasViewerProps {
   pdfBlob?: Blob | null;
   darkFilter?: string;
   darkMode?: boolean;
+  onRequestDarkMode?: (dark: boolean) => void;
   enableAnnotations?: boolean;
   enableTextSelection?: boolean;
   onReady?: () => void;
@@ -425,7 +426,7 @@ function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number): bool
 
 function buildEffectiveFilter(
   prefs: Required<PdfViewerCustomPrefs>,
-  defaultDarkMode: boolean,
+  activeDarkMode: boolean,
   defaultDarkFilter: string
 ): { filter: string; isDarkSurface: boolean; bgClass: string } {
   const b = prefs.brightness;
@@ -433,34 +434,58 @@ function buildEffectiveFilter(
   const adj = b !== 100 || c !== 100 ? `brightness(${b}%) contrast(${c}%)` : '';
 
   if (prefs.theme === 'white') {
-    return { filter: adj, isDarkSurface: false, bgClass: 'bg-slate-200/85' };
+    return activeDarkMode
+      ? {
+          filter: `invert(1) hue-rotate(180deg) ${adj}`.trim(),
+          isDarkSurface: true,
+          bgClass: 'bg-black',
+        }
+      : { filter: adj, isDarkSurface: false, bgClass: 'bg-slate-200/85' };
   }
   if (prefs.theme === 'sepia') {
-    return {
-      filter: `sepia(0.32) ${adj}`.trim(),
-      isDarkSurface: false,
-      bgClass: 'bg-[#e6dcc8]',
-    };
+    return activeDarkMode
+      ? {
+          filter: `invert(0.92) hue-rotate(180deg) sepia(0.28) ${adj}`.trim(),
+          isDarkSurface: true,
+          bgClass: 'bg-[#120f0b]',
+        }
+      : {
+          filter: `sepia(0.32) ${adj}`.trim(),
+          isDarkSurface: false,
+          bgClass: 'bg-[#e6dcc8]',
+        };
   }
   if (prefs.theme === 'slate') {
-    return {
-      filter: `invert(0.88) hue-rotate(180deg) ${adj}`.trim(),
-      isDarkSurface: true,
-      bgClass: 'bg-zinc-900',
-    };
+    return activeDarkMode
+      ? {
+          filter: `invert(0.88) hue-rotate(180deg) ${adj}`.trim(),
+          isDarkSurface: true,
+          bgClass: 'bg-zinc-900',
+        }
+      : {
+          filter: `brightness(${Math.round(b * 0.96)}%) contrast(${Math.round(c * 0.94)}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-slate-200',
+        };
   }
   if (prefs.theme === 'amoled') {
-    return {
-      filter: `invert(1) hue-rotate(180deg) ${adj}`.trim(),
-      isDarkSurface: true,
-      bgClass: 'bg-black',
-    };
+    return activeDarkMode
+      ? {
+          filter: `invert(1) hue-rotate(180deg) ${adj}`.trim(),
+          isDarkSurface: true,
+          bgClass: 'bg-black',
+        }
+      : {
+          filter: `brightness(${b}%) contrast(${Math.round(c * 1.12)}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-slate-100',
+        };
   }
-  const baseDark = defaultDarkMode ? defaultDarkFilter : '';
+  const baseDark = activeDarkMode ? defaultDarkFilter : '';
   return {
     filter: `${baseDark} ${adj}`.trim(),
-    isDarkSurface: defaultDarkMode,
-    bgClass: defaultDarkMode ? 'bg-black' : 'bg-slate-200/80',
+    isDarkSurface: activeDarkMode,
+    bgClass: activeDarkMode ? 'bg-black' : 'bg-slate-200/80',
   };
 }
 
@@ -476,6 +501,7 @@ export default function DarkPdfCanvasViewer({
   pdfBlob,
   darkFilter = '',
   darkMode = true,
+  onRequestDarkMode,
   enableAnnotations = false,
   enableTextSelection = false,
   onReady,
@@ -542,6 +568,8 @@ export default function DarkPdfCanvasViewer({
   onReadyRef.current = onReady;
   const onFallbackRef = useRef(onFallback);
   onFallbackRef.current = onFallback;
+  const onRequestDarkModeRef = useRef(onRequestDarkMode);
+  onRequestDarkModeRef.current = onRequestDarkMode;
 
   const visualTheme = useMemo(
     () => buildEffectiveFilter(customPrefs, darkMode, darkFilter),
@@ -643,6 +671,11 @@ export default function DarkPdfCanvasViewer({
       };
       customPrefsRef.current = mergedPrefs;
       setCustomPrefs(mergedPrefs);
+      if (mergedPrefs.theme === 'white') {
+        onRequestDarkModeRef.current?.(false);
+      } else if (mergedPrefs.theme === 'slate' || mergedPrefs.theme === 'amoled') {
+        onRequestDarkModeRef.current?.(true);
+      }
       const hasCustom =
         mergedPrefs.theme !== 'default' ||
         mergedPrefs.brightness !== 100 ||
@@ -1840,7 +1873,14 @@ export default function DarkPdfCanvasViewer({
                           <button
                             key={t.id}
                             type="button"
-                            onClick={() => updateCustomPrefs((p) => ({ ...p, theme: t.id }))}
+                            onClick={() => {
+                              updateCustomPrefs((p) => ({ ...p, theme: t.id }));
+                              if (t.id === 'white') {
+                                onRequestDarkModeRef.current?.(false);
+                              } else if (t.id === 'slate' || t.id === 'amoled') {
+                                onRequestDarkModeRef.current?.(true);
+                              }
+                            }}
                             className={`flex items-center gap-2 px-2 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
                               selected
                                 ? 'border-indigo-500 bg-indigo-600/15 text-indigo-400'

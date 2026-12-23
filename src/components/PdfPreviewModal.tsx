@@ -2193,6 +2193,7 @@ export default function PdfPreviewModal({
                         pdfBlob={offlinePdfBlob}
                         darkFilter={docEmbedDarkFilter || ''}
                         darkMode={docDarkActive}
+                        onRequestDarkMode={(nextDark) => setDocDarkOverride(nextDark)}
                         enableAnnotations={isDesktopApp}
                         enableTextSelection={isDesktopApp}
                         onReady={() => {
