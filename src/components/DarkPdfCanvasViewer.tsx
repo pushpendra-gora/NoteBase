@@ -1,33 +1,51 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Circle,
+  Copy,
+  Download,
   Eraser,
-  Hand,
   Highlighter,
   Loader2,
+  Minus,
+  MousePointer2,
   PenTool,
+  Redo2,
+  RotateCw,
   Save,
+  SlidersHorizontal,
+  Square,
   Trash2,
+  Type,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import {
-  loadLocalPdfAnnotations,
+  loadLocalPdfWorkspace,
+  PdfAnnotationToolType,
   PdfInkStroke,
-  saveLocalPdfAnnotations,
+  PdfReadingTheme,
+  PdfViewerCustomPrefs,
+  saveLocalPdfWorkspace,
 } from '@/lib/offlineCache';
 
 interface DarkPdfCanvasViewerProps {
   docId?: string;
+  docTitle?: string;
   blobUrl: string;
   pdfBlob?: Blob | null;
   darkFilter?: string;
   darkMode?: boolean;
   enableAnnotations?: boolean;
+  enableTextSelection?: boolean;
   onReady?: () => void;
   onFallback?: () => void;
 }
@@ -38,8 +56,24 @@ interface PageMeta {
   height: number;
 }
 
-type AnnotationTool = 'scroll' | 'highlighter' | 'pen' | 'eraser';
+type ViewerTool = 'scroll' | PdfAnnotationToolType | 'eraser';
+type ShapeKind = 'rect' | 'arrow' | 'line' | 'circle';
 type StrokeSize = 's' | 'm' | 'l';
+
+interface PendingTextEditor {
+  pageNumber: number;
+  xNorm: number;
+  yNorm: number;
+  editingStrokeId?: string;
+  value: string;
+}
+
+const DEFAULT_CUSTOM_PREFS: Required<PdfViewerCustomPrefs> = {
+  theme: 'default',
+  brightness: 100,
+  contrast: 100,
+  rotation: 0,
+};
 
 const HIGHLIGHTER_COLORS: Array<{ id: string; label: string; hex: string }> = [
   { id: '#facc15', label: 'Yellow Highlight', hex: '#facc15' },
@@ -51,12 +85,28 @@ const HIGHLIGHTER_COLORS: Array<{ id: string; label: string; hex: string }> = [
 
 const PEN_COLORS: Array<{ id: string; label: string; lightHex: string; darkHex: string }> = [
   { id: 'auto-ink', label: 'Auto Ink (Black/White)', lightHex: '#0f172a', darkHex: '#f8fafc' },
-  { id: '#ef4444', label: 'Red Brush', lightHex: '#ef4444', darkHex: '#f87171' },
-  { id: '#2563eb', label: 'Blue Brush', lightHex: '#2563eb', darkHex: '#60a5fa' },
-  { id: '#16a34a', label: 'Green Brush', lightHex: '#16a34a', darkHex: '#4ade80' },
-  { id: '#9333ea', label: 'Purple Brush', lightHex: '#9333ea', darkHex: '#c084fc' },
-  { id: '#ea580c', label: 'Orange Brush', lightHex: '#ea580c', darkHex: '#fb923c' },
-  { id: '#eab308', label: 'Yellow Brush', lightHex: '#ca8a04', darkHex: '#facc15' },
+  { id: '#ef4444', label: 'Red', lightHex: '#ef4444', darkHex: '#f87171' },
+  { id: '#2563eb', label: 'Blue', lightHex: '#2563eb', darkHex: '#60a5fa' },
+  { id: '#16a34a', label: 'Green', lightHex: '#16a34a', darkHex: '#4ade80' },
+  { id: '#9333ea', label: 'Purple', lightHex: '#9333ea', darkHex: '#c084fc' },
+  { id: '#ea580c', label: 'Orange', lightHex: '#ea580c', darkHex: '#fb923c' },
+  { id: '#eab308', label: 'Yellow', lightHex: '#ca8a04', darkHex: '#facc15' },
+  { id: '#0891b2', label: 'Cyan', lightHex: '#0891b2', darkHex: '#22d3ee' },
+];
+
+const SHAPE_OPTIONS: Array<{ id: ShapeKind; label: string }> = [
+  { id: 'rect', label: 'Rectangle Box' },
+  { id: 'arrow', label: 'Arrow Pointer' },
+  { id: 'line', label: 'Straight Line' },
+  { id: 'circle', label: 'Circle / Oval' },
+];
+
+const READING_THEME_OPTIONS: Array<{ id: PdfReadingTheme; label: string; swatchClass: string }> = [
+  { id: 'default', label: 'Default', swatchClass: 'bg-gradient-to-br from-white to-zinc-900' },
+  { id: 'white', label: 'Paper White', swatchClass: 'bg-white' },
+  { id: 'sepia', label: 'Warm Sepia', swatchClass: 'bg-[#f4ecd8]' },
+  { id: 'slate', label: 'Soft Slate', swatchClass: 'bg-zinc-800' },
+  { id: 'amoled', label: 'AMOLED Black', swatchClass: 'bg-black' },
 ];
 
 const HIGHLIGHTER_WIDTHS: Record<StrokeSize, number> = {
@@ -71,15 +121,162 @@ const PEN_WIDTHS: Record<StrokeSize, number> = {
   l: 0.0082,
 };
 
+const TEXT_FONT_NORMS: Record<StrokeSize, number> = {
+  s: 0.018,
+  m: 0.024,
+  l: 0.032,
+};
+
+function isShapeTool(tool: ViewerTool): tool is ShapeKind {
+  return tool === 'rect' || tool === 'arrow' || tool === 'line' || tool === 'circle';
+}
+
 function resolveStrokeColor(stroke: PdfInkStroke, darkMode: boolean): string {
   if (stroke.color === 'auto-ink') {
     return darkMode ? '#f8fafc' : '#0f172a';
   }
-  if (stroke.tool === 'pen') {
+  if (stroke.tool !== 'highlighter') {
     const matched = PEN_COLORS.find((c) => c.id === stroke.color);
     if (matched) return darkMode ? matched.darkHex : matched.lightHex;
   }
   return stroke.color;
+}
+
+function wrapCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const paragraphs = text.split('\n');
+  const lines: string[] = [];
+  for (const para of paragraphs) {
+    if (!para.trim()) {
+      lines.push('');
+      continue;
+    }
+    const words = para.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth || !current) {
+        current = candidate;
+      } else {
+        lines.push(current);
+        current = word;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines.slice(0, 12);
+}
+
+function drawTextNote(
+  ctx: CanvasRenderingContext2D,
+  stroke: PdfInkStroke,
+  canvasWidth: number,
+  canvasHeight: number,
+  darkMode: boolean
+) {
+  const pt = stroke.points[0];
+  const rawText = stroke.text?.trim();
+  if (!pt || !rawText) return;
+
+  const fontSize = Math.max(12, Math.round(Math.max(0.014, stroke.widthNorm) * canvasWidth));
+  const lineHeight = Math.round(fontSize * 1.32);
+  const padX = Math.max(8, Math.round(fontSize * 0.55));
+  const padY = Math.max(5, Math.round(fontSize * 0.35));
+  const anchorX = pt.x * canvasWidth;
+  const anchorY = pt.y * canvasHeight;
+  const maxTextW = Math.max(120, Math.min(canvasWidth * 0.48, canvasWidth - anchorX - padX * 2));
+
+  ctx.save();
+  ctx.globalAlpha = stroke.opacity;
+  ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+  ctx.textBaseline = 'top';
+
+  const lines = wrapCanvasText(ctx, rawText, maxTextW);
+  let measuredW = 40;
+  for (const line of lines) {
+    measuredW = Math.max(measuredW, ctx.measureText(line).width);
+  }
+  const boxW = Math.min(canvasWidth - 8, measuredW + padX * 2);
+  const boxH = lines.length * lineHeight + padY * 2;
+  const boxX = Math.max(4, Math.min(canvasWidth - boxW - 4, anchorX));
+  const boxY = Math.max(4, Math.min(canvasHeight - boxH - 4, anchorY));
+
+  const accent = resolveStrokeColor(stroke, darkMode);
+  ctx.fillStyle = darkMode ? 'rgba(9, 9, 11, 0.88)' : 'rgba(255, 255, 255, 0.94)';
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = Math.max(1.5, fontSize * 0.1);
+
+  const radius = Math.min(8, fontSize * 0.4);
+  ctx.beginPath();
+  ctx.moveTo(boxX + radius, boxY);
+  ctx.lineTo(boxX + boxW - radius, boxY);
+  ctx.quadraticCurveTo(boxX + boxW, boxY, boxX + boxW, boxY + radius);
+  ctx.lineTo(boxX + boxW, boxY + boxH - radius);
+  ctx.quadraticCurveTo(boxX + boxW, boxY + boxH, boxX + boxW - radius, boxY + boxH);
+  ctx.lineTo(boxX + radius, boxY + boxH);
+  ctx.quadraticCurveTo(boxX, boxY + boxH, boxX, boxY + boxH - radius);
+  ctx.lineTo(boxX, boxY + radius);
+  ctx.quadraticCurveTo(boxX, boxY, boxX + radius, boxY);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = accent;
+  lines.forEach((line, idx) => {
+    ctx.fillText(line, boxX + padX, boxY + padY + idx * lineHeight);
+  });
+  ctx.restore();
+}
+
+function drawShapeStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: PdfInkStroke,
+  canvasWidth: number,
+  canvasHeight: number
+) {
+  const pts = stroke.points;
+  if (pts.length < 2) return;
+  const start = pts[0];
+  const end = pts[pts.length - 1];
+  const x1 = start.x * canvasWidth;
+  const y1 = start.y * canvasHeight;
+  const x2 = end.x * canvasWidth;
+  const y2 = end.y * canvasHeight;
+
+  if (stroke.tool === 'rect') {
+    const rx = Math.min(x1, x2);
+    const ry = Math.min(y1, y2);
+    const rw = Math.abs(x2 - x1);
+    const rh = Math.abs(y2 - y1);
+    ctx.strokeRect(rx, ry, rw, rh);
+    return;
+  }
+
+  if (stroke.tool === 'circle') {
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    const rx = Math.max(2, Math.abs(x2 - x1) / 2);
+    const ry = Math.max(2, Math.abs(y2 - y1) / 2);
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    return;
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  if (stroke.tool === 'arrow') {
+    const angle = Math.atan2(y2 - y1, x2 - x1);
+    const headLen = Math.max(10, ctx.lineWidth * 3.8);
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+    ctx.stroke();
+  }
 }
 
 function drawSmoothStroke(
@@ -89,6 +286,11 @@ function drawSmoothStroke(
   canvasHeight: number,
   darkMode: boolean
 ) {
+  if (stroke.tool === 'text') {
+    drawTextNote(ctx, stroke, canvasWidth, canvasHeight, darkMode);
+    return;
+  }
+
   const pts = stroke.points;
   if (!pts || pts.length === 0) return;
 
@@ -107,6 +309,12 @@ function drawSmoothStroke(
     ctx.globalCompositeOperation = 'source-over';
   }
 
+  if (isShapeTool(stroke.tool)) {
+    drawShapeStroke(ctx, stroke, canvasWidth, canvasHeight);
+    ctx.restore();
+    return;
+  }
+
   if (pts.length === 1) {
     const px = pts[0].x * canvasWidth;
     const py = pts[0].y * canvasHeight;
@@ -122,12 +330,7 @@ function drawSmoothStroke(
   for (let i = 1; i < pts.length - 1; i++) {
     const midX = ((pts[i].x + pts[i + 1].x) / 2) * canvasWidth;
     const midY = ((pts[i].y + pts[i + 1].y) / 2) * canvasHeight;
-    ctx.quadraticCurveTo(
-      pts[i].x * canvasWidth,
-      pts[i].y * canvasHeight,
-      midX,
-      midY
-    );
+    ctx.quadraticCurveTo(pts[i].x * canvasWidth, pts[i].y * canvasHeight, midX, midY);
   }
   const last = pts[pts.length - 1];
   ctx.lineTo(last.x * canvasWidth, last.y * canvasHeight);
@@ -160,10 +363,51 @@ function pointToSegmentDistSq(
 }
 
 function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number): boolean {
-  const radius = Math.max(0.016, stroke.widthNorm * 0.72);
-  const radiusSq = radius * radius;
   const pts = stroke.points;
   if (pts.length === 0) return false;
+
+  if (stroke.tool === 'text') {
+    const p = pts[0];
+    const w = Math.min(0.45, Math.max(0.12, (stroke.text?.length || 4) * 0.014));
+    const h = Math.max(0.045, stroke.widthNorm * 2.4);
+    return xNorm >= p.x - 0.015 && xNorm <= p.x + w && yNorm >= p.y - 0.015 && yNorm <= p.y + h;
+  }
+
+  const radius = Math.max(0.016, stroke.widthNorm * 0.72);
+  const radiusSq = radius * radius;
+
+  if (stroke.tool === 'rect' && pts.length >= 2) {
+    const a = pts[0];
+    const b = pts[pts.length - 1];
+    const minX = Math.min(a.x, b.x);
+    const maxX = Math.max(a.x, b.x);
+    const minY = Math.min(a.y, b.y);
+    const maxY = Math.max(a.y, b.y);
+    return (
+      pointToSegmentDistSq(xNorm, yNorm, minX, minY, maxX, minY) <= radiusSq ||
+      pointToSegmentDistSq(xNorm, yNorm, maxX, minY, maxX, maxY) <= radiusSq ||
+      pointToSegmentDistSq(xNorm, yNorm, maxX, maxY, minX, maxY) <= radiusSq ||
+      pointToSegmentDistSq(xNorm, yNorm, minX, maxY, minX, minY) <= radiusSq
+    );
+  }
+
+  if (stroke.tool === 'circle' && pts.length >= 2) {
+    const a = pts[0];
+    const b = pts[pts.length - 1];
+    const cx = (a.x + b.x) / 2;
+    const cy = (a.y + b.y) / 2;
+    const rx = Math.max(0.01, Math.abs(b.x - a.x) / 2);
+    const ry = Math.max(0.01, Math.abs(b.y - a.y) / 2);
+    const normDist = Math.hypot((xNorm - cx) / rx, (yNorm - cy) / ry);
+    return Math.abs(normDist - 1) <= Math.max(0.18, radius / Math.min(rx, ry));
+  }
+
+  if ((stroke.tool === 'line' || stroke.tool === 'arrow') && pts.length >= 2) {
+    const a = pts[0];
+    const b = pts[pts.length - 1];
+    return pointToSegmentDistSq(xNorm, yNorm, a.x, a.y, b.x, b.y) <= radiusSq;
+  }
+
   if (pts.length === 1) {
     const dx = xNorm - pts[0].x;
     const dy = yNorm - pts[0].y;
@@ -171,14 +415,8 @@ function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number): bool
   }
   for (let i = 0; i < pts.length - 1; i++) {
     if (
-      pointToSegmentDistSq(
-        xNorm,
-        yNorm,
-        pts[i].x,
-        pts[i].y,
-        pts[i + 1].x,
-        pts[i + 1].y
-      ) <= radiusSq
+      pointToSegmentDistSq(xNorm, yNorm, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) <=
+      radiusSq
     ) {
       return true;
     }
@@ -186,28 +424,74 @@ function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number): bool
   return false;
 }
 
+function buildEffectiveFilter(
+  prefs: Required<PdfViewerCustomPrefs>,
+  defaultDarkMode: boolean,
+  defaultDarkFilter: string
+): { filter: string; isDarkSurface: boolean; bgClass: string } {
+  const b = prefs.brightness;
+  const c = prefs.contrast;
+  const adj = b !== 100 || c !== 100 ? `brightness(${b}%) contrast(${c}%)` : '';
+
+  if (prefs.theme === 'white') {
+    return { filter: adj, isDarkSurface: false, bgClass: 'bg-slate-200/85' };
+  }
+  if (prefs.theme === 'sepia') {
+    return {
+      filter: `sepia(0.32) ${adj}`.trim(),
+      isDarkSurface: false,
+      bgClass: 'bg-[#e6dcc8]',
+    };
+  }
+  if (prefs.theme === 'slate') {
+    return {
+      filter: `invert(0.88) hue-rotate(180deg) ${adj}`.trim(),
+      isDarkSurface: true,
+      bgClass: 'bg-zinc-900',
+    };
+  }
+  if (prefs.theme === 'amoled') {
+    return {
+      filter: `invert(1) hue-rotate(180deg) ${adj}`.trim(),
+      isDarkSurface: true,
+      bgClass: 'bg-black',
+    };
+  }
+  const baseDark = defaultDarkMode ? defaultDarkFilter : '';
+  return {
+    filter: `${baseDark} ${adj}`.trim(),
+    isDarkSurface: defaultDarkMode,
+    bgClass: defaultDarkMode ? 'bg-black' : 'bg-slate-200/80',
+  };
+}
+
 /**
  * Pure client-side PDF.js canvas renderer supporting crisp Dark Document Mode and,
- * on Windows desktop `.exe`, local offline Highlight / Multi-Color Brush / Eraser
- * ink annotations persisted strictly on the user's device per document ID.
+ * on Windows desktop `.exe`, selectable/copyable PDF text (`TextLayer`), Highlight,
+ * Brush, Shapes, Text Notes, Page Customization, Export Annotated PDF, and offline disk sync.
  */
 export default function DarkPdfCanvasViewer({
   docId,
+  docTitle,
   blobUrl,
   pdfBlob,
   darkFilter = '',
   darkMode = true,
   enableAnnotations = false,
+  enableTextSelection = false,
   onReady,
   onFallback,
 }: DarkPdfCanvasViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const pageWrapperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const canvasRefs = useRef<Map<number, HTMLCanvasElement>>(new Map());
+  const textLayerRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const textLayerTasksRef = useRef<Map<number, { cancel: () => void }>>(new Map());
   const annCanvasRefs = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const renderedPagesRef = useRef<Set<number>>(new Set());
-  const renderingPagesRef = useRef<Set<number>>(new Set());
   const renderTasksRef = useRef<Set<{ cancel: () => void }>>(new Set());
   const pdfDocRef = useRef<any>(null);
+  const pdfBytesRef = useRef<Uint8Array | null>(null);
   const lastContainerWidthRef = useRef<number>(0);
 
   const [pages, setPages] = useState<PageMeta[]>([]);
@@ -217,17 +501,33 @@ export default function DarkPdfCanvasViewer({
   const [isLoading, setIsLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
 
-  // Annotation state (active when enableAnnotations is true)
-  const [activeTool, setActiveTool] = useState<AnnotationTool>('scroll');
+  // Desktop `.exe` customization & annotation state
+  const [activeTool, setActiveTool] = useState<ViewerTool>('scroll');
+  const [activeShape, setActiveShape] = useState<ShapeKind>('rect');
+  const [showShapesMenu, setShowShapesMenu] = useState(false);
+  const [showCustomizeMenu, setShowCustomizeMenu] = useState(false);
   const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
   const [penColor, setPenColor] = useState<string>('#ef4444');
   const [strokeSize, setStrokeSize] = useState<StrokeSize>('m');
+  const [penOpacity, setPenOpacity] = useState<number>(1);
   const [strokes, setStrokes] = useState<PdfInkStroke[]>([]);
+  const [redoStack, setRedoStack] = useState<PdfInkStroke[]>([]);
+  const [customPrefs, setCustomPrefs] = useState<Required<PdfViewerCustomPrefs>>(DEFAULT_CUSTOM_PREFS);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageInput, setPageInput] = useState('1');
+  const [hasSelection, setHasSelection] = useState(false);
+  const [copiedFeedback, setCopiedFeedback] = useState<'none' | 'selection' | 'page'>('none');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [textEditor, setTextEditor] = useState<PendingTextEditor | null>(null);
 
   const strokesRef = useRef<PdfInkStroke[]>([]);
   strokesRef.current = strokes;
+  const redoStackRef = useRef<PdfInkStroke[]>([]);
+  redoStackRef.current = redoStack;
+  const customPrefsRef = useRef<Required<PdfViewerCustomPrefs>>(customPrefs);
+  customPrefsRef.current = customPrefs;
   const currentDocIdRef = useRef<string | undefined>(docId);
   currentDocIdRef.current = docId;
   const activeDraftRef = useRef<PdfInkStroke | null>(null);
@@ -237,14 +537,25 @@ export default function DarkPdfCanvasViewer({
   const savedRevisionRef = useRef<number>(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafDrawRef = useRef<number | null>(null);
+  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
   const onFallbackRef = useRef(onFallback);
   onFallbackRef.current = onFallback;
 
-  const persistStrokesNow = useCallback(
-    async (targetDocId: string | undefined, targetStrokes: PdfInkStroke[]) => {
+  const visualTheme = useMemo(
+    () => buildEffectiveFilter(customPrefs, darkMode, darkFilter),
+    [customPrefs, darkMode, darkFilter]
+  );
+  const effectiveDarkMode = visualTheme.isDarkSurface;
+
+  const persistWorkspaceNow = useCallback(
+    async (
+      targetDocId: string | undefined,
+      targetStrokes: PdfInkStroke[],
+      targetPrefs: Required<PdfViewerCustomPrefs>
+    ) => {
       if (!enableAnnotations || !targetDocId) return;
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
@@ -254,7 +565,7 @@ export default function DarkPdfCanvasViewer({
       if (currentDocIdRef.current === targetDocId) {
         setSaveState('saving');
       }
-      const ok = await saveLocalPdfAnnotations(targetDocId, targetStrokes);
+      const ok = await saveLocalPdfWorkspace(targetDocId, targetStrokes, targetPrefs);
       if (currentDocIdRef.current !== targetDocId) return;
       if (ok) {
         savedRevisionRef.current = Math.max(savedRevisionRef.current, revisionAtStart);
@@ -269,7 +580,7 @@ export default function DarkPdfCanvasViewer({
   );
 
   const scheduleAutoSave = useCallback(
-    (nextStrokes: PdfInkStroke[]) => {
+    (nextStrokes?: PdfInkStroke[], nextPrefs?: Required<PdfViewerCustomPrefs>) => {
       if (!enableAnnotations || !docId) return;
       strokeRevisionRef.current += 1;
       setSaveState('saving');
@@ -277,13 +588,27 @@ export default function DarkPdfCanvasViewer({
       const targetDocId = docId;
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null;
-        void persistStrokesNow(targetDocId, strokesRef.current.length === nextStrokes.length ? nextStrokes : strokesRef.current);
-      }, 450);
+        void persistWorkspaceNow(
+          targetDocId,
+          nextStrokes ?? strokesRef.current,
+          nextPrefs ?? customPrefsRef.current
+        );
+      }, 400);
     },
-    [docId, enableAnnotations, persistStrokesNow]
+    [docId, enableAnnotations, persistWorkspaceNow]
   );
 
-  // Load saved local annotations whenever docId changes
+  const updateCustomPrefs = useCallback(
+    (updater: (prev: Required<PdfViewerCustomPrefs>) => Required<PdfViewerCustomPrefs>) => {
+      const next = updater(customPrefsRef.current);
+      customPrefsRef.current = next;
+      setCustomPrefs(next);
+      scheduleAutoSave(strokesRef.current, next);
+    },
+    [scheduleAutoSave]
+  );
+
+  // Load saved local annotations & custom reading prefs whenever docId changes
   useEffect(() => {
     let cancelled = false;
     activeDraftRef.current = null;
@@ -292,7 +617,13 @@ export default function DarkPdfCanvasViewer({
     strokeRevisionRef.current = 0;
     savedRevisionRef.current = 0;
     setConfirmClearAll(false);
+    setShowShapesMenu(false);
+    setShowCustomizeMenu(false);
+    setTextEditor(null);
     setStrokes([]);
+    setRedoStack([]);
+    setCustomPrefs(DEFAULT_CUSTOM_PREFS);
+    customPrefsRef.current = DEFAULT_CUSTOM_PREFS;
     setSaveState('idle');
 
     if (!enableAnnotations || !docId) {
@@ -300,12 +631,25 @@ export default function DarkPdfCanvasViewer({
     }
 
     const targetDocId = docId;
-    void loadLocalPdfAnnotations(targetDocId).then((loaded) => {
+    void loadLocalPdfWorkspace(targetDocId).then((loaded) => {
       if (cancelled || currentDocIdRef.current !== targetDocId) return;
       if (strokeRevisionRef.current > 0) return;
-      strokesRef.current = loaded;
-      setStrokes(loaded);
-      setSaveState(loaded.length > 0 ? 'saved' : 'idle');
+      strokesRef.current = loaded.strokes;
+      setStrokes(loaded.strokes);
+      const mergedPrefs: Required<PdfViewerCustomPrefs> = {
+        theme: loaded.prefs?.theme ?? 'default',
+        brightness: loaded.prefs?.brightness ?? 100,
+        contrast: loaded.prefs?.contrast ?? 100,
+        rotation: loaded.prefs?.rotation ?? 0,
+      };
+      customPrefsRef.current = mergedPrefs;
+      setCustomPrefs(mergedPrefs);
+      const hasCustom =
+        mergedPrefs.theme !== 'default' ||
+        mergedPrefs.brightness !== 100 ||
+        mergedPrefs.contrast !== 100 ||
+        mergedPrefs.rotation !== 0;
+      setSaveState(loaded.strokes.length > 0 || hasCustom ? 'saved' : 'idle');
     });
 
     return () => {
@@ -319,10 +663,27 @@ export default function DarkPdfCanvasViewer({
         saveTimerRef.current = null;
       }
       if (strokeRevisionRef.current > savedRevisionRef.current) {
-        void saveLocalPdfAnnotations(targetDocId, strokesRef.current);
+        void saveLocalPdfWorkspace(targetDocId, strokesRef.current, customPrefsRef.current);
       }
     };
   }, [docId, enableAnnotations]);
+
+  // Track live text selection inside PDF viewer (for `.exe` Copy toolbar button)
+  useEffect(() => {
+    if (!enableTextSelection || typeof document === 'undefined') {
+      setHasSelection(false);
+      return;
+    }
+    const updateSel = () => {
+      const sel = window.getSelection();
+      const text = sel?.toString()?.trim() || '';
+      const anchor = sel?.anchorNode;
+      const insideViewer = Boolean(anchor && containerRef.current?.contains(anchor));
+      setHasSelection(Boolean(text && insideViewer));
+    };
+    document.addEventListener('selectionchange', updateSel);
+    return () => document.removeEventListener('selectionchange', updateSel);
+  }, [enableTextSelection]);
 
   // Paint annotation canvas for a single page
   const paintPageAnnotations = useCallback(
@@ -345,26 +706,40 @@ export default function DarkPdfCanvasViewer({
 
       const pageStrokes = strokesRef.current.filter((s) => s.pageNumber === pageNumber);
       for (const s of pageStrokes) {
-        drawSmoothStroke(ctx, s, annCanvas.width, annCanvas.height, darkMode);
+        drawSmoothStroke(ctx, s, annCanvas.width, annCanvas.height, effectiveDarkMode);
       }
       const draft = activeDraftRef.current;
       if (draft && draft.pageNumber === pageNumber) {
-        drawSmoothStroke(ctx, draft, annCanvas.width, annCanvas.height, darkMode);
+        drawSmoothStroke(ctx, draft, annCanvas.width, annCanvas.height, effectiveDarkMode);
       }
     },
-    [darkMode]
+    [effectiveDarkMode]
   );
 
   const paintPageAnnotationsRef = useRef(paintPageAnnotations);
   paintPageAnnotationsRef.current = paintPageAnnotations;
 
-  // Repaint all visible annotation canvases when strokes, darkMode, zoom, or pages change
+  // Repaint all visible annotation canvases when strokes, dark mode, theme, zoom, or rotation change
   useEffect(() => {
     if (!enableAnnotations && strokes.length === 0) return;
     for (const p of pages) {
       paintPageAnnotations(p.pageNumber);
     }
-  }, [pages, strokes, darkMode, zoomPercent, resizeTick, enableAnnotations, paintPageAnnotations]);
+  }, [
+    pages,
+    strokes,
+    effectiveDarkMode,
+    zoomPercent,
+    resizeTick,
+    customPrefs.rotation,
+    enableAnnotations,
+    paintPageAnnotations,
+  ]);
+
+  // Clear cached pages whenever rotation changes so PDF.js re-renders at the rotated angle
+  useEffect(() => {
+    renderedPagesRef.current.clear();
+  }, [customPrefs.rotation]);
 
   // Intercept laptop trackpad pinch (Ctrl+Wheel) & Ctrl+/-/0 so ONLY PDF pages zoom while header & toolbar stay fixed
   useEffect(() => {
@@ -399,29 +774,56 @@ export default function DarkPdfCanvasViewer({
     };
   }, []);
 
-  // Ctrl+Z Undo shortcut when annotation toolbar is active
+  const handleUndo = useCallback(() => {
+    if (strokesRef.current.length === 0) return;
+    const removed = strokesRef.current[strokesRef.current.length - 1];
+    const next = strokesRef.current.slice(0, -1);
+    strokesRef.current = next;
+    setStrokes(next);
+    const nextRedo = [...redoStackRef.current.slice(-39), removed];
+    redoStackRef.current = nextRedo;
+    setRedoStack(nextRedo);
+    scheduleAutoSave(next);
+  }, [scheduleAutoSave]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    const restored = redoStackRef.current[redoStackRef.current.length - 1];
+    const nextRedo = redoStackRef.current.slice(0, -1);
+    redoStackRef.current = nextRedo;
+    setRedoStack(nextRedo);
+    const next = [...strokesRef.current, restored];
+    strokesRef.current = next;
+    setStrokes(next);
+    scheduleAutoSave(next);
+  }, [scheduleAutoSave]);
+
+  // Ctrl+Z Undo and Ctrl+Y / Ctrl+Shift+Z Redo shortcuts
   useEffect(() => {
     if (!enableAnnotations) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
-        if (strokesRef.current.length === 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        const next = strokesRef.current.slice(0, -1);
-        strokesRef.current = next;
-        setStrokes(next);
-        scheduleAutoSave(next);
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [enableAnnotations, scheduleAutoSave]);
+  }, [enableAnnotations, handleUndo, handleRedo]);
 
   // Load PDF document via PDF.js
   useEffect(() => {
     let cancelled = false;
     renderedPagesRef.current.clear();
-    renderingPagesRef.current.clear();
     setPages([]);
+    setCurrentPage(1);
+    setPageInput('1');
     setIsLoading(true);
     setLoadFailed(false);
 
@@ -443,7 +845,9 @@ export default function DarkPdfCanvasViewer({
         }
         if (cancelled) return;
 
-        const activeLoadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
+        const rawBytes = new Uint8Array(buffer);
+        pdfBytesRef.current = rawBytes.slice(0);
+        const activeLoadingTask = pdfjs.getDocument({ data: rawBytes });
         loadingTask = activeLoadingTask;
         const pdfDoc = await activeLoadingTask.promise;
         if (cancelled) {
@@ -468,7 +872,11 @@ export default function DarkPdfCanvasViewer({
           } else if (i <= probeLimit) {
             const p = await pdfDoc.getPage(i);
             const vp = p.getViewport({ scale: 1 });
-            metas.push({ pageNumber: i, width: vp.width || fallbackW, height: vp.height || fallbackH });
+            metas.push({
+              pageNumber: i,
+              width: vp.width || fallbackW,
+              height: vp.height || fallbackH,
+            });
           } else {
             metas.push({ pageNumber: i, width: fallbackW, height: fallbackH });
           }
@@ -498,8 +906,15 @@ export default function DarkPdfCanvasViewer({
         } catch {}
       });
       renderTasksRef.current.clear();
+      textLayerTasksRef.current.forEach((tl) => {
+        try {
+          tl.cancel();
+        } catch {}
+      });
+      textLayerTasksRef.current.clear();
       const loadedDoc = pdfDocRef.current;
       pdfDocRef.current = null;
+      pdfBytesRef.current = null;
       if (loadedDoc && typeof loadedDoc.destroy === 'function') {
         void loadedDoc.destroy().catch(() => {});
       }
@@ -547,6 +962,7 @@ export default function DarkPdfCanvasViewer({
 
     let cancelled = false;
     const epochInFlight = new Set<number>();
+    const activeRotation = customPrefs.rotation || 0;
 
     const renderPageNumber = async (pageNum: number) => {
       if (
@@ -561,14 +977,14 @@ export default function DarkPdfCanvasViewer({
       epochInFlight.add(pageNum);
 
       let renderTask: { promise: Promise<void>; cancel: () => void } | null = null;
-      let pageObj: { cleanup?: () => void } | null = null;
+      let pageObj: any = null;
       try {
         const page = await pdfDoc.getPage(pageNum);
         pageObj = page;
         if (cancelled) return;
         const baseWidth = Math.max(280, Math.min(820, (container.clientWidth || 780) - 24));
         const zoomedWidth = Math.max(240, baseWidth * (zoomPercent / 100));
-        const baseVp = page.getViewport({ scale: 1 });
+        const baseVp = page.getViewport({ scale: 1, rotation: activeRotation });
         const realW = baseVp.width || 595;
         const realH = baseVp.height || 842;
         const existingMeta = pages[pageNum - 1];
@@ -585,7 +1001,7 @@ export default function DarkPdfCanvasViewer({
         }
         const cssScale = zoomedWidth / realW;
         const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
-        const renderVp = page.getViewport({ scale: cssScale * dpr });
+        const renderVp = page.getViewport({ scale: cssScale * dpr, rotation: activeRotation });
 
         canvas.width = Math.max(1, Math.floor(renderVp.width));
         canvas.height = Math.max(1, Math.floor(renderVp.height));
@@ -599,6 +1015,45 @@ export default function DarkPdfCanvasViewer({
         renderTask = task;
         renderTasksRef.current.add(task);
         await task.promise;
+
+        // Render selectable PDF.js TextLayer ONLY when enabled (desktop `.exe`)
+        const textLayerDiv = textLayerRefs.current.get(pageNum);
+        if (!cancelled && enableTextSelection && textLayerDiv) {
+          try {
+            const prevTl = textLayerTasksRef.current.get(pageNum);
+            if (prevTl) {
+              try {
+                prevTl.cancel();
+              } catch {}
+              textLayerTasksRef.current.delete(pageNum);
+            }
+            const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+            if (cancelled) return;
+            const textContent = await page.getTextContent();
+            if (cancelled) return;
+            textLayerDiv.innerHTML = '';
+            textLayerDiv.style.setProperty('--scale-factor', String(cssScale));
+            textLayerDiv.style.setProperty('--total-scale-factor', String(cssScale));
+            const textVp = page.getViewport({ scale: cssScale, rotation: activeRotation });
+            if (typeof pdfjs.TextLayer === 'function') {
+              const tl = new pdfjs.TextLayer({
+                textContentSource: textContent,
+                container: textLayerDiv,
+                viewport: textVp,
+              });
+              textLayerTasksRef.current.set(pageNum, tl);
+              await tl.render();
+              if (!cancelled && !textLayerDiv.querySelector('.endOfContent')) {
+                const eoc = document.createElement('div');
+                eoc.className = 'endOfContent';
+                textLayerDiv.appendChild(eoc);
+              }
+            }
+          } catch {
+            // Keep visual PDF rendering intact even on image-only / non-text PDFs
+          }
+        }
+
         if (!cancelled) {
           renderedPagesRef.current.add(pageNum);
           paintPageAnnotationsRef.current(pageNum);
@@ -638,14 +1093,22 @@ export default function DarkPdfCanvasViewer({
 
     const observer = new IntersectionObserver(
       (entries) => {
+        let topVisiblePage: number | null = null;
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           const pAttr = entry.target.getAttribute('data-page-number');
           const pNum = pAttr ? Number(pAttr) : 0;
           if (pNum > 0) {
+            if (topVisiblePage === null || pNum < topVisiblePage) {
+              topVisiblePage = pNum;
+            }
             void renderPageNumber(pNum);
             if (pNum + 1 <= pages.length) void renderPageNumber(pNum + 1);
           }
+        }
+        if (topVisiblePage !== null) {
+          setCurrentPage(topVisiblePage);
+          setPageInput(String(topVisiblePage));
         }
       },
       { root: container, rootMargin: '500px 0px' }
@@ -665,9 +1128,171 @@ export default function DarkPdfCanvasViewer({
       renderTasksRef.current.clear();
       observer.disconnect();
     };
-  }, [pages, resizeTick, zoomPercent]);
+  }, [pages, resizeTick, zoomPercent, customPrefs.rotation, enableTextSelection]);
 
-  // Pointer handlers for Highlight / Brush / Eraser on a specific page
+  const jumpToPage = useCallback(
+    (targetPage: number) => {
+      if (pages.length === 0) return;
+      const clamped = Math.max(1, Math.min(pages.length, Math.round(targetPage)));
+      setCurrentPage(clamped);
+      setPageInput(String(clamped));
+      const wrapper = pageWrapperRefs.current.get(clamped);
+      if (wrapper) {
+        wrapper.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    },
+    [pages.length]
+  );
+
+  const triggerCopyText = useCallback(async () => {
+    const triggerFeedback = (kind: 'selection' | 'page') => {
+      setCopiedFeedback(kind);
+      if (copyFeedbackTimerRef.current) clearTimeout(copyFeedbackTimerRef.current);
+      copyFeedbackTimerRef.current = setTimeout(() => setCopiedFeedback('none'), 2200);
+    };
+
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+    const selectedText = sel?.toString()?.trim() || '';
+    const anchor = sel?.anchorNode;
+    const insideViewer = Boolean(anchor && containerRef.current?.contains(anchor));
+
+    if (selectedText && insideViewer) {
+      try {
+        await navigator.clipboard.writeText(selectedText);
+        triggerFeedback('selection');
+        return;
+      } catch {}
+    }
+
+    const pdfDoc = pdfDocRef.current;
+    if (!pdfDoc) return;
+    try {
+      const page = await pdfDoc.getPage(currentPage);
+      const tc = await page.getTextContent();
+      const lines: string[] = [];
+      let buf = '';
+      for (const item of tc.items as Array<{ str?: string; hasEOL?: boolean }>) {
+        if (typeof item?.str === 'string') {
+          buf += item.str;
+          if (item.hasEOL) {
+            lines.push(buf.trimEnd());
+            buf = '';
+          } else if (!buf.endsWith(' ')) {
+            buf += ' ';
+          }
+        }
+      }
+      if (buf.trim()) lines.push(buf.trim());
+      const pageText = lines.join('\n').trim();
+      if (pageText) {
+        await navigator.clipboard.writeText(pageText);
+        triggerFeedback('page');
+      }
+    } catch {}
+  }, [currentPage]);
+
+  const exportAnnotatedPdf = useCallback(async () => {
+    const rawBytes = pdfBytesRef.current;
+    if (!rawBytes || rawBytes.length === 0 || isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const { PDFDocument, degrees } = await import('pdf-lib');
+      const outDoc = await PDFDocument.load(rawBytes.slice(0));
+      const docPages = outDoc.getPages();
+      const extraRot = customPrefsRef.current.rotation || 0;
+
+      for (let i = 0; i < docPages.length; i++) {
+        const pageNum = i + 1;
+        const pdfPage = docPages[i];
+        const origAngle = pdfPage.getRotation().angle || 0;
+        if (extraRot !== 0) {
+          pdfPage.setRotation(degrees((origAngle + extraRot) % 360));
+        }
+
+        const pageStrokes = strokesRef.current.filter((s) => s.pageNumber === pageNum);
+        if (pageStrokes.length === 0) continue;
+
+        const { width, height } = pdfPage.getSize();
+        const isQuarterTurn = extraRot % 180 !== 0;
+        const visualW = isQuarterTurn ? height : width;
+        const visualH = isQuarterTurn ? width : height;
+        const scaleFactor = Math.max(1.5, Math.min(2.5, 1400 / Math.max(1, visualW)));
+
+        const offCanvas = document.createElement('canvas');
+        offCanvas.width = Math.max(1, Math.round(visualW * scaleFactor));
+        offCanvas.height = Math.max(1, Math.round(visualH * scaleFactor));
+        const ctx = offCanvas.getContext('2d');
+        if (!ctx) continue;
+
+        for (const s of pageStrokes) {
+          drawSmoothStroke(ctx, s, offCanvas.width, offCanvas.height, effectiveDarkMode);
+        }
+
+        const pngDataUrl = offCanvas.toDataURL('image/png');
+        const pngRes = await fetch(pngDataUrl);
+        const pngBytes = new Uint8Array(await pngRes.arrayBuffer());
+        const embeddedPng = await outDoc.embedPng(pngBytes);
+
+        if (extraRot === 90) {
+          pdfPage.drawImage(embeddedPng, {
+            x: width,
+            y: 0,
+            width: height,
+            height: width,
+            rotate: degrees(90),
+          });
+        } else if (extraRot === 180) {
+          pdfPage.drawImage(embeddedPng, {
+            x: width,
+            y: height,
+            width,
+            height,
+            rotate: degrees(180),
+          });
+        } else if (extraRot === 270) {
+          pdfPage.drawImage(embeddedPng, {
+            x: 0,
+            y: height,
+            width: height,
+            height: width,
+            rotate: degrees(270),
+          });
+        } else {
+          pdfPage.drawImage(embeddedPng, {
+            x: 0,
+            y: 0,
+            width,
+            height,
+          });
+        }
+      }
+
+      const savedBytes = await outDoc.save();
+      const pdfOutArrayBuffer = savedBytes.buffer.slice(
+        savedBytes.byteOffset,
+        savedBytes.byteOffset + savedBytes.byteLength
+      ) as ArrayBuffer;
+      const outBlob = new Blob([pdfOutArrayBuffer], { type: 'application/pdf' });
+      const dlUrl = URL.createObjectURL(outBlob);
+      const a = document.createElement('a');
+      const safeName = (docTitle || 'NoteBase-Document')
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .trim()
+        .slice(0, 80);
+      a.href = dlUrl;
+      a.download = `${safeName || 'NoteBase-Document'}-annotated.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(dlUrl), 1500);
+    } catch {
+      // Ignore export error safely without crashing reader
+    } finally {
+      setIsExportingPdf(false);
+    }
+  }, [docTitle, effectiveDarkMode, isExportingPdf]);
+
+  // Pointer handlers for Highlight / Brush / Shapes / Text Note / Eraser on a specific page
   const getNormalizedPoint = (
     canvas: HTMLCanvasElement,
     clientX: number,
@@ -690,9 +1315,48 @@ export default function DarkPdfCanvasViewer({
     if (filtered.length !== current.length) {
       strokesRef.current = filtered;
       setStrokes(filtered);
+      redoStackRef.current = [];
+      setRedoStack([]);
       paintPageAnnotations(pageNumber);
       scheduleAutoSave(filtered);
     }
+  };
+
+  const commitTextNote = () => {
+    if (!textEditor) return;
+    const trimmed = textEditor.value.trim();
+    if (!trimmed) {
+      setTextEditor(null);
+      return;
+    }
+
+    let nextStrokes: PdfInkStroke[];
+    if (textEditor.editingStrokeId) {
+      nextStrokes = strokesRef.current.map((s) =>
+        s.id === textEditor.editingStrokeId ? { ...s, text: trimmed, color: penColor } : s
+      );
+    } else {
+      const noteStroke: PdfInkStroke = {
+        id: `txt_${textEditor.pageNumber}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        pageNumber: textEditor.pageNumber,
+        tool: 'text',
+        color: penColor,
+        widthNorm: TEXT_FONT_NORMS[strokeSize],
+        opacity: 1,
+        points: [{ x: textEditor.xNorm, y: textEditor.yNorm }],
+        text: trimmed,
+        createdAt: Date.now(),
+      };
+      nextStrokes = [...strokesRef.current, noteStroke];
+    }
+
+    strokesRef.current = nextStrokes;
+    setStrokes(nextStrokes);
+    redoStackRef.current = [];
+    setRedoStack([]);
+    paintPageAnnotations(textEditor.pageNumber);
+    scheduleAutoSave(nextStrokes);
+    setTextEditor(null);
   };
 
   const handleAnnotationPointerDown = (
@@ -702,13 +1366,37 @@ export default function DarkPdfCanvasViewer({
     if (!enableAnnotations || activeTool === 'scroll') return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (activePointerIdRef.current !== null) return;
+
     const canvas = e.currentTarget;
+    const pt = getNormalizedPoint(canvas, e.clientX, e.clientY);
+
+    if (activeTool === 'text') {
+      const existingNote = [...strokesRef.current]
+        .reverse()
+        .find((s) => s.pageNumber === pageNumber && s.tool === 'text' && strokeHitTest(s, pt.x, pt.y));
+      if (existingNote) {
+        setTextEditor({
+          pageNumber,
+          xNorm: existingNote.points[0]?.x ?? pt.x,
+          yNorm: existingNote.points[0]?.y ?? pt.y,
+          editingStrokeId: existingNote.id,
+          value: existingNote.text || '',
+        });
+      } else {
+        setTextEditor({
+          pageNumber,
+          xNorm: Math.min(0.75, pt.x),
+          yNorm: Math.min(0.88, pt.y),
+          value: '',
+        });
+      }
+      return;
+    }
+
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {}
     activePointerIdRef.current = e.pointerId;
-
-    const pt = getNormalizedPoint(canvas, e.clientX, e.clientY);
 
     if (activeTool === 'eraser') {
       isErasingRef.current = true;
@@ -717,14 +1405,15 @@ export default function DarkPdfCanvasViewer({
     }
 
     const isHighlighter = activeTool === 'highlighter';
+    const shapeMode = isShapeTool(activeTool);
     activeDraftRef.current = {
       id: `st_${pageNumber}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       pageNumber,
-      tool: isHighlighter ? 'highlighter' : 'pen',
+      tool: isHighlighter ? 'highlighter' : shapeMode ? activeTool : 'pen',
       color: isHighlighter ? highlighterColor : penColor,
       widthNorm: isHighlighter ? HIGHLIGHTER_WIDTHS[strokeSize] : PEN_WIDTHS[strokeSize],
-      opacity: isHighlighter ? 0.38 : 1,
-      points: [pt],
+      opacity: isHighlighter ? 0.38 : penOpacity,
+      points: shapeMode ? [pt, pt] : [pt],
       createdAt: Date.now(),
     };
     paintPageAnnotations(pageNumber);
@@ -746,13 +1435,17 @@ export default function DarkPdfCanvasViewer({
     const draft = activeDraftRef.current;
     if (!draft || draft.pageNumber !== pageNumber) return;
 
-    const lastPt = draft.points[draft.points.length - 1];
-    if (lastPt) {
-      const dx = pt.x - lastPt.x;
-      const dy = pt.y - lastPt.y;
-      if (dx * dx + dy * dy < 0.000004) return;
+    if (isShapeTool(draft.tool)) {
+      draft.points = [draft.points[0], pt];
+    } else {
+      const lastPt = draft.points[draft.points.length - 1];
+      if (lastPt) {
+        const dx = pt.x - lastPt.x;
+        const dy = pt.y - lastPt.y;
+        if (dx * dx + dy * dy < 0.000004) return;
+      }
+      draft.points.push(pt);
     }
-    draft.points.push(pt);
 
     if (rafDrawRef.current !== null) {
       cancelAnimationFrame(rafDrawRef.current);
@@ -778,9 +1471,20 @@ export default function DarkPdfCanvasViewer({
     if (!draft || draft.pageNumber !== pageNumber) return;
     activeDraftRef.current = null;
 
+    if (isShapeTool(draft.tool) && draft.points.length >= 2) {
+      const a = draft.points[0];
+      const b = draft.points[1];
+      if (Math.hypot(b.x - a.x, b.y - a.y) < 0.008) {
+        paintPageAnnotations(pageNumber);
+        return;
+      }
+    }
+
     const nextStrokes = [...strokesRef.current, draft];
     strokesRef.current = nextStrokes;
     setStrokes(nextStrokes);
+    redoStackRef.current = [];
+    setRedoStack([]);
     paintPageAnnotations(pageNumber);
     scheduleAutoSave(nextStrokes);
   };
@@ -805,7 +1509,7 @@ export default function DarkPdfCanvasViewer({
     return (
       <div
         className={`flex-1 w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-2 ${
-          darkMode ? 'bg-black text-zinc-300' : 'bg-slate-100 text-slate-600'
+          effectiveDarkMode ? 'bg-black text-zinc-300' : 'bg-slate-100 text-slate-600'
         }`}
       >
         <AlertCircle className="w-6 h-6 text-amber-400" />
@@ -814,53 +1518,58 @@ export default function DarkPdfCanvasViewer({
     );
   }
 
+  const showBrushColors = activeTool === 'pen' || isShapeTool(activeTool) || activeTool === 'text';
+  const currentPageStrokeCount = strokes.filter((s) => s.pageNumber === currentPage).length;
+
   return (
-    <div
-      className={`flex-1 w-full h-full flex flex-col overflow-hidden ${
-        darkMode ? 'bg-black' : 'bg-slate-200/80'
-      }`}
-    >
+    <div className={`flex-1 w-full h-full flex flex-col overflow-hidden ${visualTheme.bgClass}`}>
       {enableAnnotations && (
         <div
           style={{ touchAction: 'pan-x pan-y' }}
-          className={`shrink-0 px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 select-none z-20 ${
-            darkMode
+          className={`relative shrink-0 px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 select-none z-20 ${
+            effectiveDarkMode
               ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
               : 'bg-white/95 border-slate-200 text-slate-800'
           }`}
         >
-          {/* Left: Mode tools (Scroll, Highlight, Brush, Eraser) */}
+          {/* Left: Select/Scroll, Highlight, Brush, Shapes, Text Note, Eraser, Colors, Customize */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div
               className={`inline-flex items-center rounded-xl p-0.5 ${
-                darkMode ? 'bg-zinc-900 border border-zinc-800' : 'bg-slate-100 border border-slate-200'
+                effectiveDarkMode ? 'bg-zinc-900 border border-zinc-800' : 'bg-slate-100 border border-slate-200'
               }`}
             >
               <button
                 type="button"
-                onClick={() => setActiveTool('scroll')}
+                onClick={() => {
+                  setActiveTool('scroll');
+                  setShowShapesMenu(false);
+                }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   activeTool === 'scroll'
-                    ? darkMode
+                    ? effectiveDarkMode
                       ? 'bg-zinc-800 text-white'
                       : 'bg-white text-slate-900 shadow-sm'
-                    : darkMode
+                    : effectiveDarkMode
                     ? 'text-zinc-400 hover:text-white'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
-                title="Scroll / Read Mode"
+                title="Select & Copy PDF Text / Scroll"
               >
-                <Hand className="w-3.5 h-3.5" />
-                <span>Scroll</span>
+                <MousePointer2 className="w-3.5 h-3.5" />
+                <span>{enableTextSelection ? 'Select' : 'Scroll'}</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setActiveTool('highlighter')}
+                onClick={() => {
+                  setActiveTool('highlighter');
+                  setShowShapesMenu(false);
+                }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   activeTool === 'highlighter'
                     ? 'bg-amber-400 text-slate-950 shadow-sm'
-                    : darkMode
+                    : effectiveDarkMode
                     ? 'text-zinc-300 hover:text-white'
                     : 'text-slate-700 hover:text-slate-900'
                 }`}
@@ -872,11 +1581,14 @@ export default function DarkPdfCanvasViewer({
 
               <button
                 type="button"
-                onClick={() => setActiveTool('pen')}
+                onClick={() => {
+                  setActiveTool('pen');
+                  setShowShapesMenu(false);
+                }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   activeTool === 'pen'
                     ? 'bg-indigo-600 text-white shadow-sm'
-                    : darkMode
+                    : effectiveDarkMode
                     ? 'text-zinc-300 hover:text-white'
                     : 'text-slate-700 hover:text-slate-900'
                 }`}
@@ -886,28 +1598,123 @@ export default function DarkPdfCanvasViewer({
                 <span>Brush</span>
               </button>
 
+              {/* Shapes Menu Trigger */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isShapeTool(activeTool)) {
+                      setActiveTool(activeShape);
+                      setShowShapesMenu(true);
+                    } else {
+                      setShowShapesMenu((v) => !v);
+                    }
+                    setShowCustomizeMenu(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    isShapeTool(activeTool)
+                      ? 'bg-cyan-600 text-white shadow-sm'
+                      : effectiveDarkMode
+                      ? 'text-zinc-300 hover:text-white'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }`}
+                  title="Draw Shapes (Box, Arrow, Line, Circle)"
+                >
+                  {activeShape === 'arrow' ? (
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  ) : activeShape === 'line' ? (
+                    <Minus className="w-3.5 h-3.5" />
+                  ) : activeShape === 'circle' ? (
+                    <Circle className="w-3.5 h-3.5" />
+                  ) : (
+                    <Square className="w-3.5 h-3.5" />
+                  )}
+                  <span>Shapes</span>
+                </button>
+
+                {showShapesMenu && (
+                  <div
+                    className={`absolute left-0 top-full mt-1.5 w-44 rounded-xl border p-1.5 shadow-xl z-40 ${
+                      effectiveDarkMode
+                        ? 'bg-zinc-900 border-zinc-700 text-zinc-100'
+                        : 'bg-white border-slate-200 text-slate-800'
+                    }`}
+                  >
+                    {SHAPE_OPTIONS.map((opt) => {
+                      const active = activeTool === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveShape(opt.id);
+                            setActiveTool(opt.id);
+                            setShowShapesMenu(false);
+                          }}
+                          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+                            active
+                              ? 'bg-cyan-600 text-white'
+                              : effectiveDarkMode
+                              ? 'hover:bg-zinc-800'
+                              : 'hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.id === 'rect' && <Square className="w-3.5 h-3.5" />}
+                          {opt.id === 'arrow' && <ArrowUpRight className="w-3.5 h-3.5" />}
+                          {opt.id === 'line' && <Minus className="w-3.5 h-3.5" />}
+                          {opt.id === 'circle' && <Circle className="w-3.5 h-3.5" />}
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
-                onClick={() => setActiveTool('eraser')}
+                onClick={() => {
+                  setActiveTool('text');
+                  setShowShapesMenu(false);
+                }}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                  activeTool === 'eraser'
-                    ? 'bg-rose-600 text-white shadow-sm'
-                    : darkMode
+                  activeTool === 'text'
+                    ? 'bg-emerald-600 text-white shadow-sm'
+                    : effectiveDarkMode
                     ? 'text-zinc-300 hover:text-white'
                     : 'text-slate-700 hover:text-slate-900'
                 }`}
-                title="Eraser (Click or drag over strokes)"
+                title="Add / Edit Text Note on Page"
+              >
+                <Type className="w-3.5 h-3.5" />
+                <span>Note</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTool('eraser');
+                  setShowShapesMenu(false);
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  activeTool === 'eraser'
+                    ? 'bg-rose-600 text-white shadow-sm'
+                    : effectiveDarkMode
+                    ? 'text-zinc-300 hover:text-white'
+                    : 'text-slate-700 hover:text-slate-900'
+                }`}
+                title="Eraser (Click or drag over annotations)"
               >
                 <Eraser className="w-3.5 h-3.5" />
                 <span>Eraser</span>
               </button>
             </div>
 
-            {/* Color Swatches for Highlighter or Brush */}
+            {/* Color Swatches */}
             {activeTool === 'highlighter' && (
               <div
                 className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border ${
-                  darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               >
                 {HIGHLIGHTER_COLORS.map((c) => {
@@ -929,15 +1736,15 @@ export default function DarkPdfCanvasViewer({
               </div>
             )}
 
-            {activeTool === 'pen' && (
+            {showBrushColors && (
               <div
                 className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border ${
-                  darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               >
                 {PEN_COLORS.map((c) => {
                   const selected = penColor === c.id;
-                  const swatchHex = darkMode ? c.darkHex : c.lightHex;
+                  const swatchHex = effectiveDarkMode ? c.darkHex : c.lightHex;
                   return (
                     <button
                       key={c.id}
@@ -946,7 +1753,7 @@ export default function DarkPdfCanvasViewer({
                       aria-label={c.label}
                       title={c.label}
                       className={`w-5 h-5 rounded-full border transition-transform cursor-pointer ${
-                        darkMode ? 'border-zinc-700' : 'border-slate-300'
+                        effectiveDarkMode ? 'border-zinc-700' : 'border-slate-300'
                       } ${
                         selected ? 'scale-110 ring-2 ring-indigo-500 ring-offset-1' : 'hover:scale-105'
                       }`}
@@ -957,13 +1764,13 @@ export default function DarkPdfCanvasViewer({
               </div>
             )}
 
-            {/* Stroke Thickness */}
-            {(activeTool === 'highlighter' || activeTool === 'pen') && (
+            {/* Stroke Thickness & Brush Opacity */}
+            {(activeTool === 'highlighter' || showBrushColors) && (
               <div
                 className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-xl border ${
-                  darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
-                title="Stroke Thickness"
+                title="Size & Opacity"
               >
                 {(['s', 'm', 'l'] as StrokeSize[]).map((sz) => (
                   <button
@@ -972,14 +1779,14 @@ export default function DarkPdfCanvasViewer({
                     onClick={() => setStrokeSize(sz)}
                     className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer transition-colors ${
                       strokeSize === sz
-                        ? darkMode
+                        ? effectiveDarkMode
                           ? 'bg-zinc-700 text-white'
                           : 'bg-slate-900 text-white'
-                        : darkMode
+                        : effectiveDarkMode
                         ? 'text-zinc-400 hover:bg-zinc-800'
                         : 'text-slate-600 hover:bg-slate-200'
                     }`}
-                    title={sz === 's' ? 'Thin' : sz === 'm' ? 'Medium' : 'Thick'}
+                    title={sz === 's' ? 'Small' : sz === 'm' ? 'Medium' : 'Large'}
                   >
                     <span
                       className="rounded-full bg-current block"
@@ -990,15 +1797,309 @@ export default function DarkPdfCanvasViewer({
                     />
                   </button>
                 ))}
+                {(activeTool === 'pen' || isShapeTool(activeTool)) && (
+                  <button
+                    type="button"
+                    onClick={() => setPenOpacity((o) => (o >= 0.99 ? 0.55 : 1))}
+                    className={`px-1.5 h-6 rounded-lg text-[10px] font-bold cursor-pointer transition-colors ${
+                      penOpacity < 0.99
+                        ? 'bg-indigo-600 text-white'
+                        : effectiveDarkMode
+                        ? 'text-zinc-300 hover:bg-zinc-800'
+                        : 'text-slate-700 hover:bg-slate-200'
+                    }`}
+                    title="Toggle Brush / Shape Opacity (100% / 55%)"
+                  >
+                    {Math.round(penOpacity * 100)}%
+                  </button>
+                )}
               </div>
             )}
+
+            {/* Customize Reading Theme, Brightness, Contrast, Rotation & Export Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCustomizeMenu((v) => !v);
+                  setShowShapesMenu(false);
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-colors ${
+                  showCustomizeMenu ||
+                  customPrefs.theme !== 'default' ||
+                  customPrefs.brightness !== 100 ||
+                  customPrefs.contrast !== 100 ||
+                  customPrefs.rotation !== 0
+                    ? 'bg-indigo-600 border-indigo-500 text-white'
+                    : effectiveDarkMode
+                    ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+                title="Customize PDF Paper Theme, Brightness, Rotation & Export"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Customize</span>
+              </button>
+
+              {showCustomizeMenu && (
+                <div
+                  className={`absolute left-0 top-full mt-2 w-72 rounded-2xl border p-3.5 shadow-2xl z-40 space-y-3 ${
+                    effectiveDarkMode
+                      ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
+                      : 'bg-white border-slate-200 text-slate-800'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold uppercase tracking-wider opacity-75">
+                      PDF Customize (Offline Saved)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomizeMenu(false)}
+                      className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                      aria-label="Close Customize Menu"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Paper / Reading Theme */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold opacity-80">Paper / Reading Tint</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {READING_THEME_OPTIONS.map((t) => {
+                        const selected = customPrefs.theme === t.id;
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => updateCustomPrefs((p) => ({ ...p, theme: t.id }))}
+                            className={`flex items-center gap-2 px-2 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
+                              selected
+                                ? 'border-indigo-500 bg-indigo-600/15 text-indigo-400'
+                                : effectiveDarkMode
+                                ? 'border-zinc-800 hover:bg-zinc-900'
+                                : 'border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span
+                              className={`w-3.5 h-3.5 rounded-full border border-slate-400/50 shrink-0 ${t.swatchClass}`}
+                            />
+                            <span className="truncate">{t.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Brightness */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-semibold">
+                      <span>Brightness</span>
+                      <span className="tabular-nums">{customPrefs.brightness}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={70}
+                      max={130}
+                      step={5}
+                      value={customPrefs.brightness}
+                      onChange={(e) =>
+                        updateCustomPrefs((p) => ({ ...p, brightness: Number(e.target.value) }))
+                      }
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                  </div>
+
+                  {/* Contrast */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] font-semibold">
+                      <span>Contrast</span>
+                      <span className="tabular-nums">{customPrefs.contrast}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={80}
+                      max={140}
+                      step={5}
+                      value={customPrefs.contrast}
+                      onChange={(e) =>
+                        updateCustomPrefs((p) => ({ ...p, contrast: Number(e.target.value) }))
+                      }
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                  </div>
+
+                  {/* Rotate + Clear Page + Reset */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-current/10">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateCustomPrefs((p) => ({
+                          ...p,
+                          rotation: (((p.rotation || 0) + 90) % 360) as 0 | 90 | 180 | 270,
+                        }))
+                      }
+                      className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border cursor-pointer ${
+                        effectiveDarkMode
+                          ? 'bg-zinc-900 border-zinc-800 hover:bg-zinc-800'
+                          : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      <span>Rotate ({customPrefs.rotation}deg)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateCustomPrefs(() => ({ ...DEFAULT_CUSTOM_PREFS }))
+                      }
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border cursor-pointer ${
+                        effectiveDarkMode
+                          ? 'bg-zinc-900 border-zinc-800 hover:bg-zinc-800'
+                          : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Reset View
+                    </button>
+                  </div>
+
+                  {/* Clear Current Page & Export Annotated PDF */}
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      disabled={currentPageStrokeCount === 0}
+                      onClick={() => {
+                        const next = strokesRef.current.filter((s) => s.pageNumber !== currentPage);
+                        strokesRef.current = next;
+                        setStrokes(next);
+                        redoStackRef.current = [];
+                        setRedoStack([]);
+                        paintPageAnnotations(currentPage);
+                        scheduleAutoSave(next);
+                      }}
+                      className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border disabled:opacity-40 cursor-pointer ${
+                        effectiveDarkMode
+                          ? 'bg-zinc-900 border-zinc-800 text-rose-400 hover:bg-zinc-800'
+                          : 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Clear Page {currentPage} Annotations ({currentPageStrokeCount})</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isExportingPdf || pages.length === 0}
+                      onClick={() => void exportAnnotatedPdf()}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50 cursor-pointer"
+                    >
+                      {isExportingPdf ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isExportingPdf ? 'Exporting PDF...' : 'Export Annotated PDF'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Right: Zoom, Undo, Clear, Local Save */}
+          {/* Right: Copy Selection/Page, Page Jump, Zoom, Undo, Redo, Clear All, Save Offline */}
           <div className="flex flex-wrap items-center gap-1.5">
+            {enableTextSelection && (
+              <button
+                type="button"
+                onClick={() => void triggerCopyText()}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-colors ${
+                  copiedFeedback !== 'none'
+                    ? 'bg-emerald-600 border-emerald-500 text-white'
+                    : hasSelection
+                    ? 'bg-blue-600 border-blue-500 text-white'
+                    : effectiveDarkMode
+                    ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+                title={
+                  hasSelection
+                    ? 'Copy Selected PDF Text (Ctrl+C)'
+                    : `Copy Text from Page ${currentPage}`
+                }
+              >
+                {copiedFeedback !== 'none' ? (
+                  <Check className="w-3.5 h-3.5" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {copiedFeedback === 'selection'
+                    ? 'Copied!'
+                    : copiedFeedback === 'page'
+                    ? 'Page Copied!'
+                    : hasSelection
+                    ? 'Copy Selected'
+                    : 'Copy Page'}
+                </span>
+              </button>
+            )}
+
+            {/* Page Navigator */}
+            {pages.length > 0 && (
+              <div
+                className={`inline-flex items-center rounded-xl p-0.5 border ${
+                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-100 border-slate-200'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => jumpToPage(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  className="p-1 rounded-lg disabled:opacity-40 cursor-pointer hover:bg-black/10"
+                  title="Previous Page"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = Number(pageInput);
+                    if (Number.isFinite(parsed)) jumpToPage(parsed);
+                  }}
+                  className="inline-flex items-center px-1 text-[11px] font-semibold tabular-nums"
+                >
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={pageInput}
+                    onChange={(e) => setPageInput(e.target.value.replace(/[^0-9]/g, ''))}
+                    onBlur={() => {
+                      const parsed = Number(pageInput);
+                      if (Number.isFinite(parsed) && parsed >= 1) jumpToPage(parsed);
+                      else setPageInput(String(currentPage));
+                    }}
+                    className="w-7 text-center bg-transparent focus:outline-none font-bold select-text"
+                    aria-label="Current PDF page"
+                  />
+                  <span className="opacity-60">/ {pages.length}</span>
+                </form>
+                <button
+                  type="button"
+                  onClick={() => jumpToPage(currentPage + 1)}
+                  disabled={currentPage >= pages.length}
+                  className="p-1 rounded-lg disabled:opacity-40 cursor-pointer hover:bg-black/10"
+                  title="Next Page"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <div
               className={`inline-flex items-center rounded-xl p-0.5 border ${
-                darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-100 border-slate-200'
+                effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-100 border-slate-200'
               }`}
             >
               <button
@@ -1031,23 +2132,30 @@ export default function DarkPdfCanvasViewer({
 
             <button
               type="button"
-              onClick={() => {
-                if (strokesRef.current.length === 0) return;
-                const next = strokesRef.current.slice(0, -1);
-                strokesRef.current = next;
-                setStrokes(next);
-                scheduleAutoSave(next);
-              }}
+              onClick={handleUndo}
               disabled={strokes.length === 0}
-              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
-                darkMode
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+                effectiveDarkMode
                   ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
-              title="Undo Last Stroke (Ctrl+Z)"
+              title="Undo Last Annotation (Ctrl+Z)"
             >
               <Undo2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Undo</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={redoStack.length === 0}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+                effectiveDarkMode
+                  ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+              title="Redo Annotation (Ctrl+Y)"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
             </button>
 
             {confirmClearAll ? (
@@ -1058,7 +2166,9 @@ export default function DarkPdfCanvasViewer({
                     setConfirmClearAll(false);
                     strokesRef.current = [];
                     setStrokes([]);
-                    void persistStrokesNow(docId, []);
+                    redoStackRef.current = [];
+                    setRedoStack([]);
+                    void persistWorkspaceNow(docId, [], customPrefsRef.current);
                   }}
                   className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
                 >
@@ -1068,7 +2178,7 @@ export default function DarkPdfCanvasViewer({
                   type="button"
                   onClick={() => setConfirmClearAll(false)}
                   className={`px-2 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
-                    darkMode ? 'bg-zinc-800 text-zinc-200' : 'bg-slate-200 text-slate-700'
+                    effectiveDarkMode ? 'bg-zinc-800 text-zinc-200' : 'bg-slate-200 text-slate-700'
                   }`}
                 >
                   Cancel
@@ -1081,8 +2191,8 @@ export default function DarkPdfCanvasViewer({
                   if (strokes.length > 0) setConfirmClearAll(true);
                 }}
                 disabled={strokes.length === 0}
-                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
-                  darkMode
+                className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+                  effectiveDarkMode
                     ? 'bg-zinc-900 border-zinc-800 text-rose-400 hover:bg-zinc-800'
                     : 'bg-white border-slate-200 text-rose-600 hover:bg-rose-50'
                 }`}
@@ -1094,7 +2204,9 @@ export default function DarkPdfCanvasViewer({
 
             <button
               type="button"
-              onClick={() => void persistStrokesNow(docId, strokesRef.current)}
+              onClick={() =>
+                void persistWorkspaceNow(docId, strokesRef.current, customPrefsRef.current)
+              }
               disabled={!docId || saveState === 'saving'}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                 saveState === 'saved'
@@ -1103,7 +2215,7 @@ export default function DarkPdfCanvasViewer({
                   ? 'bg-amber-600 hover:bg-amber-700 text-white'
                   : 'bg-indigo-600 hover:bg-indigo-700 text-white'
               }`}
-              title="Save Highlights & Drawings Offline on This Device Only"
+              title="Save Annotations & Customizations Offline on This Device"
             >
               {saveState === 'saving' ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1129,29 +2241,36 @@ export default function DarkPdfCanvasViewer({
       <div
         ref={containerRef}
         className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto px-2 sm:px-6 py-4 flex flex-col items-start gap-4 [-webkit-overflow-scrolling:touch] [overscroll-behavior:contain] ${
-          darkMode ? 'bg-black' : 'bg-slate-200/80'
-        }`}
+          visualTheme.bgClass
+        } ${enableTextSelection ? 'select-text' : 'select-none'}`}
       >
         {isLoading && (
           <div
             className={`flex flex-col items-center justify-center py-20 space-y-3 mx-auto ${
-              darkMode ? 'text-zinc-300' : 'text-slate-600'
+              effectiveDarkMode ? 'text-zinc-300' : 'text-slate-600'
             }`}
           >
-            <Loader2 className={`w-6 h-6 animate-spin ${darkMode ? 'text-white' : 'text-indigo-600'}`} />
+            <Loader2
+              className={`w-6 h-6 animate-spin ${effectiveDarkMode ? 'text-white' : 'text-indigo-600'}`}
+            />
             <span className="text-xs font-medium">
-              {darkMode ? 'Rendering dark pages on device...' : 'Rendering PDF pages on device...'}
+              {effectiveDarkMode ? 'Rendering dark pages on device...' : 'Rendering PDF pages on device...'}
             </span>
           </div>
         )}
         {pages.map((p) => {
           const baseWidth = Math.max(280, Math.min(820, (containerWidth || 780) - 24));
           const targetPx = Math.max(240, Math.round(baseWidth * (zoomPercent / 100)));
+          const isEditingThisPage = textEditor?.pageNumber === p.pageNumber;
           return (
             <div
               key={p.pageNumber}
+              ref={(el) => {
+                if (el) pageWrapperRefs.current.set(p.pageNumber, el);
+                else pageWrapperRefs.current.delete(p.pageNumber);
+              }}
               className={`relative shrink-0 mx-auto rounded overflow-hidden ${
-                darkMode ? 'bg-black' : 'bg-white shadow-md'
+                effectiveDarkMode ? 'bg-black' : 'bg-white shadow-md'
               }`}
               style={{
                 width: `${targetPx}px`,
@@ -1164,9 +2283,22 @@ export default function DarkPdfCanvasViewer({
                   if (el) canvasRefs.current.set(p.pageNumber, el);
                   else canvasRefs.current.delete(p.pageNumber);
                 }}
-                style={darkMode && darkFilter ? { filter: darkFilter } : undefined}
+                style={visualTheme.filter ? { filter: visualTheme.filter } : undefined}
                 className="block w-full h-full !bg-white"
               />
+              {enableTextSelection && (
+                <div
+                  ref={(el) => {
+                    if (el) textLayerRefs.current.set(p.pageNumber, el);
+                    else textLayerRefs.current.delete(p.pageNumber);
+                  }}
+                  onMouseDown={(e) => e.currentTarget.classList.add('selecting')}
+                  onMouseUp={(e) => e.currentTarget.classList.remove('selecting')}
+                  className={`nbPdfTextLayer z-10 ${
+                    activeTool === 'scroll' ? 'pointer-events-auto' : 'pointer-events-none'
+                  }`}
+                />
+              )}
               {enableAnnotations && (
                 <canvas
                   ref={(el) => {
@@ -1180,14 +2312,71 @@ export default function DarkPdfCanvasViewer({
                   style={{
                     touchAction: activeTool === 'scroll' ? 'auto' : 'none',
                   }}
-                  className={`absolute inset-0 w-full h-full ${
+                  className={`absolute inset-0 w-full h-full z-20 ${
                     activeTool === 'scroll'
                       ? 'pointer-events-none'
                       : activeTool === 'eraser'
                       ? 'cursor-cell'
+                      : activeTool === 'text'
+                      ? 'cursor-text'
                       : 'cursor-crosshair'
                   }`}
                 />
+              )}
+              {enableAnnotations && isEditingThisPage && textEditor && (
+                <div
+                  style={{
+                    left: `${Math.max(2, Math.min(68, textEditor.xNorm * 100))}%`,
+                    top: `${Math.max(2, Math.min(82, textEditor.yNorm * 100))}%`,
+                  }}
+                  className={`absolute z-30 w-64 rounded-xl border p-2 shadow-2xl space-y-1.5 ${
+                    effectiveDarkMode
+                      ? 'bg-zinc-900 border-zinc-700 text-zinc-100'
+                      : 'bg-white border-slate-300 text-slate-900'
+                  }`}
+                >
+                  <textarea
+                    autoFocus
+                    rows={2}
+                    maxLength={600}
+                    value={textEditor.value}
+                    onChange={(e) =>
+                      setTextEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        commitTextNote();
+                      } else if (e.key === 'Escape') {
+                        setTextEditor(null);
+                      }
+                    }}
+                    placeholder="Type note or formula..."
+                    className={`w-full rounded-lg border px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 select-text ${
+                      effectiveDarkMode
+                        ? 'bg-zinc-950 border-zinc-700 text-white'
+                        : 'bg-slate-50 border-slate-200 text-slate-900'
+                    }`}
+                  />
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setTextEditor(null)}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                        effectiveDarkMode ? 'bg-zinc-800 text-zinc-300' : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={commitTextNote}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      Save Note
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           );

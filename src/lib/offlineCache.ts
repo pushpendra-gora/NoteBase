@@ -13,20 +13,45 @@ export interface PdfAnnotationPoint {
   y: number;
 }
 
+export type PdfAnnotationToolType =
+  | 'highlighter'
+  | 'pen'
+  | 'line'
+  | 'arrow'
+  | 'rect'
+  | 'circle'
+  | 'text';
+
+export type PdfReadingTheme = 'default' | 'white' | 'sepia' | 'slate' | 'amoled';
+
+export interface PdfViewerCustomPrefs {
+  theme?: PdfReadingTheme;
+  brightness?: number;
+  contrast?: number;
+  rotation?: 0 | 90 | 180 | 270;
+}
+
 export interface PdfInkStroke {
   id: string;
   pageNumber: number;
-  tool: 'highlighter' | 'pen';
+  tool: PdfAnnotationToolType;
   color: string;
   widthNorm: number;
   opacity: number;
   points: PdfAnnotationPoint[];
+  text?: string;
   createdAt: number;
+}
+
+export interface PdfWorkspaceData {
+  strokes: PdfInkStroke[];
+  prefs?: PdfViewerCustomPrefs;
 }
 
 interface StoredAnnotationRecord {
   id: string;
   strokes: PdfInkStroke[];
+  prefs?: PdfViewerCustomPrefs;
   updatedAt: number;
 }
 
@@ -675,6 +700,45 @@ export function isDeviceOffline(): boolean {
   return false;
 }
 
+const ALLOWED_PDF_ANNOTATION_TOOLS = new Set<PdfAnnotationToolType>([
+  'highlighter',
+  'pen',
+  'line',
+  'arrow',
+  'rect',
+  'circle',
+  'text',
+]);
+
+function sanitizePdfViewerPrefs(raw: unknown): PdfViewerCustomPrefs | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const p = raw as Record<string, unknown>;
+  const theme: PdfReadingTheme =
+    p.theme === 'white' ||
+    p.theme === 'sepia' ||
+    p.theme === 'slate' ||
+    p.theme === 'amoled' ||
+    p.theme === 'default'
+      ? p.theme
+      : 'default';
+  const rawBrightness = Number(p.brightness);
+  const brightness = Number.isFinite(rawBrightness)
+    ? Math.max(70, Math.min(130, Math.round(rawBrightness)))
+    : 100;
+  const rawContrast = Number(p.contrast);
+  const contrast = Number.isFinite(rawContrast)
+    ? Math.max(80, Math.min(140, Math.round(rawContrast)))
+    : 100;
+  const rawRot = Number(p.rotation);
+  const rotation: 0 | 90 | 180 | 270 =
+    rawRot === 90 || rawRot === 180 || rawRot === 270 ? rawRot : 0;
+
+  if (theme === 'default' && brightness === 100 && contrast === 100 && rotation === 0) {
+    return undefined;
+  }
+  return { theme, brightness, contrast, rotation };
+}
+
 function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
   if (!Array.isArray(raw)) return [];
   const valid: PdfInkStroke[] = [];
@@ -682,11 +746,18 @@ function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
     if (!item || typeof item !== 'object') continue;
     const s = item as Record<string, unknown>;
     const pageNumber = Number(s.pageNumber);
-    const tool = s.tool === 'highlighter' || s.tool === 'pen' ? s.tool : null;
+    const tool =
+      typeof s.tool === 'string' && ALLOWED_PDF_ANNOTATION_TOOLS.has(s.tool as PdfAnnotationToolType)
+        ? (s.tool as PdfAnnotationToolType)
+        : null;
     const color = typeof s.color === 'string' && s.color.trim().length <= 32 ? s.color.trim() : '';
     const widthNorm = Number(s.widthNorm);
     const opacity = Number(s.opacity);
     const rawPts = Array.isArray(s.points) ? s.points : [];
+    const text =
+      tool === 'text' && typeof s.text === 'string'
+        ? s.text.replace(/\r/g, '').trim().slice(0, 600)
+        : undefined;
     if (
       !Number.isInteger(pageNumber) ||
       pageNumber <= 0 ||
@@ -696,7 +767,8 @@ function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
       widthNorm <= 0 ||
       !Number.isFinite(opacity) ||
       opacity <= 0 ||
-      rawPts.length === 0
+      rawPts.length === 0 ||
+      (tool === 'text' && !text)
     ) {
       continue;
     }
@@ -718,6 +790,7 @@ function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
       widthNorm: Math.min(0.1, widthNorm),
       opacity: Math.max(0.05, Math.min(1, opacity)),
       points,
+      ...(text ? { text } : {}),
       createdAt: Number.isFinite(Number(s.createdAt)) ? Number(s.createdAt) : Date.now(),
     });
   }
@@ -727,7 +800,8 @@ function sanitizeAnnotationStrokes(raw: unknown): PdfInkStroke[] {
 async function saveAnnotationsToIdb(
   docId: string,
   strokes: PdfInkStroke[],
-  updatedAt = Date.now()
+  updatedAt = Date.now(),
+  prefs?: PdfViewerCustomPrefs
 ): Promise<boolean> {
   if (!docId) return false;
   const db = await openOfflineDb();
@@ -743,7 +817,12 @@ async function saveAnnotationsToIdb(
     try {
       const tx = db.transaction(ANNOTATIONS_STORE_NAME, 'readwrite');
       const store = tx.objectStore(ANNOTATIONS_STORE_NAME);
-      const record: StoredAnnotationRecord = { id: docId, strokes, updatedAt };
+      const record: StoredAnnotationRecord = {
+        id: docId,
+        strokes,
+        ...(prefs ? { prefs } : {}),
+        updatedAt,
+      };
       store.put(record);
       tx.oncomplete = () => finish(true);
       tx.onerror = () => finish(false);
@@ -773,10 +852,12 @@ async function loadAnnotationRecordFromIdb(docId: string): Promise<StoredAnnotat
       let found: StoredAnnotationRecord | null = null;
       req.onsuccess = () => {
         const rec = req.result as StoredAnnotationRecord | undefined;
-        if (rec && Array.isArray(rec.strokes)) {
+        if (rec && (Array.isArray(rec.strokes) || rec.prefs)) {
+          const cleanPrefs = sanitizePdfViewerPrefs(rec.prefs);
           found = {
             id: docId,
             strokes: sanitizeAnnotationStrokes(rec.strokes),
+            ...(cleanPrefs ? { prefs: cleanPrefs } : {}),
             updatedAt: Number.isFinite(Number(rec.updatedAt)) ? Number(rec.updatedAt) : 0,
           };
         }
@@ -791,8 +872,8 @@ async function loadAnnotationRecordFromIdb(docId: string): Promise<StoredAnnotat
   });
 }
 
-export async function loadLocalPdfAnnotations(docId: string): Promise<PdfInkStroke[]> {
-  if (!docId) return [];
+export async function loadLocalPdfWorkspace(docId: string): Promise<PdfWorkspaceData> {
+  if (!docId) return { strokes: [] };
   const [idbRec, diskData] = await Promise.all([
     loadAnnotationRecordFromIdb(docId),
     (async () => {
@@ -817,36 +898,47 @@ export async function loadLocalPdfAnnotations(docId: string): Promise<PdfInkStro
 
   if (diskData) {
     const diskStrokes = sanitizeAnnotationStrokes(diskData?.strokes);
+    const diskPrefs = sanitizePdfViewerPrefs(diskData?.prefs);
     const diskUpdatedAt = Number.isFinite(Number(diskData?.updatedAt))
       ? Number(diskData.updatedAt)
       : 0;
     if (idbRec && idbRec.updatedAt > diskUpdatedAt) {
-      return idbRec.strokes;
+      return { strokes: idbRec.strokes, ...(idbRec.prefs ? { prefs: idbRec.prefs } : {}) };
     }
-    if (diskStrokes.length > 0) {
-      saveAnnotationsToIdb(docId, diskStrokes, diskUpdatedAt || Date.now()).catch(() => {});
-      return diskStrokes;
+    if (diskStrokes.length > 0 || diskPrefs) {
+      saveAnnotationsToIdb(docId, diskStrokes, diskUpdatedAt || Date.now(), diskPrefs).catch(() => {});
+      return { strokes: diskStrokes, ...(diskPrefs ? { prefs: diskPrefs } : {}) };
     }
   }
-  return idbRec ? idbRec.strokes : [];
+  return idbRec
+    ? { strokes: idbRec.strokes, ...(idbRec.prefs ? { prefs: idbRec.prefs } : {}) }
+    : { strokes: [] };
 }
 
-export async function saveLocalPdfAnnotations(
+export async function saveLocalPdfWorkspace(
   docId: string,
-  strokes: PdfInkStroke[]
+  strokes: PdfInkStroke[],
+  prefs?: PdfViewerCustomPrefs
 ): Promise<boolean> {
   if (!docId) return false;
   const clean = sanitizeAnnotationStrokes(strokes);
+  const cleanPrefs = sanitizePdfViewerPrefs(prefs);
   const now = Date.now();
-  const idbSaved = await saveAnnotationsToIdb(docId, clean, now);
+  const idbSaved = await saveAnnotationsToIdb(docId, clean, now, cleanPrefs);
   let diskSaved = false;
   const cfg = getDesktopCacheConfig();
   if (cfg) {
     try {
       const payload =
-        clean.length === 0
+        clean.length === 0 && !cleanPrefs
           ? JSON.stringify({ clear: true, updatedAt: now })
-          : JSON.stringify({ ok: true, docId, updatedAt: now, strokes: clean });
+          : JSON.stringify({
+              ok: true,
+              docId,
+              updatedAt: now,
+              strokes: clean,
+              ...(cleanPrefs ? { prefs: cleanPrefs } : {}),
+            });
       const res = await fetch(
         `http://127.0.0.1:${cfg.port}/annotations/save?docId=${encodeURIComponent(docId)}`,
         {
@@ -863,4 +955,16 @@ export async function saveLocalPdfAnnotations(
     } catch {}
   }
   return diskSaved || idbSaved;
+}
+
+export async function loadLocalPdfAnnotations(docId: string): Promise<PdfInkStroke[]> {
+  const ws = await loadLocalPdfWorkspace(docId);
+  return ws.strokes;
+}
+
+export async function saveLocalPdfAnnotations(
+  docId: string,
+  strokes: PdfInkStroke[]
+): Promise<boolean> {
+  return saveLocalPdfWorkspace(docId, strokes);
 }

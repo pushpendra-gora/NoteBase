@@ -512,3 +512,80 @@ html.dark .hover\:bg-indigo-50:hover,
 html.dark .hover\:bg-indigo-50\/20:hover {
   background-color: rgba(255, 255, 255, 0.08) !important;
 }
+
+/* ============================================================================
+   PDF.js Selectable TextLayer (Desktop .exe reader text selection & copy)
+   ============================================================================ */
+.nbPdfTextLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-align: initial;
+  -webkit-text-size-adjust: none;
+     -moz-text-size-adjust: none;
+          text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  --user-unit: 1;
+  --total-scale-factor: calc(var(--scale-factor, 1) * var(--user-unit));
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.nbPdfTextLayer span,
+.nbPdfTextLayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.nbPdfTextLayer > :not(.markedContent),
+.nbPdfTextLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.nbPdfTextLayer .markedContent {
+  display: contents;
+}
+
+.nbPdfTextLayer ::selection {
+  background: rgba(59, 130, 246, 0.36);
+  color: transparent;
+}
+
+.nbPdfTextLayer br::selection {
+  background: transparent;
+}
+
+.nbPdfTextLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.nbPdfTextLayer.selecting .endOfContent {
+  top: 0;
+}

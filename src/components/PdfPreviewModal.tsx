@@ -1588,7 +1588,7 @@ export default function PdfPreviewModal({
   return (
     <div
       className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0 animate-in fade-in duration-200 overflow-hidden ${
-        fileCategory === 'html' || fileCategory === 'text' || isCsvDoc ? '' : 'select-none'
+        fileCategory === 'html' || fileCategory === 'text' || isCsvDoc || (isDesktopApp && fileCategory === 'pdf') ? '' : 'select-none'
       }`}
     >
       {/* Framed Container: Card overlay on mobile/tablet, full-screen edge-to-edge reader on Laptop/PC */}
@@ -1749,8 +1749,12 @@ export default function PdfPreviewModal({
           className={`flex-1 w-full h-full relative flex flex-col ${
             docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-slate-100'
           } ${
-            (fileCategory === 'image' && !usingDriveIframeFallbackForImage) || useInteractiveDesktopPdfCanvas
+            fileCategory === 'image' && !usingDriveIframeFallbackForImage
               ? 'overflow-hidden select-none'
+              : useInteractiveDesktopPdfCanvas
+              ? isDesktopApp
+                ? 'overflow-hidden select-text'
+                : 'overflow-hidden select-none'
               : 'overflow-auto [-webkit-overflow-scrolling:touch]'
           }`}
           style={{
@@ -2184,11 +2188,13 @@ export default function PdfPreviewModal({
                     {useInteractiveDesktopPdfCanvas && offlineBlobUrl ? (
                       <DarkPdfCanvasViewer
                         docId={doc.id}
+                        docTitle={doc.title}
                         blobUrl={offlineBlobUrl}
                         pdfBlob={offlinePdfBlob}
                         darkFilter={docEmbedDarkFilter || ''}
                         darkMode={docDarkActive}
                         enableAnnotations={isDesktopApp}
+                        enableTextSelection={isDesktopApp}
                         onReady={() => {
                           setIsIframeLoading(false);
                           onWebLoadedRef.current?.(doc.id, true);

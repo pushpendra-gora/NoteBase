@@ -1,8 +1,8 @@
-const CACHE_VERSION = 'notebase-shell-v15';
+const CACHE_VERSION = 'notebase-shell-v16';
 const STATIC_CACHE_NAME = 'notebase-static-v1';
-const SHELL_URLS = ['/', '/results', '/download', '/logo.png?v=4', '/favicon.ico?v=4'];
+const SHELL_URLS = ['/', '/results', '/download', '/pdf.worker.min.mjs', '/logo.png?v=4', '/favicon.ico?v=4'];
 const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results', '/download']);
-const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|woff2?|ttf|webmanifest)$/i;
+const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|mjs|woff2?|ttf|webmanifest)$/i;
 
 function isCacheableStaticResponse(response) {
   if (!response || !response.ok || response.type !== 'basic') return false;
