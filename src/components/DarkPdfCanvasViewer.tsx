@@ -101,12 +101,22 @@ const SHAPE_OPTIONS: Array<{ id: ShapeKind; label: string }> = [
   { id: 'circle', label: 'Circle / Oval' },
 ];
 
-const READING_THEME_OPTIONS: Array<{ id: PdfReadingTheme; label: string; swatchClass: string }> = [
+const READING_THEME_OPTIONS: Array<{
+  id: PdfReadingTheme;
+  label: string;
+  swatchClass: string;
+  forceDark?: boolean;
+}> = [
   { id: 'default', label: 'Default', swatchClass: 'bg-gradient-to-br from-white to-zinc-900' },
-  { id: 'white', label: 'Paper White', swatchClass: 'bg-white' },
+  { id: 'white', label: 'Paper White', swatchClass: 'bg-white', forceDark: false },
   { id: 'sepia', label: 'Warm Sepia', swatchClass: 'bg-[#f4ecd8]' },
-  { id: 'slate', label: 'Soft Slate', swatchClass: 'bg-zinc-800' },
-  { id: 'amoled', label: 'AMOLED Black', swatchClass: 'bg-black' },
+  { id: 'cream', label: 'Soft Cream', swatchClass: 'bg-[#fbf3df]' },
+  { id: 'sage', label: 'Eye-Care Sage', swatchClass: 'bg-[#d9eadc]' },
+  { id: 'dim', label: 'Dim Night (Low Glare)', swatchClass: 'bg-[#2a2520]', forceDark: true },
+  { id: 'amber', label: 'Amber Night Filter', swatchClass: 'bg-[#452b11]', forceDark: true },
+  { id: 'midnight', label: 'Midnight Blue', swatchClass: 'bg-[#0f1c38]', forceDark: true },
+  { id: 'slate', label: 'Soft Slate', swatchClass: 'bg-zinc-800', forceDark: true },
+  { id: 'amoled', label: 'AMOLED Black', swatchClass: 'bg-black', forceDark: true },
 ];
 
 const HIGHLIGHTER_WIDTHS: Record<StrokeSize, number> = {
@@ -445,14 +455,79 @@ function buildEffectiveFilter(
   if (prefs.theme === 'sepia') {
     return activeDarkMode
       ? {
-          filter: `invert(0.92) hue-rotate(180deg) sepia(0.28) ${adj}`.trim(),
+          filter: `invert(0.9) hue-rotate(180deg) sepia(0.32) brightness(${Math.round(b * 0.94)}%) contrast(${c}%)`,
           isDarkSurface: true,
           bgClass: 'bg-[#120f0b]',
         }
       : {
-          filter: `sepia(0.32) ${adj}`.trim(),
+          filter: `sepia(0.34) ${adj}`.trim(),
           isDarkSurface: false,
           bgClass: 'bg-[#e6dcc8]',
+        };
+  }
+  if (prefs.theme === 'cream') {
+    return activeDarkMode
+      ? {
+          filter: `invert(0.88) hue-rotate(180deg) sepia(0.24) brightness(${Math.round(b * 0.92)}%) contrast(${Math.round(c * 0.96)}%)`,
+          isDarkSurface: true,
+          bgClass: 'bg-[#161310]',
+        }
+      : {
+          filter: `sepia(0.16) brightness(${Math.round(b * 0.97)}%) contrast(${Math.round(c * 0.96)}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-[#efe7d6]',
+        };
+  }
+  if (prefs.theme === 'sage') {
+    return activeDarkMode
+      ? {
+          filter: `invert(0.89) hue-rotate(140deg) saturate(0.85) brightness(${Math.round(b * 0.91)}%) contrast(${Math.round(c * 0.95)}%)`,
+          isDarkSurface: true,
+          bgClass: 'bg-[#0b1510]',
+        }
+      : {
+          filter: `sepia(0.18) hue-rotate(72deg) saturate(0.75) brightness(${Math.round(b * 0.96)}%) contrast(${Math.round(c * 0.96)}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-[#d7e5da]',
+        };
+  }
+  if (prefs.theme === 'dim') {
+    return activeDarkMode
+      ? {
+          filter: `invert(0.84) hue-rotate(180deg) sepia(0.22) brightness(${Math.round(b * 0.85)}%) contrast(${Math.round(c * 0.9)}%)`,
+          isDarkSurface: true,
+          bgClass: 'bg-[#171513]',
+        }
+      : {
+          filter: `sepia(0.12) brightness(${Math.round(b * 0.92)}%) contrast(${Math.round(c * 0.92)}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-[#dedad3]',
+        };
+  }
+  if (prefs.theme === 'amber') {
+    return activeDarkMode
+      ? {
+          filter: `invert(0.88) hue-rotate(180deg) sepia(0.58) saturate(1.15) brightness(${Math.round(b * 0.88)}%) contrast(${Math.round(c * 0.95)}%)`,
+          isDarkSurface: true,
+          bgClass: 'bg-[#160f08]',
+        }
+      : {
+          filter: `sepia(0.52) saturate(1.1) brightness(${Math.round(b * 0.96)}%) contrast(${c}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-[#ebdac0]',
+        };
+  }
+  if (prefs.theme === 'midnight') {
+    return activeDarkMode
+      ? {
+          filter: `invert(0.9) hue-rotate(205deg) saturate(1.12) brightness(${Math.round(b * 0.88)}%) contrast(${Math.round(c * 0.96)}%)`,
+          isDarkSurface: true,
+          bgClass: 'bg-[#091122]',
+        }
+      : {
+          filter: `brightness(${Math.round(b * 0.95)}%) contrast(${Math.round(c * 0.96)}%)`,
+          isDarkSurface: false,
+          bgClass: 'bg-[#dce4f2]',
         };
   }
   if (prefs.theme === 'slate') {
@@ -671,10 +746,9 @@ export default function DarkPdfCanvasViewer({
       };
       customPrefsRef.current = mergedPrefs;
       setCustomPrefs(mergedPrefs);
-      if (mergedPrefs.theme === 'white') {
-        onRequestDarkModeRef.current?.(false);
-      } else if (mergedPrefs.theme === 'slate' || mergedPrefs.theme === 'amoled') {
-        onRequestDarkModeRef.current?.(true);
+      const matchedOpt = READING_THEME_OPTIONS.find((opt) => opt.id === mergedPrefs.theme);
+      if (typeof matchedOpt?.forceDark === 'boolean') {
+        onRequestDarkModeRef.current?.(matchedOpt.forceDark);
       }
       const hasCustom =
         mergedPrefs.theme !== 'default' ||
@@ -1843,7 +1917,7 @@ export default function DarkPdfCanvasViewer({
               {showCustomizeMenu && (
                 <div
                   style={{ touchAction: 'auto' }}
-                  className={`absolute right-0 sm:left-0 sm:right-auto top-full mt-2 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border p-3.5 shadow-2xl z-50 space-y-3 ${
+                  className={`absolute right-0 sm:left-0 sm:right-auto top-full mt-2 w-80 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-8rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-2xl z-50 space-y-3 ${
                     effectiveDarkMode
                       ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
                       : '!bg-white !border-slate-200 !text-slate-800'
@@ -1875,10 +1949,8 @@ export default function DarkPdfCanvasViewer({
                             type="button"
                             onClick={() => {
                               updateCustomPrefs((p) => ({ ...p, theme: t.id }));
-                              if (t.id === 'white') {
-                                onRequestDarkModeRef.current?.(false);
-                              } else if (t.id === 'slate' || t.id === 'amoled') {
-                                onRequestDarkModeRef.current?.(true);
+                              if (typeof t.forceDark === 'boolean') {
+                                onRequestDarkModeRef.current?.(t.forceDark);
                               }
                             }}
                             className={`flex items-center gap-2 px-2 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${

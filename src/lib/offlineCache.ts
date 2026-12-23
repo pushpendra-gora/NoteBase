@@ -22,7 +22,17 @@ export type PdfAnnotationToolType =
   | 'circle'
   | 'text';
 
-export type PdfReadingTheme = 'default' | 'white' | 'sepia' | 'slate' | 'amoled';
+export type PdfReadingTheme =
+  | 'default'
+  | 'white'
+  | 'sepia'
+  | 'cream'
+  | 'sage'
+  | 'midnight'
+  | 'dim'
+  | 'amber'
+  | 'slate'
+  | 'amoled';
 
 export interface PdfViewerCustomPrefs {
   theme?: PdfReadingTheme;
@@ -710,16 +720,25 @@ const ALLOWED_PDF_ANNOTATION_TOOLS = new Set<PdfAnnotationToolType>([
   'text',
 ]);
 
+const ALLOWED_PDF_THEMES = new Set<PdfReadingTheme>([
+  'default',
+  'white',
+  'sepia',
+  'cream',
+  'sage',
+  'midnight',
+  'dim',
+  'amber',
+  'slate',
+  'amoled',
+]);
+
 function sanitizePdfViewerPrefs(raw: unknown): PdfViewerCustomPrefs | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const p = raw as Record<string, unknown>;
   const theme: PdfReadingTheme =
-    p.theme === 'white' ||
-    p.theme === 'sepia' ||
-    p.theme === 'slate' ||
-    p.theme === 'amoled' ||
-    p.theme === 'default'
-      ? p.theme
+    typeof p.theme === 'string' && ALLOWED_PDF_THEMES.has(p.theme as PdfReadingTheme)
+      ? (p.theme as PdfReadingTheme)
       : 'default';
   const rawBrightness = Number(p.brightness);
   const brightness = Number.isFinite(rawBrightness)
