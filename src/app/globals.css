@@ -525,6 +525,7 @@ html.dark .hover\:bg-indigo-50\/20:hover {
   letter-spacing: normal;
   word-spacing: normal;
   text-align: initial;
+  mix-blend-mode: multiply;
   -webkit-text-size-adjust: none;
      -moz-text-size-adjust: none;
           text-size-adjust: none;
@@ -540,6 +541,10 @@ html.dark .hover\:bg-indigo-50\/20:hover {
   --min-font-size: 1;
   --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
   --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.nbPdfTextLayer.nbPdfTextLayerDark {
+  mix-blend-mode: lighten;
 }
 
 .nbPdfTextLayer span,
@@ -567,8 +572,27 @@ html.dark .hover\:bg-indigo-50\/20:hover {
   display: contents;
 }
 
-.nbPdfTextLayer ::selection {
-  background: rgba(59, 130, 246, 0.36);
+.nbPdfTextLayer ::selection,
+.nbPdfTextLayer span::selection {
+  background-color: rgba(56, 189, 248, 0.38);
+  color: transparent;
+}
+
+.nbPdfTextLayer ::-moz-selection,
+.nbPdfTextLayer span::-moz-selection {
+  background-color: rgba(56, 189, 248, 0.38);
+  color: transparent;
+}
+
+.nbPdfTextLayer.nbPdfTextLayerDark ::selection,
+.nbPdfTextLayer.nbPdfTextLayerDark span::selection {
+  background-color: rgba(37, 99, 235, 0.5);
+  color: transparent;
+}
+
+.nbPdfTextLayer.nbPdfTextLayerDark ::-moz-selection,
+.nbPdfTextLayer.nbPdfTextLayerDark span::-moz-selection {
+  background-color: rgba(37, 99, 235, 0.5);
   color: transparent;
 }
 
