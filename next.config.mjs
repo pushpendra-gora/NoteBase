@@ -11,7 +11,7 @@ const CSP_HEADER = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data: https:",
-  "connect-src 'self' blob: http://127.0.0.1:* https://*.supabase.co https://*.supabase.in https://www.googleapis.com https://drive.google.com https://drive.usercontent.google.com https://lh3.googleusercontent.com https://*.googleusercontent.com",
+  "connect-src 'self' blob: http://127.0.0.1:* https://*.supabase.co https://*.supabase.in https://www.googleapis.com https://drive.google.com https://docs.google.com https://drive.usercontent.google.com https://lh3.googleusercontent.com https://*.googleusercontent.com",
   "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://www.youtube.com https://www.youtube-nocookie.com",
 ].join('; ');
 

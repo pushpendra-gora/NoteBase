@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -115,10 +116,16 @@ namespace NoteBaseSetup
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
-        private static void ClosePortalBrowserWindows()
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        private static void ClosePortalBrowserWindows(bool includeCompanionWindows)
         {
             const uint WM_CLOSE = 0x0010;
             bool closedAny = false;
+            var portalPids = new HashSet<uint>();
+            var allChromiumWindows = new List<KeyValuePair<IntPtr, string>>();
+            var windowPids = new Dictionary<IntPtr, uint>();
             try
             {
                 EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
@@ -132,22 +139,45 @@ namespace NoteBaseSetup
                     var sb = new StringBuilder(len + 1);
                     GetWindowText(hWnd, sb, sb.Capacity);
                     string title = sb.ToString();
+                    uint wPid = 0;
+                    GetWindowThreadProcessId(hWnd, out wPid);
+                    allChromiumWindows.Add(new KeyValuePair<IntPtr, string>(hWnd, title));
+                    windowPids[hWnd] = wPid;
                     if (title.IndexOf(SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase) >= 0
                         && title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) < 0)
                     {
+                        if (wPid > 0) portalPids.Add(wPid);
                         PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                         closedAny = true;
                     }
                     return true;
                 }, IntPtr.Zero);
-                if (closedAny) Thread.Sleep(900);
+
+                if (includeCompanionWindows)
+                {
+                    foreach (var entry in allChromiumWindows)
+                    {
+                        uint wPid = windowPids[entry.Key];
+                        string title = entry.Value;
+                        bool samePortalBrowser = wPid > 0 && portalPids.Contains(wPid);
+                        bool isGeminiOrSignIn =
+                            title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0
+                            || title.IndexOf("Sign in - Google", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (samePortalBrowser || isGeminiOrSignIn)
+                        {
+                            PostMessage(entry.Key, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                            closedAny = true;
+                        }
+                    }
+                }
+                if (closedAny) Thread.Sleep(1100);
             }
             catch { }
         }
 
-        private static void StopRunningLauncherProcesses()
+        private static void StopRunningLauncherProcesses(bool includeCompanionWindows = false)
         {
-            ClosePortalBrowserWindows();
+            ClosePortalBrowserWindows(includeCompanionWindows);
             try
             {
                 string installDir = Path.GetFullPath(GetDefaultInstallDir()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -215,7 +245,7 @@ namespace NoteBaseSetup
 
         public static void Uninstall(bool removeProfileData)
         {
-            StopRunningLauncherProcesses();
+            StopRunningLauncherProcesses(true);
             try
             {
                 string desktopShortcut = GetDesktopShortcutPath();
@@ -265,7 +295,21 @@ namespace NoteBaseSetup
                 {
                     string webProfile = Path.Combine(installDir, "WebProfile");
                     string fileCache = Path.Combine(installDir, "FileCache");
-                    if (Directory.Exists(webProfile)) Directory.Delete(webProfile, true);
+                    if (Directory.Exists(webProfile))
+                    {
+                        for (int retry = 0; retry < 3; retry++)
+                        {
+                            try
+                            {
+                                Directory.Delete(webProfile, true);
+                                break;
+                            }
+                            catch
+                            {
+                                Thread.Sleep(450);
+                            }
+                        }
+                    }
                     if (Directory.Exists(fileCache)) Directory.Delete(fileCache, true);
                 }
             }

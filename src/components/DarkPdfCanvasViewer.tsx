@@ -595,6 +595,7 @@ export default function DarkPdfCanvasViewer({
   const lastContainerWidthRef = useRef<number>(0);
 
   const [pages, setPages] = useState<PageMeta[]>([]);
+  const [pdfDocVersion, setPdfDocVersion] = useState(0);
   const [resizeTick, setResizeTick] = useState(0);
   const [zoomPercent, setZoomPercent] = useState(100);
   const [containerWidth, setContainerWidth] = useState<number>(780);
@@ -622,6 +623,8 @@ export default function DarkPdfCanvasViewer({
 
   const strokesRef = useRef<PdfInkStroke[]>([]);
   strokesRef.current = strokes;
+  const pagesRef = useRef<PageMeta[]>([]);
+  pagesRef.current = pages;
   const redoStackRef = useRef<PdfInkStroke[]>([]);
   redoStackRef.current = redoStack;
   const customPrefsRef = useRef<Required<PdfViewerCustomPrefs>>(customPrefs);
@@ -998,7 +1001,9 @@ export default function DarkPdfCanvasViewer({
         }
 
         if (!cancelled) {
+          pagesRef.current = metas;
           setPages(metas);
+          setPdfDocVersion((v) => v + 1);
           setIsLoading(false);
           onReadyRef.current?.();
         }
@@ -1099,24 +1104,31 @@ export default function DarkPdfCanvasViewer({
         if (cancelled) return;
         const baseWidth = Math.max(280, Math.min(820, (container.clientWidth || 780) - 24));
         const zoomedWidth = Math.max(240, baseWidth * (zoomPercent / 100));
-        const baseVp = page.getViewport({ scale: 1, rotation: activeRotation });
+        const effectiveRotation = (((page.rotate || 0) + activeRotation) % 360 + 360) % 360;
+        const baseVp = page.getViewport({ scale: 1, rotation: effectiveRotation });
         const realW = baseVp.width || 595;
         const realH = baseVp.height || 842;
-        const existingMeta = pages[pageNum - 1];
+        const existingMeta = pagesRef.current[pageNum - 1];
         if (
           existingMeta &&
           (Math.abs(existingMeta.width / Math.max(1, existingMeta.height) - realW / Math.max(1, realH)) > 0.01 ||
             Math.abs(existingMeta.width - realW) > 1)
         ) {
-          setPages((prev) =>
-            prev.map((item) =>
+          const wrapperEl = pageWrapperRefs.current.get(pageNum);
+          if (wrapperEl) {
+            wrapperEl.style.aspectRatio = `${realW} / ${realH}`;
+          }
+          setPages((prev) => {
+            const updated = prev.map((item) =>
               item.pageNumber === pageNum ? { ...item, width: realW, height: realH } : item
-            )
-          );
+            );
+            pagesRef.current = updated;
+            return updated;
+          });
         }
         const cssScale = zoomedWidth / realW;
         const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2);
-        const renderVp = page.getViewport({ scale: cssScale * dpr, rotation: activeRotation });
+        const renderVp = page.getViewport({ scale: cssScale * dpr, rotation: effectiveRotation });
 
         canvas.width = Math.max(1, Math.floor(renderVp.width));
         canvas.height = Math.max(1, Math.floor(renderVp.height));
@@ -1147,9 +1159,12 @@ export default function DarkPdfCanvasViewer({
             const textContent = await page.getTextContent();
             if (cancelled) return;
             textLayerDiv.innerHTML = '';
+            textLayerDiv.removeAttribute('data-main-rotation');
+            textLayerDiv.style.width = '';
+            textLayerDiv.style.height = '';
             textLayerDiv.style.setProperty('--scale-factor', String(cssScale));
             textLayerDiv.style.setProperty('--total-scale-factor', String(cssScale));
-            const textVp = page.getViewport({ scale: cssScale, rotation: activeRotation });
+            const textVp = page.getViewport({ scale: cssScale, rotation: effectiveRotation });
             if (typeof pdfjs.TextLayer === 'function') {
               const tl = new pdfjs.TextLayer({
                 textContentSource: textContent,
@@ -1246,7 +1261,7 @@ export default function DarkPdfCanvasViewer({
       renderTasksRef.current.clear();
       observer.disconnect();
     };
-  }, [pages, resizeTick, zoomPercent, customPrefs.rotation, enableTextSelection]);
+  }, [pdfDocVersion, pages.length, resizeTick, zoomPercent, customPrefs.rotation, enableTextSelection]);
 
   const jumpToPage = useCallback(
     (targetPage: number) => {
@@ -1276,15 +1291,16 @@ export default function DarkPdfCanvasViewer({
         const pageNum = i + 1;
         const pdfPage = docPages[i];
         const origAngle = pdfPage.getRotation().angle || 0;
+        const finalAngle = (((origAngle + extraRot) % 360) + 360) % 360;
         if (extraRot !== 0) {
-          pdfPage.setRotation(degrees((origAngle + extraRot) % 360));
+          pdfPage.setRotation(degrees(finalAngle));
         }
 
         const pageStrokes = strokesRef.current.filter((s) => s.pageNumber === pageNum);
         if (pageStrokes.length === 0) continue;
 
         const { width, height } = pdfPage.getSize();
-        const isQuarterTurn = extraRot % 180 !== 0;
+        const isQuarterTurn = finalAngle % 180 !== 0;
         const visualW = isQuarterTurn ? height : width;
         const visualH = isQuarterTurn ? width : height;
         const scaleFactor = Math.max(1.5, Math.min(2.5, 1400 / Math.max(1, visualW)));
@@ -1295,8 +1311,9 @@ export default function DarkPdfCanvasViewer({
         const ctx = offCanvas.getContext('2d');
         if (!ctx) continue;
 
+        // Export stamps onto original white PDF pages, so always render strokes in light-paper ink palette
         for (const s of pageStrokes) {
-          drawSmoothStroke(ctx, s, offCanvas.width, offCanvas.height, effectiveDarkMode);
+          drawSmoothStroke(ctx, s, offCanvas.width, offCanvas.height, false);
         }
 
         const pngBlob = await new Promise<Blob | null>((resolve) =>
@@ -1306,15 +1323,15 @@ export default function DarkPdfCanvasViewer({
         const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
         const embeddedPng = await outDoc.embedPng(pngBytes);
 
-        if (extraRot === 90) {
+        if (finalAngle === 90) {
           pdfPage.drawImage(embeddedPng, {
-            x: width,
-            y: 0,
+            x: 0,
+            y: height,
             width: height,
             height: width,
-            rotate: degrees(90),
+            rotate: degrees(270),
           });
-        } else if (extraRot === 180) {
+        } else if (finalAngle === 180) {
           pdfPage.drawImage(embeddedPng, {
             x: width,
             y: height,
@@ -1322,13 +1339,13 @@ export default function DarkPdfCanvasViewer({
             height,
             rotate: degrees(180),
           });
-        } else if (extraRot === 270) {
+        } else if (finalAngle === 270) {
           pdfPage.drawImage(embeddedPng, {
-            x: 0,
-            y: height,
+            x: width,
+            y: 0,
             width: height,
             height: width,
-            rotate: degrees(270),
+            rotate: degrees(90),
           });
         } else {
           pdfPage.drawImage(embeddedPng, {
@@ -1363,7 +1380,7 @@ export default function DarkPdfCanvasViewer({
     } finally {
       setIsExportingPdf(false);
     }
-  }, [docTitle, effectiveDarkMode, isExportingPdf]);
+  }, [docTitle, isExportingPdf]);
 
   // Pointer handlers for Highlight / Brush / Shapes / Text Note / Eraser on a specific page
   const getNormalizedPoint = (

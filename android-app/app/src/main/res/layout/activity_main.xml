@@ -48,6 +48,7 @@
                 android:src="@drawable/ic_launcher" />
 
             <TextView
+                android:id="@+id/offlineTitleText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
@@ -57,6 +58,7 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/offlineMessageText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
@@ -97,6 +99,7 @@
                 android:src="@drawable/ic_launcher" />
 
             <TextView
+                android:id="@+id/splashTitleText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
@@ -112,6 +115,7 @@
                 android:indeterminateTint="#3b49df" />
 
             <TextView
+                android:id="@+id/splashSubtitleText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"

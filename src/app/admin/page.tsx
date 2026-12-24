@@ -114,6 +114,7 @@ import {
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
 import { addNoteBaseLogoWatermark } from '../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
+import { isAndroidBridgeReady } from '../../lib/offlineCache';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
@@ -3188,7 +3189,9 @@ export default function AdminPage() {
     (window as any).__closeNoteBaseModalIfOpen = () => {
       if (previewMaterial) {
         try {
-          (window as any).NoteBaseAndroid?.closeNativePdf?.();
+          if (isAndroidBridgeReady()) {
+            (window as any).NoteBaseAndroid?.closeNativePdf?.();
+          }
         } catch {}
         setPreviewMaterial(null);
         return true;

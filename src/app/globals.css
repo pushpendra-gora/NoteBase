@@ -518,7 +518,8 @@ html.dark .hover\:bg-indigo-50\/20:hover {
    ============================================================================ */
 .nbPdfTextLayer {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
   overflow: clip;
   opacity: 1;
   line-height: 1;
@@ -545,6 +546,18 @@ html.dark .hover\:bg-indigo-50\/20:hover {
 
 .nbPdfTextLayer.nbPdfTextLayerDark {
   mix-blend-mode: lighten;
+}
+
+.nbPdfTextLayer[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.nbPdfTextLayer[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.nbPdfTextLayer[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
 }
 
 .nbPdfTextLayer span,

@@ -579,6 +579,46 @@ function ResultsContent() {
     };
   }, []);
 
+  // Re-prune native Android disk cache entries once bridge finishes wrapping on cold/offline load
+  useEffect(() => {
+    if (!isAndroidApp || !isAndroidBridgeReady()) return;
+    const bridge = getAndroidBridge();
+    if (!bridge || typeof bridge.isPdfCachedOnDisk !== 'function') return;
+    let active = true;
+    getAllOfflineBlobIds()
+      .catch(() => [] as string[])
+      .then((idbIds) => {
+        if (!active) return;
+        const idbSet = new Set(idbIds);
+        setCachedPdfIds((prev) => {
+          const next = new Set(prev);
+          let changed = false;
+          for (const existingId of Array.from(next)) {
+            if (!idbSet.has(existingId)) {
+              try {
+                if (!bridge.isPdfCachedOnDisk(existingId)) {
+                  next.delete(existingId);
+                  unmarkDocCachedOffline(existingId);
+                  changed = true;
+                }
+              } catch {}
+            }
+          }
+          if (changed) {
+            try {
+              localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+            } catch {}
+            return next;
+          }
+          return prev;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isAndroidApp, bridgeReadyTick]);
+
   // Locally saved & previously opened document metadata
   const allSavedOfflineDocs = useMemo<NoteDocument[]>(() => {
     if (!hasMounted) return [];
@@ -1648,79 +1688,79 @@ function ResultsContent() {
 
   const handleDownload = async (doc: NoteDocument) => {
     const safeTitle = (doc.title || 'document').replace(/[/\\?%*:|"<>]/g, '_');
-    const filename = resolveDocumentFilename(safeTitle, doc.file_url || doc.file_path);
 
     if (isAndroidStudentApp() && !isAndroidBridgeReady()) {
       await waitForAndroidBridgeReady(1200);
     }
 
     // Check IndexedDB cache first (or Desktop disk cache on Windows .exe) so cached files save locally without re-downloading
-    {
-      let localCached = await getOfflineFileBlob(doc.id);
-      if (!localCached && !isAndroidStudentApp() && isDesktopCacheBridgeActive()) {
-        const rawSource = normalizeSafeExternalUrl(doc.file_url || doc.file_path);
-        if (rawSource) {
-          const cat = detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path);
-          const diskCached = await fetchViaDesktopCache(doc.id, rawSource, {
-            cacheOnly: true,
-            expectedCategory: cat,
-          });
-          if (diskCached && diskCached.blob.size > 0) {
-            localCached = { ...diskCached, cachedAt: Date.now() };
-          }
+    let localCached = await getOfflineFileBlob(doc.id);
+    if (!localCached && !isAndroidStudentApp() && isDesktopCacheBridgeActive()) {
+      const rawSource = normalizeSafeExternalUrl(doc.file_url || doc.file_path);
+      if (rawSource) {
+        const cat = detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path);
+        const diskCached = await fetchViaDesktopCache(doc.id, rawSource, {
+          cacheOnly: true,
+          expectedCategory: cat,
+        });
+        if (diskCached && diskCached.blob.size > 0) {
+          localCached = { ...diskCached, cachedAt: Date.now() };
         }
       }
-      if (localCached) {
-        const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? getAndroidBridge() : null;
-        if (isAndroidStudentApp()) {
-          if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
-            try {
-              const buf = await localCached.blob.arrayBuffer();
-              const bytes = new Uint8Array(buf);
-              let binary = '';
-              const chunkSize = 0x8000;
-              for (let i = 0; i < bytes.length; i += chunkSize) {
-                binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-              }
-              const base64Data = btoa(binary);
-              const saved = bridge.saveBase64ToDownloads(
-                base64Data,
-                filename,
-                localCached.mimeType || 'application/octet-stream'
-              );
-              if (saved) {
-                triggerDownloadSuccessToast();
-                return;
-              }
-              if ((bridge as any).needsStoragePermission?.()) {
-                return;
-              }
-            } catch {}
-          }
-          if (isDeviceOffline()) {
-            alert(
-              localCached.blob.size > 15 * 1024 * 1024
-                ? 'Offline direct export is limited to 15 MB. Please reconnect to download this file.'
-                : 'Unable to save offline file to Downloads. Please allow Storage permission or reconnect to download.'
+    }
+
+    const filename = resolveDocumentFilename(safeTitle, doc.file_url || doc.file_path, localCached?.mimeType);
+
+    if (localCached) {
+      const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? getAndroidBridge() : null;
+      if (isAndroidStudentApp()) {
+        if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
+          try {
+            const buf = await localCached.blob.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let binary = '';
+            const chunkSize = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+            }
+            const base64Data = btoa(binary);
+            const saved = bridge.saveBase64ToDownloads(
+              base64Data,
+              filename,
+              localCached.mimeType || 'application/octet-stream'
             );
-            return;
-          }
-        } else {
-          const blobUrl = URL.createObjectURL(localCached.blob);
-          const link = document.createElement('a');
-          link.href = blobUrl;
-          link.setAttribute('download', filename);
-          document.body.appendChild(link);
-          link.click();
-          setTimeout(() => {
-            URL.revokeObjectURL(blobUrl);
-            try {
-              document.body.removeChild(link);
-            } catch {}
-          }, 1000);
-          triggerDownloadSuccessToast();
+            if (saved) {
+              triggerDownloadSuccessToast();
+              return;
+            }
+            if ((bridge as any).needsStoragePermission?.()) {
+              return;
+            }
+          } catch {}
+        }
+        if (isDeviceOffline()) {
+          alert(
+            localCached.blob.size > 15 * 1024 * 1024
+              ? 'Offline direct export is limited to 15 MB. Please reconnect to download this file.'
+              : 'Unable to save offline file to Downloads. Please allow Storage permission or reconnect to download.'
+          );
           return;
         }
+      } else {
+        const blobUrl = URL.createObjectURL(localCached.blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.setAttribute('download', filename);
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => {
+          URL.revokeObjectURL(blobUrl);
+          try {
+            document.body.removeChild(link);
+          } catch {}
+        }, 1000);
+        triggerDownloadSuccessToast();
+        return;
       }
     }
 

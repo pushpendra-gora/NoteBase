@@ -141,6 +141,9 @@ namespace NoteBaseDesktop
         }
 
         private static readonly Regex DriveDRegex = new Regex(@"/file/d/([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
+        private static readonly Regex WorkspaceSheetRegex = new Regex(@"/spreadsheets/d/([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
+        private static readonly Regex WorkspaceSlideRegex = new Regex(@"/presentation/d/([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
+        private static readonly Regex WorkspaceDocRegex = new Regex(@"/document/d/([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
         private static readonly Regex DriveIdRegex = new Regex(@"[?&]id=([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
         private static readonly Regex GdriveSchemeRegex = new Regex(@"^gdrive://([a-zA-Z0-9_-]+)", RegexOptions.Compiled);
         private static readonly Regex InputTagRegex = new Regex(@"<input\b([^>]*)>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -821,10 +824,31 @@ namespace NoteBaseDesktop
             }
         }
 
+        private static string TryResolveWorkspaceExportUrl(string rawUrl)
+        {
+            if (string.IsNullOrEmpty(rawUrl)) return null;
+            Uri parsed;
+            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out parsed) || parsed.Scheme != Uri.UriSchemeHttps || !parsed.IsDefaultPort)
+            {
+                return null;
+            }
+            string host = parsed.Host.ToLowerInvariant();
+            if (host != "docs.google.com") return null;
+            string path = parsed.AbsolutePath ?? "";
+            Match sm = WorkspaceSheetRegex.Match(path);
+            if (sm.Success) return "https://docs.google.com/spreadsheets/d/" + sm.Groups[1].Value + "/export?format=xlsx";
+            Match pm = WorkspaceSlideRegex.Match(path);
+            if (pm.Success) return "https://docs.google.com/presentation/d/" + pm.Groups[1].Value + "/export?format=pptx";
+            Match dm = WorkspaceDocRegex.Match(path);
+            if (dm.Success) return "https://docs.google.com/document/d/" + dm.Groups[1].Value + "/export?format=pdf";
+            return null;
+        }
+
         private static string ExtractDriveFileId(string rawUrl)
         {
             if (string.IsNullOrEmpty(rawUrl)) return null;
             string t = rawUrl.Trim();
+            if (!string.IsNullOrEmpty(TryResolveWorkspaceExportUrl(t))) return null;
             Match m = GdriveSchemeRegex.Match(t);
             if (m.Success) return m.Groups[1].Value;
             Uri parsed;
@@ -1254,9 +1278,14 @@ namespace NoteBaseDesktop
             cachedBinPath = null;
             mimeType = "application/octet-stream";
 
-            string driveId = ExtractDriveFileId(rawUrl);
+            string workspaceExportUrl = TryResolveWorkspaceExportUrl(rawUrl);
+            string driveId = !string.IsNullOrEmpty(workspaceExportUrl) ? null : ExtractDriveFileId(rawUrl);
             var candidates = new List<string>();
-            if (!string.IsNullOrEmpty(driveId))
+            if (!string.IsNullOrEmpty(workspaceExportUrl))
+            {
+                candidates.Add(workspaceExportUrl);
+            }
+            else if (!string.IsNullOrEmpty(driveId))
             {
                 candidates.Add("https://drive.usercontent.google.com/download?id=" + driveId + "&export=download&confirm=t");
                 candidates.Add("https://drive.google.com/uc?export=download&id=" + driveId + "&confirm=t");

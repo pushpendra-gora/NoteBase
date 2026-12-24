@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { isAndroidBridgeReady } from './offlineCache';
 
 export type NoteBaseTheme = 'light' | 'dark';
 
@@ -34,8 +35,10 @@ export function applyNoteBaseTheme(theme: NoteBaseTheme): NoteBaseTheme {
   } catch {}
 
   try {
-    const bridge = (window as unknown as { NoteBaseAndroid?: { setAppDarkMode?: (d: boolean) => void } }).NoteBaseAndroid;
-    bridge?.setAppDarkMode?.(isDark);
+    if (isAndroidBridgeReady()) {
+      const bridge = (window as unknown as { NoteBaseAndroid?: { setAppDarkMode?: (d: boolean) => void } }).NoteBaseAndroid;
+      bridge?.setAppDarkMode?.(isDark);
+    }
   } catch {}
 
   try {
@@ -80,11 +83,23 @@ export function useNoteBaseTheme(): {
       }
     };
 
+    const onBridgeReady = () => {
+      const currentTheme = getStoredTheme();
+      try {
+        if (isAndroidBridgeReady()) {
+          const bridge = (window as unknown as { NoteBaseAndroid?: { setAppDarkMode?: (d: boolean) => void } }).NoteBaseAndroid;
+          bridge?.setAppDarkMode?.(currentTheme === 'dark');
+        }
+      } catch {}
+    };
+
     window.addEventListener(THEME_EVENT_NAME, onThemeChange);
     window.addEventListener('storage', onStorage);
+    window.addEventListener('notebase-bridge-ready', onBridgeReady);
     return () => {
       window.removeEventListener(THEME_EVENT_NAME, onThemeChange);
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener('notebase-bridge-ready', onBridgeReady);
     };
   }, []);
 

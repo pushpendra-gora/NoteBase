@@ -61,6 +61,9 @@ public class PdfCacheManager {
     private static final int MAX_REDIRECTS = 6;
 
     private static final Pattern DRIVE_FILE_D_PATTERN = Pattern.compile("/file/d/([a-zA-Z0-9_-]+)");
+    private static final Pattern WORKSPACE_SHEET_PATTERN = Pattern.compile("/spreadsheets/d/([a-zA-Z0-9_-]+)");
+    private static final Pattern WORKSPACE_SLIDE_PATTERN = Pattern.compile("/presentation/d/([a-zA-Z0-9_-]+)");
+    private static final Pattern WORKSPACE_DOC_PATTERN = Pattern.compile("/document/d/([a-zA-Z0-9_-]+)");
     private static final Pattern DRIVE_ID_QUERY_PATTERN = Pattern.compile("[?&]id=([a-zA-Z0-9_-]+)");
     private static final Pattern GDRIVE_SCHEME_PATTERN = Pattern.compile("^gdrive://([a-zA-Z0-9_-]+)");
     private static final Pattern CONFIRM_PARAM_PATTERN = Pattern.compile("confirm=([a-zA-Z0-9_-]+)");
@@ -153,9 +156,33 @@ public class PdfCacheManager {
         return docId.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
     }
 
+    public static String resolveWorkspaceExportUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return null;
+        try {
+            URI parsed = URI.create(rawUrl.trim());
+            String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.US) : "";
+            if (!"docs.google.com".equals(host)) return null;
+            String path = parsed.getPath() != null ? parsed.getPath() : "";
+            Matcher sheetMatcher = WORKSPACE_SHEET_PATTERN.matcher(path);
+            if (sheetMatcher.find()) {
+                return "https://docs.google.com/spreadsheets/d/" + sheetMatcher.group(1) + "/export?format=xlsx";
+            }
+            Matcher slideMatcher = WORKSPACE_SLIDE_PATTERN.matcher(path);
+            if (slideMatcher.find()) {
+                return "https://docs.google.com/presentation/d/" + slideMatcher.group(1) + "/export?format=pptx";
+            }
+            Matcher docMatcher = WORKSPACE_DOC_PATTERN.matcher(path);
+            if (docMatcher.find()) {
+                return "https://docs.google.com/document/d/" + docMatcher.group(1) + "/export?format=pdf";
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
     public static String extractGoogleDriveFileId(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return null;
         String trimmed = rawUrl.trim();
+        if (resolveWorkspaceExportUrl(trimmed) != null) return null;
 
         Matcher gdriveMatcher = GDRIVE_SCHEME_PATTERN.matcher(trimmed);
         if (gdriveMatcher.find()) {
@@ -206,6 +233,10 @@ public class PdfCacheManager {
     public static String resolveDirectDownloadUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return null;
         String trimmed = rawUrl.trim();
+        String workspaceUrl = resolveWorkspaceExportUrl(trimmed);
+        if (workspaceUrl != null) {
+            return workspaceUrl;
+        }
         String driveId = extractGoogleDriveFileId(trimmed);
         if (driveId != null) {
             return "https://drive.usercontent.google.com/download?id=" + driveId + "&export=download&confirm=t";

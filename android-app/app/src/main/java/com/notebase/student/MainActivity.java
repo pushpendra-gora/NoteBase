@@ -37,6 +37,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
@@ -84,6 +85,10 @@ public class MainActivity extends AppCompatActivity {
     private FrameLayout pdfNativeContainer;
     private LinearLayout offlineErrorLayout;
     private LinearLayout splashOverlay;
+    private TextView offlineTitleText;
+    private TextView offlineMessageText;
+    private TextView splashTitleText;
+    private TextView splashSubtitleText;
     private NativePdfViewerView nativePdfViewerView;
     private PdfCacheManager pdfCacheManager;
 
@@ -224,6 +229,10 @@ public class MainActivity extends AppCompatActivity {
         pdfNativeContainer = findViewById(R.id.pdfNativeContainer);
         offlineErrorLayout = findViewById(R.id.offlineErrorLayout);
         splashOverlay = findViewById(R.id.splashOverlay);
+        offlineTitleText = findViewById(R.id.offlineTitleText);
+        offlineMessageText = findViewById(R.id.offlineMessageText);
+        splashTitleText = findViewById(R.id.splashTitleText);
+        splashSubtitleText = findViewById(R.id.splashSubtitleText);
         applyThemeChrome(isAppDarkMode);
         if (contentContainer != null) {
             ViewCompat.setOnApplyWindowInsetsListener(contentContainer, (v, windowInsets) -> {
@@ -994,6 +1003,10 @@ public class MainActivity extends AppCompatActivity {
         if (contentContainer != null) contentContainer.setBackgroundColor(surfaceColor);
         if (offlineErrorLayout != null) offlineErrorLayout.setBackgroundColor(surfaceColor);
         if (splashOverlay != null) splashOverlay.setBackgroundColor(surfaceColor);
+        if (offlineTitleText != null) offlineTitleText.setTextColor(dark ? 0xFFF8FAFC : 0xFF0F172A);
+        if (offlineMessageText != null) offlineMessageText.setTextColor(dark ? 0xFFA1A1AA : 0xFF475569);
+        if (splashTitleText != null) splashTitleText.setTextColor(dark ? 0xFFFFFFFF : 0xFF111827);
+        if (splashSubtitleText != null) splashSubtitleText.setTextColor(dark ? 0xFFA1A1AA : 0xFF64748B);
         try {
             getWindow().setStatusBarColor(surfaceColor);
             getWindow().setNavigationBarColor(surfaceColor);

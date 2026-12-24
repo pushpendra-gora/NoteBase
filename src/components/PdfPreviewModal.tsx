@@ -260,16 +260,26 @@ export default function PdfPreviewModal({
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
-  const [cachedMimeHint, setCachedMimeHint] = useState<string | null>(null);
+  const [cachedMimeState, setCachedMimeState] = useState<{
+    docId: string | null;
+    mime: string | null;
+  }>({ docId: null, mime: null });
+  const cachedMimeHint = doc?.id && cachedMimeState.docId === doc.id ? cachedMimeState.mime : null;
+  const isCachedMimeResolved = !doc?.id || cachedMimeState.docId === doc.id;
   const textCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const geminiCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setCachedMimeHint(null);
-    if (!doc?.id) return;
+    if (!doc?.id) {
+      setCachedMimeState({ docId: null, mime: null });
+      return;
+    }
+    const targetDocId = doc.id;
     let active = true;
-    void peekOfflineFileMime(doc.id).then((mime) => {
-      if (active && mime) setCachedMimeHint(mime);
+    void peekOfflineFileMime(targetDocId).then((mime) => {
+      if (active) {
+        setCachedMimeState({ docId: targetDocId, mime: mime || null });
+      }
     });
     return () => {
       active = false;
@@ -509,7 +519,11 @@ export default function PdfPreviewModal({
 
   useEffect(() => {
     if (!doc) {
-      zoomLevelFloatRef.current = 100;
+      if (!isCachedMimeResolved) {
+      return;
+    }
+
+    zoomLevelFloatRef.current = 100;
       setZoomLevel(100);
       setPanPosition({ x: 0, y: 0 });
       setNativePdfProgress(0);
@@ -525,6 +539,10 @@ export default function PdfPreviewModal({
       setOfflinePdfBlob(null);
       setUseWebPdfFallback(false);
       setIsIframeLoading(false);
+      return;
+    }
+
+    if (!isCachedMimeResolved) {
       return;
     }
 
@@ -556,6 +574,8 @@ export default function PdfPreviewModal({
     const bridge = getAndroidBridge();
     const isApp = isAndroidStudentApp();
     const rawUrl = resolveRawPdfSourceUrl(doc);
+    const workspaceUrls = getGoogleWorkspaceUrls(rawUrl);
+    const cacheFetchUrl = workspaceUrls ? workspaceUrls.exportUrl : rawUrl;
     const offlineNow = isDeviceOffline();
 
     const cleanupEffect = () => {
@@ -784,7 +804,7 @@ export default function PdfPreviewModal({
           return;
         }
         if (!isApp && isDesktopCacheBridgeActive()) {
-          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+          const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'image',
             signal: bgController.signal,
@@ -820,7 +840,7 @@ export default function PdfPreviewModal({
         }
         // Online inside Android App: fetch directly from Google Drive via native bridge (zero Vercel traffic)
         if (isApp) {
-          const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          const direct = await fetchViaAndroidDirectDrive(cacheFetchUrl);
           if (direct && !cancelled && direct.blob.size > 0) {
             const saved = await saveOfflineFileBlob(
               doc.id,
@@ -890,7 +910,7 @@ export default function PdfPreviewModal({
           }
         }
         if (!isApp && isDesktopCacheBridgeActive()) {
-          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+          const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'html',
             signal: bgController.signal,
@@ -923,7 +943,7 @@ export default function PdfPreviewModal({
 
         // Inside Android App: download HTML directly from Google Drive via native bridge (zero Vercel traffic)
         if (isApp) {
-          const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          const direct = await fetchViaAndroidDirectDrive(cacheFetchUrl);
           if (direct && !cancelled) {
             const htmlText = await direct.blob.text().catch(() => '');
             if (htmlText && !looksLikeDriveInterstitialHtml(htmlText) && !cancelled) {
@@ -988,7 +1008,7 @@ export default function PdfPreviewModal({
           }
         }
         if (!isApp && isDesktopCacheBridgeActive()) {
-          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+          const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'text',
             signal: bgController.signal,
@@ -1032,7 +1052,7 @@ export default function PdfPreviewModal({
 
         const expectedMime = isCsvDoc ? 'text/csv' : 'text/plain';
         const direct = isApp
-          ? await fetchViaAndroidDirectDrive(rawUrl)
+          ? await fetchViaAndroidDirectDrive(cacheFetchUrl)
           : await fetchViaBrowserDirectDrive(rawUrl, 'text');
         if (direct && !cancelled) {
           const decodedText = await direct.blob.text().catch(() => null);
@@ -1111,7 +1131,7 @@ export default function PdfPreviewModal({
           parsedExcelInline = await tryRenderExcelOffline(cached.blob);
           if (cancelled) return;
         } else if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
-          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+          const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: fileCategory,
             signal: bgController.signal,
@@ -1143,7 +1163,7 @@ export default function PdfPreviewModal({
         }
         if (!hasOfflineCopy && rawUrl) {
           const direct = isApp
-            ? await fetchViaAndroidDirectDrive(rawUrl)
+            ? await fetchViaAndroidDirectDrive(cacheFetchUrl)
             : await fetchViaBrowserDirectDrive(rawUrl, fileCategory);
           if (direct && !cancelled && direct.blob.size > 0) {
             const resolvedDirectMime =
@@ -1241,7 +1261,7 @@ export default function PdfPreviewModal({
           return;
         }
         if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
-          const diskCached = await fetchViaDesktopCache(doc.id, rawUrl, {
+          const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'pdf',
             signal: bgController.signal,
@@ -1309,7 +1329,7 @@ export default function PdfPreviewModal({
         }
         // Fallback offline PDF cache inside app via direct Google Drive download (zero Vercel traffic)
         if (rawUrl && activeBridge?.fetchDirectDriveBase64) {
-          const direct = await fetchViaAndroidDirectDrive(rawUrl);
+          const direct = await fetchViaAndroidDirectDrive(cacheFetchUrl);
           if (direct && !cancelled && direct.blob.size > 0) {
             const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
             if (saved && !cancelled) {
@@ -1389,7 +1409,7 @@ export default function PdfPreviewModal({
         const ratios = computeRatios();
         try {
           activeBridge.setPdfDarkMode?.(docDarkActive);
-          activeBridge.openNativePdf(doc.id, rawUrl, ratios.left, ratios.top, ratios.width, ratios.height);
+          activeBridge.openNativePdf(doc.id, cacheFetchUrl, ratios.left, ratios.top, ratios.width, ratios.height);
         } catch {
           (window as any).onNativePdfFallback?.(doc.id);
         }
@@ -1429,7 +1449,7 @@ export default function PdfPreviewModal({
       cleanupEffect();
       cleanupNativeListeners?.();
     };
-  }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId, isCsvDoc]);
+  }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved]);
 
   // Sync client-side native Android PDF dark mode whenever doc or reader toggle changes
   useEffect(() => {

@@ -677,7 +677,9 @@ function DashboardContent() {
       const pending = uploadedWatermarkedBlobsRef.current.get(file.id);
       const fileCat = detectPreviewFileCategory(file.name, file.file_url, file.file_path);
       const nativeBridge =
-        typeof window !== 'undefined' && isAndroidStudentApp() ? (window as any).NoteBaseAndroid : null;
+        typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
+          ? (window as any).NoteBaseAndroid
+          : null;
       const usesNativePdfCache = Boolean(
         nativeBridge && fileCat === 'pdf' && typeof nativeBridge.openNativePdf === 'function'
       );
@@ -711,24 +713,70 @@ function DashboardContent() {
   useEffect(() => {
     setCachedPdfIds(getSavedCachedIdSet());
     let active = true;
-    getAllOfflineBlobIds()
-      .then((idbIds) => {
-        if (!active || idbIds.length === 0) return;
-        setCachedPdfIds((prev) => {
-          const next = new Set(prev);
-          let changed = false;
-          for (const id of idbIds) {
-            if (!next.has(id)) {
-              next.add(id);
-              changed = true;
+
+    const handleNativePdfEvicted = (ev: Event) => {
+      const evictedId = (ev as CustomEvent<string>)?.detail;
+      if (typeof evictedId !== 'string' || !evictedId) return;
+      unmarkDocCachedOffline(evictedId);
+      setCachedPdfIds((prev) => {
+        if (!prev.has(evictedId)) return prev;
+        const next = new Set(prev);
+        next.delete(evictedId);
+        return next;
+      });
+    };
+
+    const syncCachedIndicators = () => {
+      getAllOfflineBlobIds()
+        .catch(() => [] as string[])
+        .then((idbIds) => {
+          if (!active) return;
+          const idbSet = new Set(idbIds);
+          const bridge =
+            typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
+              ? (window as any).NoteBaseAndroid
+              : null;
+          setCachedPdfIds((prev) => {
+            const next = new Set(prev);
+            let changed = false;
+            if (bridge && typeof bridge.isPdfCachedOnDisk === 'function') {
+              for (const existingId of Array.from(next)) {
+                if (!idbSet.has(existingId)) {
+                  try {
+                    if (!bridge.isPdfCachedOnDisk(existingId)) {
+                      next.delete(existingId);
+                      unmarkDocCachedOffline(existingId);
+                      changed = true;
+                    }
+                  } catch {}
+                }
+              }
             }
-          }
-          return changed ? next : prev;
-        });
-      })
-      .catch(() => {});
+            for (const id of idbIds) {
+              if (!next.has(id)) {
+                next.add(id);
+                changed = true;
+              }
+            }
+            if (changed) {
+              try {
+                localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+              } catch {}
+              return next;
+            }
+            return prev;
+          });
+        })
+        .catch(() => {});
+    };
+
+    window.addEventListener('notebase-native-pdf-evicted', handleNativePdfEvicted);
+    window.addEventListener('notebase-bridge-ready', syncCachedIndicators);
+    syncCachedIndicators();
     return () => {
       active = false;
+      window.removeEventListener('notebase-native-pdf-evicted', handleNativePdfEvicted);
+      window.removeEventListener('notebase-bridge-ready', syncCachedIndicators);
     };
   }, []);
   const [editingFile, setEditingFile] = useState<CoordinatorFile | null>(null);
@@ -2101,38 +2149,52 @@ function DashboardContent() {
   // Handle PDF Download / Direct Open (Uses local cache when available, else Google Drive)
   const handleDownloadFile = async (file: CoordinatorFile) => {
     const safeTitle = (file.name || 'document').replace(/[/\\?%*:|"<>]/g, '_');
-    const filename = resolveDocumentFilename(safeTitle, file.file_url || file.file_path);
+
+    if (isAndroidStudentApp() && !isAndroidBridgeReady()) {
+      await waitForAndroidBridgeReady(1200);
+    }
 
     // 1. If already cached in local IndexedDB (uploaded/opened earlier), save directly with 0 network
+    let localCached: Awaited<ReturnType<typeof getOfflineFileBlob>> = null;
     try {
-      const localCached = await getOfflineFileBlob(file.id);
+      localCached = await getOfflineFileBlob(file.id);
+    } catch {}
+    const filename = resolveDocumentFilename(safeTitle, file.file_url || file.file_path, localCached?.mimeType);
+
+    try {
       if (localCached) {
         const bridge =
           typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
             ? (window as any).NoteBaseAndroid
             : null;
-        if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
-          const buf = await localCached.blob.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let binary = '';
-          const chunkSize = 0x8000;
-          for (let i = 0; i < bytes.length; i += chunkSize) {
-            binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-          }
-          const saved = bridge.saveBase64ToDownloads(
-            btoa(binary),
-            filename,
-            localCached.mimeType || 'application/octet-stream'
-          );
-          if (saved) {
-            showToast(`📥 Saved "${filename}" from cache!`);
-            return;
-          }
-          if ((bridge as any).needsStoragePermission?.()) {
-            return;
+        if (isAndroidStudentApp()) {
+          if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
+            const buf = await localCached.blob.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let binary = '';
+            const chunkSize = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+              binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+            }
+            const saved = bridge.saveBase64ToDownloads(
+              btoa(binary),
+              filename,
+              localCached.mimeType || 'application/octet-stream'
+            );
+            if (saved) {
+              showToast(`📥 Saved "${filename}" from cache!`);
+              return;
+            }
+            if ((bridge as any).needsStoragePermission?.()) {
+              return;
+            }
           }
           if (isDeviceOffline()) {
-            showToast('⚠️ Could not export large cached file offline (browser/APK export limit reached). Connect to internet to download.');
+            showToast(
+              localCached.blob.size > 15 * 1024 * 1024
+                ? '⚠️ Offline direct export is limited to 15 MB. Connect to internet to download.'
+                : '⚠️ Could not export offline file. Please allow Storage permission or reconnect.'
+            );
             return;
           }
         } else {
@@ -2158,12 +2220,23 @@ function DashboardContent() {
       normalizeSafeExternalUrl(file.file_url) || normalizeSafeExternalUrl(file.file_path);
     if (safeSource) {
       let downloadUrl = safeSource;
-      const fileIdMatch =
-        safeSource.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
-        (safeSource.includes('drive.google.com') ? safeSource.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
+      if (safeSource.includes('docs.google.com/spreadsheets/d/')) {
+        const sheetId = safeSource.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/)?.[1];
+        if (sheetId) downloadUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=xlsx`;
+      } else if (safeSource.includes('docs.google.com/presentation/d/')) {
+        const slideId = safeSource.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/)?.[1];
+        if (slideId) downloadUrl = `https://docs.google.com/presentation/d/${slideId}/export?format=pptx`;
+      } else if (safeSource.includes('docs.google.com/document/d/')) {
+        const docMatch = safeSource.match(/\/document\/d\/([a-zA-Z0-9_-]+)/)?.[1];
+        if (docMatch) downloadUrl = `https://docs.google.com/document/d/${docMatch}/export?format=pdf`;
+      } else {
+        const fileIdMatch =
+          safeSource.match(/\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+          (safeSource.includes('drive.google.com') ? safeSource.match(/[?&]id=([a-zA-Z0-9_-]+)/) : null);
 
-      if (fileIdMatch && fileIdMatch[1]) {
-        downloadUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
+        if (fileIdMatch && fileIdMatch[1]) {
+          downloadUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${fileIdMatch[1]}&filename=${encodeURIComponent(filename)}&title=${encodeURIComponent(filename)}`;
+        }
       }
       const verifiedDownloadUrl = normalizeSafeExternalUrl(downloadUrl);
       if (!verifiedDownloadUrl) {
@@ -2171,7 +2244,8 @@ function DashboardContent() {
         return;
       }
 
-      const bridge = typeof window !== 'undefined' ? (window as any).NoteBaseAndroid : null;
+      const bridge =
+        typeof window !== 'undefined' && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
       if (bridge?.downloadPdf) {
         try {
           bridge.downloadPdf(file.id, verifiedDownloadUrl, filename);
@@ -2423,7 +2497,9 @@ function DashboardContent() {
     (window as any).__closeNoteBaseModalIfOpen = () => {
       if (previewFile) {
         try {
-          (window as any).NoteBaseAndroid?.closeNativePdf?.();
+          if (isAndroidBridgeReady()) {
+            (window as any).NoteBaseAndroid?.closeNativePdf?.();
+          }
         } catch {}
         setPreviewFile(null);
         return true;

@@ -130,10 +130,27 @@ export interface FileValidationResult {
 }
 
 export function getFileExtension(fileName: string): string {
-  const clean = (fileName || '').trim();
-  const lastDot = clean.lastIndexOf('.');
-  if (lastDot <= 0 || lastDot === clean.length - 1) return '';
-  return clean.slice(lastDot + 1).toLowerCase();
+  const clean = (fileName || '').trim().split('#')[0].split('?')[0];
+  if (!clean) return '';
+
+  let targetSegment = clean;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(clean)) {
+    try {
+      const parsed = new URL(clean);
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      targetSegment = parts.length > 0 ? parts[parts.length - 1] : '';
+    } catch {
+      const parts = clean.split(/[/\\]/).filter(Boolean);
+      targetSegment = parts.length > 0 ? parts[parts.length - 1] : '';
+    }
+  } else if (clean.includes('/') || clean.includes('\\')) {
+    const parts = clean.split(/[/\\]/).filter(Boolean);
+    targetSegment = parts.length > 0 ? parts[parts.length - 1] : '';
+  }
+
+  const lastDot = targetSegment.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === targetSegment.length - 1) return '';
+  return targetSegment.slice(lastDot + 1).toLowerCase();
 }
 
 export function isAllowedExtension(ext?: string): boolean {
@@ -178,7 +195,11 @@ export function isPdfFile(fileName?: string, mimeType?: string): boolean {
 export function resolveDocumentFilename(title: string, sourceFileName?: string, cachedMimeType?: string): string {
   const cleanTitle = (title || 'document').trim() || 'document';
   const cleanSourceName = (sourceFileName || '').split(/[?#]/)[0].trim();
-  const sourceExt = getFileExtension(cleanSourceName) || inferGoogleWorkspaceExt(sourceFileName) || mimeTypeToExtension(cachedMimeType);
+  const rawSourceExt = getFileExtension(cleanSourceName);
+  const sourceExt =
+    (rawSourceExt && isAllowedExtension(rawSourceExt) ? rawSourceExt : '') ||
+    inferGoogleWorkspaceExt(sourceFileName) ||
+    mimeTypeToExtension(cachedMimeType);
   const validSourceExt = sourceExt && ALLOWED_EXTENSIONS.has(sourceExt) ? sourceExt : null;
   if (validSourceExt) {
     const titleExt = getFileExtension(cleanTitle);
@@ -207,7 +228,8 @@ export function detectPreviewFileCategory(
   for (const raw of candidates) {
     if (!raw) continue;
     const withoutQuery = raw.split('#')[0].split('?')[0];
-    const ext = getFileExtension(withoutQuery) || inferGoogleWorkspaceExt(raw);
+    const rawExt = getFileExtension(withoutQuery);
+    const ext = (rawExt && isAllowedExtension(rawExt) ? rawExt : '') || inferGoogleWorkspaceExt(raw);
     if (ext && EXTENSION_MIME_MAP[ext]) {
       return EXTENSION_MIME_MAP[ext].category;
     }
@@ -227,7 +249,8 @@ export function getDocumentBadgeLabel(
 ): string {
   for (const raw of [title, fileUrl, filePath]) {
     if (!raw) continue;
-    const ext = getFileExtension(raw.split('#')[0].split('?')[0]) || inferGoogleWorkspaceExt(raw);
+    const rawExt = getFileExtension(raw.split('#')[0].split('?')[0]);
+    const ext = (rawExt && isAllowedExtension(rawExt) ? rawExt : '') || inferGoogleWorkspaceExt(raw);
     if (ext && EXTENSION_MIME_MAP[ext]) {
       const cat = EXTENSION_MIME_MAP[ext].category;
       if (cat === 'image') return 'IMG';
