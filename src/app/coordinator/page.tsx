@@ -23,6 +23,7 @@ import {
 import { BranchOption, YearOption } from '../../types';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
 import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
+import PortalLegalFooter from '../../components/PortalLegalFooter';
 
 export default function CoordinatorLoginPage() {
   const router = useRouter();
@@ -464,6 +465,8 @@ export default function CoordinatorLoginPage() {
 
 
         </div>
+
+        <PortalLegalFooter portal="coordinator" />
 
       </div>
 

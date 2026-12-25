@@ -24,6 +24,7 @@ import {
 import { BranchOption, SemesterOption, YearOption } from '../types';
 import PortalAboutMenu from '../components/PortalAboutMenu';
 import NoteBaseLogoToggle from '../components/NoteBaseLogoToggle';
+import PortalLegalFooter from '../components/PortalLegalFooter';
 import { isDeviceOffline } from '../lib/offlineCache';
 
 export default function NoteBaseHome() {
@@ -635,6 +636,8 @@ export default function NoteBaseHome() {
           </div>
 
         </div>
+
+        <PortalLegalFooter portal="student" />
 
       </div>
 

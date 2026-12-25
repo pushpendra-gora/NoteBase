@@ -120,6 +120,7 @@ import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadPr
 import PortalAboutMenu from '../../components/PortalAboutMenu';
 import AdminIssuesPanel from '../../components/AdminIssuesPanel';
 import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
+import PortalLegalFooter from '../../components/PortalLegalFooter';
 
 interface AdminMaterial {
   id: string;
@@ -3441,8 +3442,9 @@ export default function AdminPage() {
           <div className="absolute bottom-[-100px] right-[-100px] w-[500px] h-[500px] bg-[#dfd4f6]/60 rounded-full blur-3xl" />
         </div>
 
-        {/* Login Box */}
-        <div className="bg-white rounded-3xl border border-slate-100/90 shadow-[0_12px_40px_rgba(79,70,229,0.08)] max-w-md w-full my-auto p-6 sm:p-8 space-y-6 relative z-10 animate-in fade-in zoom-in-95 duration-200">
+        {/* Login Box & Legal Footer */}
+        <div className="w-full max-w-md mx-auto my-auto flex flex-col items-center relative z-10 py-2 sm:py-4">
+          <div className="bg-white rounded-3xl border border-slate-100/90 shadow-[0_12px_40px_rgba(79,70,229,0.08)] w-full p-6 sm:p-8 space-y-6 relative animate-in fade-in zoom-in-95 duration-200">
           
           {/* Top-Right 3-Dot Menu */}
           <PortalAboutMenu />
@@ -3538,6 +3540,9 @@ export default function AdminPage() {
             </button>
           </form>
 
+          </div>
+
+          <PortalLegalFooter portal="admin" />
         </div>
 
       </div>
