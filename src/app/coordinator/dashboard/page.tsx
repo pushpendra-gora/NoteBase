@@ -160,7 +160,9 @@ function DashboardContent() {
       setEditingLecture(null);
       setPreviewFile(null);
       setEditingFile(null);
-      setDeleteConfirm(null);
+      if (!isDeletingConfirmRef.current) {
+        setDeleteConfirm(null);
+      }
       setVerifiedSession(null);
       setAuthChecked(false);
       await popCoordOverlayBeforeLeave();
@@ -287,6 +289,25 @@ function DashboardContent() {
             await performCoordinatorLogout(true);
           }
         } catch {}
+      } else if (now - lastServerTouchAt >= TOUCH_INTERVAL_MS) {
+        lastServerTouchAt = now;
+        try {
+          const res = await fetch('/api/coordinator/auth', { cache: 'no-store' });
+          if (!res.ok) {
+            await performCoordinatorLogout(true);
+          } else {
+            const data = await res.json().catch(() => null);
+            if (data && data.authenticated === false) {
+              await performCoordinatorLogout(true);
+            }
+          }
+        } catch {}
+      }
+    };
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'notebase_coord_last_activity' && e.newValue === null) {
+        void performCoordinatorLogout(false);
       }
     };
 
@@ -297,12 +318,14 @@ function DashboardContent() {
         checkIdleOrTouch();
       }
     };
+    window.addEventListener('storage', onStorage);
     window.addEventListener('focus', checkIdleOrTouch);
     document.addEventListener('visibilitychange', onVisibility);
     const timer = window.setInterval(checkIdleOrTouch, 30_000);
 
     return () => {
       events.forEach((ev) => window.removeEventListener(ev, markActive));
+      window.removeEventListener('storage', onStorage);
       window.removeEventListener('focus', checkIdleOrTouch);
       document.removeEventListener('visibilitychange', onVisibility);
       window.clearInterval(timer);
@@ -807,6 +830,8 @@ function DashboardContent() {
     onConfirm: () => Promise<void> | void;
   } | null>(null);
   const [isDeletingConfirm, setIsDeletingConfirm] = useState(false);
+  const isDeletingConfirmRef = useRef(false);
+  isDeletingConfirmRef.current = isDeletingConfirm;
 
   // Available semesters for this coordinator's assigned year
   const coordinatorSemesters = useMemo<SemesterOption[]>(() => {
@@ -928,7 +953,9 @@ function DashboardContent() {
       setEditingLecture(null);
       setPreviewFile(null);
       setEditingFile(null);
-      setDeleteConfirm(null);
+      if (!isDeletingConfirmRef.current) {
+        setDeleteConfirm(null);
+      }
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -1501,6 +1528,12 @@ function DashboardContent() {
         }
         if (scope === 'documents' || scope === 'all') {
           syncDashboardCounts(true, true);
+          setLoadedFlags((prev) => ({
+            ...prev,
+            notes: activeNav === 'Notes' ? prev.notes : false,
+            pyqs: activeNav === 'PYQs' ? prev.pyqs : false,
+            labManuals: activeNav === 'Lab Manual' ? prev.labManuals : false,
+          }));
           if (activeNav === 'Notes') syncDocumentsByType('Notes', true, true);
           if (activeNav === 'PYQs') syncDocumentsByType('PYQ', true, true);
           if (activeNav === 'Lab Manual') syncDocumentsByType('Lab Manual', true, true);
@@ -1746,7 +1779,7 @@ function DashboardContent() {
     const isPdfUpload = Boolean(
       selectedFileObj && (isPdfFile(selectedFileObj.name, selectedFileObj.type) || resolvedExt === 'pdf')
     );
-    const uploadStartedAt = Date.now();
+    let uploadStartedAt = Date.now();
     isUploadingRef.current = true;
     setIsUploading(true);
     setUploadProgress(
@@ -1782,6 +1815,9 @@ function DashboardContent() {
             }),
         });
       }
+
+      // Reset timer right after watermarking so speed measurement tracks actual network transfer
+      uploadStartedAt = Date.now();
 
       // 1. Upload watermarked PDF (or untouched Image/HTML) directly from browser to Google Drive (0 bytes through Vercel)
       if (fileToUpload) {
@@ -2019,8 +2055,12 @@ function DashboardContent() {
       editingFile.file_path
     );
     const isOriginalPdf = originalCategory === 'pdf';
+    const pdfSafeTitle = formatted.replace(/\.pdf$/i, '').trim() || formatted;
+    const editedExt = getFileExtension(pdfSafeTitle);
     const finalEditedName = isOriginalPdf
-      ? formatted
+      ? editedExt
+        ? resolveDocumentFilename(pdfSafeTitle, 'document.pdf')
+        : pdfSafeTitle
       : resolveDocumentFilename(formatted, editingFile.name);
 
     setIsSavingEdit(true);

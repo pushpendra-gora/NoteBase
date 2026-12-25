@@ -442,9 +442,45 @@ export async function safeReadJsonBody<T = Record<string, any>>(
     if (contentType && !contentType.includes('application/json') && !contentType.includes('+json')) {
       return { ok: false };
     }
-    const raw = await req.text();
-    if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    const declaredLen = Number(req.headers.get('content-length') || 0);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       return { ok: false };
+    }
+
+    let raw = '';
+    const reader = req.body?.getReader();
+    if (reader) {
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            void reader.cancel().catch(() => {});
+            return { ok: false };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      raw = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+    } else {
+      raw = await req.text();
+      if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        return { ok: false };
+      }
     }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

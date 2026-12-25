@@ -636,6 +636,8 @@ export default function DarkPdfCanvasViewer({
   const isErasingRef = useRef<boolean>(false);
   const strokeRevisionRef = useRef<number>(0);
   const savedRevisionRef = useRef<number>(0);
+  const hasUserEditedStrokesRef = useRef<boolean>(false);
+  const hasUserEditedPrefsRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafDrawRef = useRef<number | null>(null);
   const shapesMenuRef = useRef<HTMLDivElement>(null);
@@ -705,6 +707,7 @@ export default function DarkPdfCanvasViewer({
 
   const updateCustomPrefs = useCallback(
     (updater: (prev: Required<PdfViewerCustomPrefs>) => Required<PdfViewerCustomPrefs>) => {
+      hasUserEditedPrefsRef.current = true;
       const next = updater(customPrefsRef.current);
       customPrefsRef.current = next;
       setCustomPrefs(next);
@@ -721,6 +724,8 @@ export default function DarkPdfCanvasViewer({
     isErasingRef.current = false;
     strokeRevisionRef.current = 0;
     savedRevisionRef.current = 0;
+    hasUserEditedStrokesRef.current = false;
+    hasUserEditedPrefsRef.current = false;
     setConfirmClearAll(false);
     setShowShapesMenu(false);
     setShowCustomizeMenu(false);
@@ -738,27 +743,47 @@ export default function DarkPdfCanvasViewer({
     const targetDocId = docId;
     void loadLocalPdfWorkspace(targetDocId).then((loaded) => {
       if (cancelled || currentDocIdRef.current !== targetDocId) return;
-      if (strokeRevisionRef.current > 0) return;
-      strokesRef.current = loaded.strokes;
-      setStrokes(loaded.strokes);
-      const mergedPrefs: Required<PdfViewerCustomPrefs> = {
-        theme: loaded.prefs?.theme ?? 'default',
-        brightness: loaded.prefs?.brightness ?? 100,
-        contrast: loaded.prefs?.contrast ?? 100,
-        rotation: loaded.prefs?.rotation ?? 0,
-      };
-      customPrefsRef.current = mergedPrefs;
-      setCustomPrefs(mergedPrefs);
-      const matchedOpt = READING_THEME_OPTIONS.find((opt) => opt.id === mergedPrefs.theme);
-      if (typeof matchedOpt?.forceDark === 'boolean') {
-        onRequestDarkModeRef.current?.(matchedOpt.forceDark);
+
+      let resolvedStrokes = loaded.strokes;
+      if (hasUserEditedStrokesRef.current) {
+        if (loaded.strokes.length > 0) {
+          resolvedStrokes = [...loaded.strokes, ...strokesRef.current];
+          strokesRef.current = resolvedStrokes;
+          setStrokes(resolvedStrokes);
+          scheduleAutoSave(resolvedStrokes, customPrefsRef.current);
+        } else {
+          resolvedStrokes = strokesRef.current;
+        }
+      } else {
+        strokesRef.current = loaded.strokes;
+        setStrokes(loaded.strokes);
       }
-      const hasCustom =
-        mergedPrefs.theme !== 'default' ||
-        mergedPrefs.brightness !== 100 ||
-        mergedPrefs.contrast !== 100 ||
-        mergedPrefs.rotation !== 0;
-      setSaveState(loaded.strokes.length > 0 || hasCustom ? 'saved' : 'idle');
+
+      let resolvedPrefs = customPrefsRef.current;
+      if (!hasUserEditedPrefsRef.current) {
+        const mergedPrefs: Required<PdfViewerCustomPrefs> = {
+          theme: loaded.prefs?.theme ?? 'default',
+          brightness: loaded.prefs?.brightness ?? 100,
+          contrast: loaded.prefs?.contrast ?? 100,
+          rotation: loaded.prefs?.rotation ?? 0,
+        };
+        resolvedPrefs = mergedPrefs;
+        customPrefsRef.current = mergedPrefs;
+        setCustomPrefs(mergedPrefs);
+        const matchedOpt = READING_THEME_OPTIONS.find((opt) => opt.id === mergedPrefs.theme);
+        if (typeof matchedOpt?.forceDark === 'boolean') {
+          onRequestDarkModeRef.current?.(matchedOpt.forceDark);
+        }
+      }
+
+      if (!hasUserEditedStrokesRef.current && !hasUserEditedPrefsRef.current) {
+        const hasCustom =
+          resolvedPrefs.theme !== 'default' ||
+          resolvedPrefs.brightness !== 100 ||
+          resolvedPrefs.contrast !== 100 ||
+          resolvedPrefs.rotation !== 0;
+        setSaveState(resolvedStrokes.length > 0 || hasCustom ? 'saved' : 'idle');
+      }
     });
 
     return () => {
@@ -894,6 +919,7 @@ export default function DarkPdfCanvasViewer({
 
   const handleUndo = useCallback(() => {
     if (strokesRef.current.length === 0) return;
+    hasUserEditedStrokesRef.current = true;
     const removed = strokesRef.current[strokesRef.current.length - 1];
     const next = strokesRef.current.slice(0, -1);
     strokesRef.current = next;
@@ -906,6 +932,7 @@ export default function DarkPdfCanvasViewer({
 
   const handleRedo = useCallback(() => {
     if (redoStackRef.current.length === 0) return;
+    hasUserEditedStrokesRef.current = true;
     const restored = redoStackRef.current[redoStackRef.current.length - 1];
     const nextRedo = redoStackRef.current.slice(0, -1);
     redoStackRef.current = nextRedo;
@@ -1325,11 +1352,11 @@ export default function DarkPdfCanvasViewer({
 
         if (finalAngle === 90) {
           pdfPage.drawImage(embeddedPng, {
-            x: 0,
-            y: height,
+            x: width,
+            y: 0,
             width: height,
             height: width,
-            rotate: degrees(270),
+            rotate: degrees(90),
           });
         } else if (finalAngle === 180) {
           pdfPage.drawImage(embeddedPng, {
@@ -1341,11 +1368,11 @@ export default function DarkPdfCanvasViewer({
           });
         } else if (finalAngle === 270) {
           pdfPage.drawImage(embeddedPng, {
-            x: width,
-            y: 0,
+            x: 0,
+            y: height,
             width: height,
             height: width,
-            rotate: degrees(90),
+            rotate: degrees(270),
           });
         } else {
           pdfPage.drawImage(embeddedPng, {
@@ -1403,6 +1430,7 @@ export default function DarkPdfCanvasViewer({
       (s) => s.pageNumber !== pageNumber || !strokeHitTest(s, xNorm, yNorm)
     );
     if (filtered.length !== current.length) {
+      hasUserEditedStrokesRef.current = true;
       strokesRef.current = filtered;
       setStrokes(filtered);
       redoStackRef.current = [];
@@ -1440,6 +1468,7 @@ export default function DarkPdfCanvasViewer({
       nextStrokes = [...strokesRef.current, noteStroke];
     }
 
+    hasUserEditedStrokesRef.current = true;
     strokesRef.current = nextStrokes;
     setStrokes(nextStrokes);
     redoStackRef.current = [];
@@ -1570,6 +1599,7 @@ export default function DarkPdfCanvasViewer({
       }
     }
 
+    hasUserEditedStrokesRef.current = true;
     const nextStrokes = [...strokesRef.current, draft];
     strokesRef.current = nextStrokes;
     setStrokes(nextStrokes);
@@ -1934,7 +1964,7 @@ export default function DarkPdfCanvasViewer({
               {showCustomizeMenu && (
                 <div
                   style={{ touchAction: 'auto' }}
-                  className={`absolute right-0 sm:left-0 sm:right-auto top-full mt-2 w-80 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-8rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-2xl z-50 space-y-3 ${
+                  className={`absolute right-0 lg:left-0 lg:right-auto top-full mt-2 w-80 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-8rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-2xl z-50 space-y-3 ${
                     effectiveDarkMode
                       ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
                       : '!bg-white !border-slate-200 !text-slate-800'
@@ -2227,6 +2257,8 @@ export default function DarkPdfCanvasViewer({
                   type="button"
                   onClick={() => {
                     setConfirmClearAll(false);
+                    hasUserEditedStrokesRef.current = true;
+                    strokeRevisionRef.current += 1;
                     strokesRef.current = [];
                     setStrokes([]);
                     redoStackRef.current = [];
@@ -2267,9 +2299,10 @@ export default function DarkPdfCanvasViewer({
 
             <button
               type="button"
-              onClick={() =>
-                void persistWorkspaceNow(docId, strokesRef.current, customPrefsRef.current)
-              }
+              onClick={() => {
+                strokeRevisionRef.current += 1;
+                void persistWorkspaceNow(docId, strokesRef.current, customPrefsRef.current);
+              }}
               disabled={!docId || saveState === 'saving'}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                 saveState === 'saved'

@@ -1,5 +1,6 @@
-const CACHE_VERSION = 'notebase-shell-v16';
+const CACHE_VERSION = 'notebase-shell-v17';
 const STATIC_CACHE_NAME = 'notebase-static-v1';
+const MAX_STATIC_CACHE_ENTRIES = 160;
 const SHELL_URLS = ['/', '/results', '/download', '/pdf.worker.min.mjs', '/logo.png?v=4', '/favicon.ico?v=4'];
 const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results', '/download']);
 const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|mjs|woff2?|ttf|webmanifest)$/i;
@@ -79,14 +80,27 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys
-          // Keep STATIC_CACHE_NAME across deploys so open tabs don't lose active /_next/static/* chunks
-          .filter((key) => key !== CACHE_VERSION && key !== STATIC_CACHE_NAME)
-          .map((key) => caches.delete(key))
-      );
-    }).then(() => self.clients.claim())
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all([
+          ...keys
+            // Keep STATIC_CACHE_NAME across deploys so open tabs don't lose active /_next/static/* chunks
+            .filter((key) => key !== CACHE_VERSION && key !== STATIC_CACHE_NAME)
+            .map((key) => caches.delete(key)),
+          caches
+            .open(STATIC_CACHE_NAME)
+            .then(async (staticCache) => {
+              const reqs = await staticCache.keys();
+              if (reqs.length > MAX_STATIC_CACHE_ENTRIES) {
+                const excess = reqs.slice(0, reqs.length - MAX_STATIC_CACHE_ENTRIES);
+                await Promise.all(excess.map((req) => staticCache.delete(req)));
+              }
+            })
+            .catch(() => {}),
+        ])
+      )
+      .then(() => self.clients.claim())
   );
 });
 
@@ -128,20 +142,33 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Page navigations ('/', '/results?...', '/download'): Network-First with clean route-specific shell fallback
+  // Page navigations ('/', '/results?...', '/download'): Network-First with timeout & clean route-specific shell fallback
   if (request.mode === 'navigate') {
     const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
     event.respondWith(
       caches.open(CACHE_VERSION).then(async (cache) => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timerId = controller ? setTimeout(() => controller.abort(), 8000) : null;
         try {
-          const response = await fetch(request);
+          const response = await fetch(
+            controller ? new Request(request, { signal: controller.signal }) : request
+          );
+          if (timerId) clearTimeout(timerId);
           const ct = (response.headers.get('content-type') || '').toLowerCase();
+          if (response.status >= 500 && isPublicShellRoute) {
+            const fallbackPath = url.pathname === '/results' ? '/results' : url.pathname;
+            const shell = await cache.match(fallbackPath, { ignoreSearch: true });
+            if (shell && (shell.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+              return shell;
+            }
+          }
           if (isCacheableStaticResponse(response) && isPublicShellRoute && ct.includes('text/html')) {
             const shellKey = url.pathname === '/results' ? '/results' : url.pathname;
             event.waitUntil(cache.put(shellKey, response.clone()));
           }
           return response;
         } catch {
+          if (timerId) clearTimeout(timerId);
           if (isPublicShellRoute) {
             const fallbackPath = url.pathname === '/results' ? '/results' : url.pathname;
             const shell = await cache.match(fallbackPath, { ignoreSearch: true });
@@ -175,7 +202,9 @@ self.addEventListener('fetch', (event) => {
             controller ? new Request(request, { signal: controller.signal }) : request
           );
           if (timerId) clearTimeout(timerId);
-          if (isCacheableStaticResponse(response) && isPublicShellRoute) {
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          const isValidRscType = !ct.includes('text/html');
+          if (isCacheableStaticResponse(response) && isPublicShellRoute && isValidRscType) {
             const cache = await caches.open(CACHE_VERSION);
             event.waitUntil(cache.put(rscKey, response.clone()));
           }
@@ -205,7 +234,18 @@ self.addEventListener('fetch', (event) => {
       const cached = await cache.match(request);
       const fetchPromise = fetch(request)
         .then(async (response) => {
-          if (isCacheableStaticResponse(response)) {
+          const ct = (response.headers.get('content-type') || '').toLowerCase();
+          const isValidStaticMime =
+            !ct.includes('text/html') &&
+            (ct.includes('javascript') ||
+              ct.includes('css') ||
+              ct.includes('image/') ||
+              ct.includes('font') ||
+              ct.includes('wasm') ||
+              ct.includes('json') ||
+              ct.includes('manifest') ||
+              ct.includes('octet-stream'));
+          if (isCacheableStaticResponse(response) && isValidStaticMime) {
             await cache.put(request, response.clone());
           }
           return response;

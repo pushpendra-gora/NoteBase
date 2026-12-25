@@ -241,7 +241,14 @@ export async function PATCH(req: NextRequest) {
     }
     const body = parsed.body;
     const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const hasStatusField = body.status !== undefined && body.status !== null;
     const status = body.status === 'Resolved' ? 'Resolved' : body.status === 'Open' ? 'Open' : null;
+    if (hasStatusField && status === null) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid issue status. Must be "Open" or "Resolved".' },
+        { status: 400 }
+      );
+    }
     const adminReply =
       typeof body.admin_reply === 'string' ? body.admin_reply.trim().slice(0, 2000) || null : undefined;
 

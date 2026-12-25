@@ -182,6 +182,12 @@ export async function addNoteBaseLogoWatermark(
     return file;
   }
 
+  // Skip full-buffer AST watermarking above 60 MB so 60-500 MB Drive uploads stream cleanly without tab OOM crashes
+  const MAX_WATERMARK_PDF_BYTES = 60 * 1024 * 1024;
+  if (file.size > MAX_WATERMARK_PDF_BYTES) {
+    return file;
+  }
+
   const pdfBuffer = await file.arrayBuffer();
   const headerSlice = new TextDecoder('latin1').decode(new Uint8Array(pdfBuffer, 0, Math.min(1024, pdfBuffer.byteLength)));
   if (!headerSlice.includes('%PDF-')) {

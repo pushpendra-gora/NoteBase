@@ -153,7 +153,15 @@ public class PdfCacheManager {
         if (docId == null || docId.trim().isEmpty()) {
             return "unknown_doc";
         }
-        return docId.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
+        String clean = docId.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
+        clean = clean.replaceAll("^\\.+|\\.+$", "");
+        if (clean.isEmpty()) {
+            return "unknown_doc";
+        }
+        if (clean.length() > 120) {
+            clean = clean.substring(0, 120);
+        }
+        return clean;
     }
 
     public static String resolveWorkspaceExportUrl(String rawUrl) {
@@ -222,8 +230,11 @@ public class PdfCacheManager {
             return "drive.google.com".equals(lower)
                     || "drive.usercontent.google.com".equals(lower)
                     || "docs.google.com".equals(lower)
-                    || "lh3.googleusercontent.com".equals(lower)
+                    || "docs.googleusercontent.com".equals(lower)
+                    || lower.matches("^lh[3-9]\\.googleusercontent\\.com$")
                     || (lower.startsWith("doc-") && lower.endsWith(".googleusercontent.com"))
+                    || lower.endsWith(".supabase.co")
+                    || lower.endsWith(".supabase.in")
                     || "notebase-sigma.vercel.app".equals(lower);
         } catch (Exception ignored) {
             return false;
@@ -955,6 +966,8 @@ public class PdfCacheManager {
                                                 || headerLower.endsWith(".gif")
                                                 || headerLower.endsWith(".pptx")
                                                 || headerLower.endsWith(".ppt")
+                                                || headerLower.endsWith(".docx")
+                                                || headerLower.endsWith(".doc")
                                                 || headerLower.endsWith(".xlsx")
                                                 || headerLower.endsWith(".xls")
                                                 || headerLower.endsWith(".csv")
@@ -963,6 +976,8 @@ public class PdfCacheManager {
                                 boolean expectsStructuredOrImage = origMimeLower.startsWith("image/")
                                         || origMimeLower.contains("presentation")
                                         || origMimeLower.contains("powerpoint")
+                                        || origMimeLower.contains("wordprocessingml")
+                                        || origMimeLower.contains("msword")
                                         || origMimeLower.contains("spreadsheet")
                                         || origMimeLower.contains("excel")
                                         || origMimeLower.contains("csv")
@@ -975,6 +990,8 @@ public class PdfCacheManager {
                                                 || desiredLower.endsWith(".gif")
                                                 || desiredLower.endsWith(".pptx")
                                                 || desiredLower.endsWith(".ppt")
+                                                || desiredLower.endsWith(".docx")
+                                                || desiredLower.endsWith(".doc")
                                                 || desiredLower.endsWith(".xlsx")
                                                 || desiredLower.endsWith(".xls")
                                                 || desiredLower.endsWith(".csv")
@@ -1236,6 +1253,8 @@ public class PdfCacheManager {
                 || lower.endsWith(".htm")
                 || lower.endsWith(".pptx")
                 || lower.endsWith(".ppt")
+                || lower.endsWith(".docx")
+                || lower.endsWith(".doc")
                 || lower.endsWith(".xlsx")
                 || lower.endsWith(".xls")
                 || lower.endsWith(".csv")
@@ -1260,6 +1279,8 @@ public class PdfCacheManager {
         if ("text/html".equals(m) || "application/xhtml+xml".equals(m)) return ".html";
         if ("application/vnd.openxmlformats-officedocument.presentationml.presentation".equals(m)) return ".pptx";
         if ("application/vnd.ms-powerpoint".equals(m)) return ".ppt";
+        if ("application/vnd.openxmlformats-officedocument.wordprocessingml.document".equals(m)) return ".docx";
+        if ("application/msword".equals(m)) return ".doc";
         if ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".equals(m)) return ".xlsx";
         if ("application/vnd.ms-excel".equals(m)) return ".xls";
         if ("text/csv".equals(m) || "application/csv".equals(m) || "text/x-csv".equals(m)) return ".csv";
@@ -1277,6 +1298,8 @@ public class PdfCacheManager {
             if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
             if (lower.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
             if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+            if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            if (lower.endsWith(".doc")) return "application/msword";
             if (lower.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
             if (lower.endsWith(".csv")) return "text/csv";
@@ -1394,6 +1417,8 @@ public class PdfCacheManager {
                                     || lowerRaw.contains(".gif")
                                     || lowerRaw.contains(".pptx")
                                     || lowerRaw.contains(".ppt")
+                                    || lowerRaw.contains(".docx")
+                                    || lowerRaw.contains(".doc")
                                     || lowerRaw.contains(".xlsx")
                                     || lowerRaw.contains(".xls")
                                     || lowerRaw.contains(".csv")
@@ -1413,16 +1438,18 @@ public class PdfCacheManager {
                                 }
                                 String lowerHtml = htmlPreview.toLowerCase(Locale.US);
                                 boolean isDriveInterstitialOrAuth = expectsNonHtmlAsset
-                                        || htmlPreview.contains("accounts.google.com")
-                                        || htmlPreview.contains("ServiceLogin")
-                                        || htmlPreview.contains("Sign in - Google Accounts")
-                                        || htmlPreview.contains("Virus scan warning")
-                                        || htmlPreview.contains("drive.google.com/uc")
-                                        || htmlPreview.contains("Quota exceeded")
+                                        || lowerHtml.contains("accounts.google.com")
+                                        || lowerHtml.contains("servicelogin")
+                                        || lowerHtml.contains("sign in - google accounts")
+                                        || lowerHtml.contains("virus scan warning")
+                                        || lowerHtml.contains("drive.google.com/uc")
+                                        || lowerHtml.contains("drive.usercontent.google.com/download")
+                                        || lowerHtml.contains("quota exceeded")
+                                        || lowerHtml.contains("too many users have viewed or downloaded")
                                         || lowerHtml.contains("you need access")
                                         || lowerHtml.contains("request access")
                                         || lowerHtml.contains("file you have requested does not exist")
-                                        || htmlPreview.contains("Google Drive - ");
+                                        || lowerHtml.contains("google drive - ");
                                 if (isDriveInterstitialOrAuth) {
                                     break;
                                 }

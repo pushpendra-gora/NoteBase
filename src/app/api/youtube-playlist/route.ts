@@ -19,11 +19,40 @@ async function readBoundedText(res: Response, maxBytes = YT_MAX_RESPONSE_BYTES):
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
     throw new Error('Upstream response too large');
   }
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    throw new Error('Upstream response exceeded size limit');
+  const reader = res.body?.getReader();
+  if (!reader) {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      throw new Error('Upstream response exceeded size limit');
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(buf);
   }
-  return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new Error('Upstream response exceeded size limit');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
 }
 
 function extractBalancedJsonObject(source: string, startBraceIdx: number): string | null {

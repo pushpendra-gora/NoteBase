@@ -157,18 +157,23 @@ export async function POST(req: NextRequest) {
 
       const cleanId = id.trim();
       const ipKey = `admin-login:${getClientIp(req)}`;
-      const ipLimit = await checkPersistentRateLimit(client, ipKey);
-      if (!ipLimit.allowed) {
+      const accountKey = `admin-login-id:${cleanId.toLowerCase()}`;
+      const [ipLimit, accountLimit] = await Promise.all([
+        checkPersistentRateLimit(client, ipKey),
+        checkPersistentRateLimit(client, accountKey),
+      ]);
+      if (!ipLimit.allowed || !accountLimit.allowed) {
+        const retrySec = Math.max(ipLimit.retryAfterSec || 0, accountLimit.retryAfterSec || 0);
         await notifyAdminLoginAttempt(req, {
           success: false,
           adminId: cleanId,
           outcome: 'rate_limited',
-          detail: `Login attempt from throttled IP (${formatRetryDuration(ipLimit.retryAfterSec)} remaining).`,
+          detail: `Login attempt throttled (${formatRetryDuration(retrySec)} remaining).`,
         });
         return NextResponse.json(
           {
             success: false,
-            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(ipLimit.retryAfterSec)}.`,
+            error: `Too many wrong login attempts. Please try again after ${formatRetryDuration(retrySec)}.`,
           },
           { status: 429 }
         );
@@ -195,18 +200,22 @@ export async function POST(req: NextRequest) {
           : (await verifyDummyPasswordAsync(), false);
 
       if (!isIdMatch || !isPassMatch || !creds) {
-        const ipAttempt = await recordPersistentFailedAttempt(client, ipKey);
-        if (ipAttempt.locked) {
+        const [ipAttempt, accountAttempt] = await Promise.all([
+          recordPersistentFailedAttempt(client, ipKey),
+          recordPersistentFailedAttempt(client, accountKey),
+        ]);
+        if (ipAttempt.locked || accountAttempt.locked) {
+          const retrySec = Math.max(ipAttempt.retryAfterSec || 0, accountAttempt.retryAfterSec || 0);
           await notifyAdminLoginAttempt(req, {
             success: false,
             adminId: cleanId,
             outcome: 'wrong_credentials_locked',
-            detail: `Invalid Admin ID/Password triggered IP lockout (${formatRetryDuration(ipAttempt.retryAfterSec)}).`,
+            detail: `Invalid Admin ID/Password triggered lockout (${formatRetryDuration(retrySec)}).`,
           });
           return NextResponse.json(
             {
               success: false,
-              error: `Too many incorrect login attempts. Please try again after ${formatRetryDuration(ipAttempt.retryAfterSec)}.`,
+              error: `Too many incorrect login attempts. Please try again after ${formatRetryDuration(retrySec)}.`,
             },
             { status: 429 }
           );
@@ -228,6 +237,7 @@ export async function POST(req: NextRequest) {
 
       await Promise.all([
         resetPersistentRateLimit(client, ipKey),
+        resetPersistentRateLimit(client, accountKey),
         upgradeAdminPasswordHash(client, creds.id, password, creds.password),
       ]);
 

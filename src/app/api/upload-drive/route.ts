@@ -555,21 +555,23 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        // Fetch ONLY the first 4 KB from Google Drive to verify magic bytes & content safety server-side (fail-closed)
+        // Fetch the header bytes from Google Drive to verify magic bytes & HTML tag safety (up to 64 KB for HTML, 4 KB otherwise)
+        const headRangeEnd = isHtmlUpload ? 65535 : 4095;
+        const headSliceLimit = isHtmlUpload ? 65536 : 4096;
         try {
           const headRes = await fetch(
             `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
             {
               headers: {
                 Authorization: `Bearer ${metaTokenJson.accessToken}`,
-                Range: 'bytes=0-4095',
+                Range: `bytes=0-${headRangeEnd}`,
               },
               signal: AbortSignal.timeout(10_000),
             }
           );
           if (headRes.ok || headRes.status === 206) {
             const headBuf = await headRes.arrayBuffer();
-            const headBytes = new Uint8Array(headBuf.slice(0, 4096));
+            const headBytes = new Uint8Array(headBuf.slice(0, headSliceLimit));
             const sigCheck = inspectFileSignatureAndContent(
               resolvedDriveName,
               driveMeta?.mimeType || undefined,
@@ -616,17 +618,30 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        const finRes = await fetch(targetScriptUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'finalizeFile',
-            fileId: cleanFileId,
-            ...(scriptSecret ? { secret: scriptSecret } : {}),
-          }),
-          redirect: 'follow',
-          signal: AbortSignal.timeout(12_000),
-        });
+        let finRes: Response;
+        try {
+          finRes = await fetch(targetScriptUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({
+              action: 'finalizeFile',
+              fileId: cleanFileId,
+              ...(scriptSecret ? { secret: scriptSecret } : {}),
+            }),
+            redirect: 'follow',
+            signal: AbortSignal.timeout(12_000),
+          });
+        } catch {
+          await releaseReservedJti();
+          return NextResponse.json(
+            {
+              success: false,
+              retryable: true,
+              error: 'Google Apps Script timed out during finalization. Please retry.',
+            },
+            { status: 502 }
+          );
+        }
         const finText = await finRes.text();
         if (isGoogleLoginHtml(finText)) {
           await deleteOrphanDriveFile();
@@ -646,6 +661,17 @@ export async function POST(req: NextRequest) {
         } catch {}
 
         if (!finRes.ok || !finJson || finJson.success !== true) {
+          if (finRes.status >= 500 || finRes.status === 429 || !finRes.ok) {
+            await releaseReservedJti();
+            return NextResponse.json(
+              {
+                success: false,
+                retryable: true,
+                error: 'Google Drive finalize temporarily failed on Apps Script. Please retry.',
+              },
+              { status: 502 }
+            );
+          }
           await deleteOrphanDriveFile();
           return NextResponse.json(
             {

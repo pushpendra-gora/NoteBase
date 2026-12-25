@@ -928,6 +928,10 @@ export async function loadLocalPdfWorkspace(docId: string): Promise<PdfWorkspace
       saveAnnotationsToIdb(docId, diskStrokes, diskUpdatedAt || Date.now(), diskPrefs).catch(() => {});
       return { strokes: diskStrokes, ...(diskPrefs ? { prefs: diskPrefs } : {}) };
     }
+    if (diskUpdatedAt > 0 || idbRec) {
+      saveAnnotationsToIdb(docId, [], diskUpdatedAt || Date.now(), undefined).catch(() => {});
+    }
+    return { strokes: [] };
   }
   return idbRec
     ? { strokes: idbRec.strokes, ...(idbRec.prefs ? { prefs: idbRec.prefs } : {}) }

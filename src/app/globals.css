@@ -139,7 +139,8 @@ html.dark .bg-slate-200\/70 {
 }
 
 /* Hover backgrounds */
-html.dark .hover\:bg-white:hover {
+html.dark .hover\:bg-white:hover,
+html.dark .hover\:bg-white\/60:hover {
   background-color: #18181c !important;
 }
 
@@ -266,6 +267,7 @@ html.dark .hover\:text-slate-900:hover {
   color: #ffffff !important;
 }
 
+html.dark .hover\:text-slate-800:hover,
 html.dark .hover\:text-slate-700:hover,
 html.dark .hover\:text-slate-600:hover {
   color: #f4f4f5 !important;
@@ -319,8 +321,10 @@ html.dark .border-indigo-200\/60 {
   border-color: rgba(255, 255, 255, 0.18) !important;
 }
 
+html.dark .text-indigo-950,
 html.dark .text-indigo-900,
 html.dark .text-indigo-800,
+html.dark .text-indigo-800\/80,
 html.dark .text-indigo-700,
 html.dark .text-indigo-600,
 html.dark .text-indigo-500 {
@@ -383,8 +387,11 @@ html.dark .border-rose-200 {
   border-color: rgba(248, 113, 113, 0.3) !important;
 }
 
+html.dark .text-red-900,
+html.dark .text-red-800,
 html.dark .text-red-700,
 html.dark .text-red-600,
+html.dark .text-rose-900,
 html.dark .text-rose-800,
 html.dark .text-rose-700 {
   color: #fca5a5 !important;

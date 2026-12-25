@@ -6,13 +6,13 @@ const CSP_HEADER = [
   "form-action 'self'",
   "object-src 'self' blob:",
   "frame-ancestors 'self'",
-  isDev ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'" : "script-src 'self' 'unsafe-inline'",
+  isDev ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'" : "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
   "worker-src 'self' blob:",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data: https:",
   "connect-src 'self' blob: http://127.0.0.1:* https://*.supabase.co https://*.supabase.in https://www.googleapis.com https://drive.google.com https://docs.google.com https://drive.usercontent.google.com https://lh3.googleusercontent.com https://*.googleusercontent.com",
-  "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://www.youtube.com https://www.youtube-nocookie.com",
+  "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://youtube.com https://www.youtube.com https://www.youtube-nocookie.com",
 ].join('; ');
 
 /** @type {import('next').NextConfig} */

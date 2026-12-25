@@ -2608,7 +2608,7 @@ function ResultsContent() {
               <div
                 className={`relative bg-black flex items-center justify-center overflow-hidden ${
                   isPlaylistLecture && !isPseudoFullscreen
-                    ? 'w-full aspect-video shrink-0 lg:shrink lg:flex-1 lg:aspect-auto lg:min-h-[420px] landscape:h-full landscape:flex-1 landscape:aspect-auto lg:landscape:h-auto'
+                    ? 'w-full aspect-video shrink-0 lg:shrink lg:flex-1 lg:aspect-auto lg:min-h-0 landscape:h-full landscape:flex-1 landscape:aspect-auto lg:landscape:h-auto'
                     : 'w-full flex-1 aspect-video landscape:aspect-auto landscape:h-full'
                 }`}
               >

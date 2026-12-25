@@ -24,7 +24,8 @@ function isAllowedUpstreamUrl(rawUrl: string): boolean {
       h === 'drive.google.com' ||
       h === 'drive.usercontent.google.com' ||
       h === 'docs.google.com' ||
-      h === 'lh3.googleusercontent.com' ||
+      h === 'docs.googleusercontent.com' ||
+      /^lh[3-9]\.googleusercontent\.com$/.test(h) ||
       (h.startsWith('doc-') && h.endsWith('.googleusercontent.com')) ||
       h.endsWith('.supabase.co') ||
       h.endsWith('.supabase.in')
@@ -239,15 +240,17 @@ export async function GET(req: NextRequest) {
             trimmedLower.startsWith('<!doctype html') ||
             trimmedLower.startsWith('<html');
 
-          if (looksHtml && driveId) {
+          if (looksHtml && (driveId || workspaceExportUrl)) {
             const fullHtml =
               merged.byteLength <= 2 * 1024 * 1024
                 ? new TextDecoder('utf-8', { fatal: false }).decode(merged)
                 : headStr;
-            const confirmUrl = extractDriveConfirmUrl(fullHtml, driveId);
-            if (confirmUrl && confirmUrl !== currentUrl && isAllowedUpstreamUrl(confirmUrl)) {
-              currentUrl = confirmUrl;
-              continue;
+            if (driveId) {
+              const confirmUrl = extractDriveConfirmUrl(fullHtml, driveId);
+              if (confirmUrl && confirmUrl !== currentUrl && isAllowedUpstreamUrl(confirmUrl)) {
+                currentUrl = confirmUrl;
+                continue;
+              }
             }
             if (looksLikeDriveErrorHtml(fullHtml)) {
               break;
@@ -290,14 +293,20 @@ export async function GET(req: NextRequest) {
             }
           }
 
+          const responseHeaders: Record<string, string> = {
+            'Content-Type': finalCt,
+            'Content-Length': String(merged.byteLength),
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'; script-src 'none'",
+            'Cache-Control': 'private, max-age=3600',
+          };
+          if (finalCt.includes('html') || finalCt.includes('svg') || finalCt.includes('xml')) {
+            responseHeaders['Content-Disposition'] = 'attachment';
+          }
+
           return new NextResponse(merged, {
             status: 200,
-            headers: {
-              'Content-Type': finalCt,
-              'Content-Length': String(merged.byteLength),
-              'X-Content-Type-Options': 'nosniff',
-              'Cache-Control': 'private, max-age=3600',
-            },
+            headers: responseHeaders,
           });
         } catch {
           break;

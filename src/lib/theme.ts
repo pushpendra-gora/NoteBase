@@ -68,6 +68,11 @@ export function useNoteBaseTheme(): {
     const domDark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
     if ((initial === 'dark') !== domDark) {
       applyNoteBaseTheme(initial);
+    } else if (isAndroidBridgeReady()) {
+      try {
+        const bridge = (window as unknown as { NoteBaseAndroid?: { setAppDarkMode?: (d: boolean) => void } }).NoteBaseAndroid;
+        bridge?.setAppDarkMode?.(initial === 'dark');
+      } catch {}
     }
     setTheme(initial);
 

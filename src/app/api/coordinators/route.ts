@@ -176,6 +176,7 @@ export async function POST(req: NextRequest) {
         .from('coordinators')
         .select('id, name, branch, year, password')
         .eq('year', cleanYear)
+        .order('id', { ascending: true })
     );
     if (sameYearErr) {
       console.error('Coordinators POST lookup error:', sameYearErr);
@@ -426,6 +427,7 @@ export async function PUT(req: NextRequest) {
             .from('coordinators')
             .select('id, name, branch, year, password')
             .eq('year', targetYear)
+            .order('id', { ascending: true })
         );
         if (sameYearErr) {
           console.error('Coordinators PUT password check error:', sameYearErr);

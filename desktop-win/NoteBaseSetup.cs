@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Management;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -119,13 +120,47 @@ namespace NoteBaseSetup
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
+        private static HashSet<uint> FindPortalBrowserPids(string webProfileDir)
+        {
+            var pids = new HashSet<uint>();
+            if (string.IsNullOrEmpty(webProfileDir)) return pids;
+            string normalizedProfile = Path.GetFullPath(webProfileDir).TrimEnd(Path.DirectorySeparatorChar);
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'"))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementObject obj in results)
+                    {
+                        try
+                        {
+                            string cmd = obj["CommandLine"] as string;
+                            if (!string.IsNullOrEmpty(cmd)
+                                && cmd.IndexOf(normalizedProfile, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                object pidObj = obj["ProcessId"];
+                                if (pidObj != null)
+                                {
+                                    pids.Add(Convert.ToUInt32(pidObj));
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { try { obj.Dispose(); } catch { } }
+                    }
+                }
+            }
+            catch { }
+            return pids;
+        }
+
         private static void ClosePortalBrowserWindows(bool includeCompanionWindows)
         {
             const uint WM_CLOSE = 0x0010;
+            string webProfileDir = Path.Combine(GetDefaultInstallDir(), "WebProfile");
+            HashSet<uint> portalPids = FindPortalBrowserPids(webProfileDir);
             bool closedAny = false;
-            var portalPids = new HashSet<uint>();
-            var allChromiumWindows = new List<KeyValuePair<IntPtr, string>>();
-            var windowPids = new Dictionary<IntPtr, uint>();
             try
             {
                 EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
@@ -134,43 +169,38 @@ namespace NoteBaseSetup
                     var cls = new StringBuilder(128);
                     GetClassName(hWnd, cls, cls.Capacity);
                     if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)) return true;
+                    uint wPid = 0;
+                    GetWindowThreadProcessId(hWnd, out wPid);
+                    if (portalPids.Count > 0)
+                    {
+                        if (wPid > 0 && portalPids.Contains(wPid))
+                        {
+                            PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                            closedAny = true;
+                        }
+                        return true;
+                    }
                     int len = GetWindowTextLength(hWnd);
                     if (len <= 0) return true;
                     var sb = new StringBuilder(len + 1);
                     GetWindowText(hWnd, sb, sb.Capacity);
                     string title = sb.ToString();
-                    uint wPid = 0;
-                    GetWindowThreadProcessId(hWnd, out wPid);
-                    allChromiumWindows.Add(new KeyValuePair<IntPtr, string>(hWnd, title));
-                    windowPids[hWnd] = wPid;
-                    if (title.IndexOf(SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase) >= 0
-                        && title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) < 0)
+                    if (string.Equals(title, SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (wPid > 0) portalPids.Add(wPid);
                         PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                         closedAny = true;
                     }
                     return true;
                 }, IntPtr.Zero);
 
-                if (includeCompanionWindows)
+                if (closedAny)
                 {
-                    foreach (var entry in allChromiumWindows)
+                    for (int wait = 0; wait < 12; wait++)
                     {
-                        uint wPid = windowPids[entry.Key];
-                        string title = entry.Value;
-                        bool samePortalBrowser = wPid > 0 && portalPids.Contains(wPid);
-                        bool isGeminiOrSignIn =
-                            title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0
-                            || title.IndexOf("Sign in - Google", StringComparison.OrdinalIgnoreCase) >= 0;
-                        if (samePortalBrowser || isGeminiOrSignIn)
-                        {
-                            PostMessage(entry.Key, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                            closedAny = true;
-                        }
+                        Thread.Sleep(350);
+                        if (FindPortalBrowserPids(webProfileDir).Count == 0) break;
                     }
                 }
-                if (closedAny) Thread.Sleep(1100);
             }
             catch { }
         }
@@ -283,6 +313,7 @@ namespace NoteBaseSetup
             string appExePath = Path.Combine(installDir, SetupMeta.AppExeName);
             string iconPath = Path.Combine(installDir, "app.ico");
             string uninstallExePath = Path.Combine(installDir, "Uninstall.exe");
+            string bridgeMetaPath = Path.Combine(installDir, "cache-bridge.json");
             string selfExe = Assembly.GetExecutingAssembly().Location ?? "";
             bool runningInstalledUninstall = !string.IsNullOrEmpty(selfExe)
                 && string.Equals(Path.GetFullPath(selfExe), Path.GetFullPath(uninstallExePath), StringComparison.OrdinalIgnoreCase);
@@ -290,6 +321,7 @@ namespace NoteBaseSetup
             {
                 if (File.Exists(appExePath)) File.Delete(appExePath);
                 if (File.Exists(iconPath)) File.Delete(iconPath);
+                if (File.Exists(bridgeMetaPath)) File.Delete(bridgeMetaPath);
                 if (!runningInstalledUninstall && File.Exists(uninstallExePath)) File.Delete(uninstallExePath);
                 if (removeProfileData)
                 {
@@ -297,7 +329,7 @@ namespace NoteBaseSetup
                     string fileCache = Path.Combine(installDir, "FileCache");
                     if (Directory.Exists(webProfile))
                     {
-                        for (int retry = 0; retry < 3; retry++)
+                        for (int retry = 0; retry < 6; retry++)
                         {
                             try
                             {
@@ -306,7 +338,7 @@ namespace NoteBaseSetup
                             }
                             catch
                             {
-                                Thread.Sleep(450);
+                                Thread.Sleep(500);
                             }
                         }
                     }
@@ -332,8 +364,8 @@ namespace NoteBaseSetup
                     string systemCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
                     string targetUninstall = runningFromInstallDir ? selfExe : uninstallExePath;
                     string cmdArgs = removeProfileData
-                        ? string.Format("/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{0}\"", installDir)
-                        : string.Format("/c ping 127.0.0.1 -n 3 > nul & del /f /q \"{0}\" 2>nul & rmdir \"{1}\" 2>nul", targetUninstall, installDir);
+                        ? string.Format("/c ping 127.0.0.1 -n 4 > nul & rmdir /s /q \"{0}\"", installDir)
+                        : string.Format("/c ping 127.0.0.1 -n 4 > nul & del /f /q \"{0}\" 2>nul & rmdir \"{1}\" 2>nul", targetUninstall, installDir);
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = File.Exists(systemCmd) ? systemCmd : "cmd.exe",

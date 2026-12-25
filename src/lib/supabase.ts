@@ -109,14 +109,16 @@ export async function fetchRangeChunked<T = any>(
   buildQuery: () => any,
   start: number,
   end: number,
-  pageSize = SUPABASE_PAGE_SIZE
+  pageSize = SUPABASE_PAGE_SIZE,
+  maxRows = 20000
 ): Promise<{ data: T[]; error: any }> {
   if (end < start) return { data: [], error: null };
   const results: T[] = [];
   let cursor = Math.max(0, start);
+  const effectiveEnd = Math.min(end, cursor + Math.max(1, maxRows) - 1);
 
-  while (cursor <= end) {
-    const chunkEnd = Math.min(end, cursor + pageSize - 1);
+  while (cursor <= effectiveEnd && results.length < maxRows) {
+    const chunkEnd = Math.min(effectiveEnd, cursor + pageSize - 1);
     const { data, error } = await buildQuery().range(cursor, chunkEnd);
     if (error) return { data: results, error };
     if (!Array.isArray(data) || data.length === 0) break;
@@ -125,7 +127,7 @@ export async function fetchRangeChunked<T = any>(
     cursor = chunkEnd + 1;
   }
 
-  return { data: results, error: null };
+  return { data: results.slice(0, maxRows), error: null };
 }
 
 /**

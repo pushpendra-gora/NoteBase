@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Management;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -525,7 +526,8 @@ namespace NoteBaseDesktop
                         bool shouldClear = false;
                         try
                         {
-                            var parsedPayload = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
+                            var serializer = new JavaScriptSerializer { MaxJsonLength = MAX_ANNOTATION_BODY_BYTES };
+                            var parsedPayload = serializer.Deserialize<Dictionary<string, object>>(rawJson);
                             if (parsedPayload == null)
                             {
                                 WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Invalid JSON payload\"}");
@@ -711,17 +713,34 @@ namespace NoteBaseDesktop
 
         private static void AtomicReplaceFile(string tmpPath, string targetPath)
         {
-            if (File.Exists(targetPath))
+            for (int attempt = 0; attempt < 2; attempt++)
             {
                 try
                 {
-                    File.Replace(tmpPath, targetPath, null);
+                    if (File.Exists(targetPath))
+                    {
+                        try
+                        {
+                            File.Replace(tmpPath, targetPath, null);
+                            return;
+                        }
+                        catch { }
+                        File.Delete(targetPath);
+                    }
+                    File.Move(tmpPath, targetPath);
                     return;
                 }
-                catch { }
-                File.Delete(targetPath);
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt == 0) { Thread.Sleep(60); continue; }
+                    throw;
+                }
+                catch (IOException)
+                {
+                    if (attempt == 0) { Thread.Sleep(60); continue; }
+                    throw;
+                }
             }
-            File.Move(tmpPath, targetPath);
         }
 
         private static void CleanupStaleTempFiles()
@@ -1109,18 +1128,16 @@ namespace NoteBaseDesktop
             if (bytes == null || bytes.Length == 0) return false;
             int len = Math.Min(bytes.Length, 4096);
             string preview = Encoding.UTF8.GetString(bytes, 0, len).ToLowerInvariant();
-            if (preview.Contains("accounts.google.com")
+            return preview.Contains("accounts.google.com")
                 || preview.Contains("servicelogin")
                 || preview.Contains("sign in - google accounts")
                 || preview.Contains("virus scan warning")
                 || preview.Contains("quota exceeded")
+                || preview.Contains("too many users have viewed or downloaded")
                 || preview.Contains("you need access")
                 || preview.Contains("request access")
-                || preview.Contains("file you have requested does not exist"))
-            {
-                return true;
-            }
-            return LooksLikeHtml(bytes, mime);
+                || preview.Contains("file you have requested does not exist")
+                || preview.Contains("drive.usercontent.google.com/download");
         }
 
         private static string SniffMimeFromBytes(byte[] bytes, string reportedMime, string expectedCategory)
@@ -1586,6 +1603,39 @@ namespace NoteBaseDesktop
 
     internal static class Program
     {
+        private static bool IsProfileBrowserProcessAlive(string profileDir)
+        {
+            if (string.IsNullOrEmpty(profileDir)) return false;
+            string normalizedProfile = Path.GetFullPath(profileDir).TrimEnd(Path.DirectorySeparatorChar);
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT CommandLine FROM Win32_Process WHERE Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'"))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementObject obj in results)
+                    {
+                        try
+                        {
+                            string cmd = obj["CommandLine"] as string;
+                            if (!string.IsNullOrEmpty(cmd)
+                                && cmd.IndexOf(normalizedProfile, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                return true;
+                            }
+                        }
+                        catch { }
+                        finally { try { obj.Dispose(); } catch { } }
+                    }
+                    return false;
+                }
+            }
+            catch
+            {
+                return File.Exists(Path.Combine(profileDir, "lockfile"));
+            }
+        }
+
         [STAThread]
         private static int Main()
         {
@@ -1627,7 +1677,7 @@ namespace NoteBaseDesktop
                     }
                     else
                     {
-                        for (int waitAttempt = 0; waitAttempt < 6; waitAttempt++)
+                        for (int waitAttempt = 0; waitAttempt < 20; waitAttempt++)
                         {
                             try
                             {
@@ -1697,15 +1747,25 @@ namespace NoteBaseDesktop
                         bool usedChromiumApp = !string.IsNullOrEmpty(browserPath);
                         string profileLock = Path.Combine(profileDir, "lockfile");
                         Thread.Sleep(4000);
+                        int staleLockChecks = 0;
                         while (true)
                         {
                             if (usedChromiumApp)
                             {
                                 bool procAlive = browserProc != null && !browserProc.HasExited;
                                 bool lockExists = File.Exists(profileLock);
-                                if (!procAlive && !lockExists)
+                                if (!procAlive)
                                 {
-                                    break;
+                                    bool profileBrowserAlive = IsProfileBrowserProcessAlive(profileDir);
+                                    if (!profileBrowserAlive && (!lockExists || staleLockChecks >= 2))
+                                    {
+                                        break;
+                                    }
+                                    staleLockChecks = profileBrowserAlive ? 0 : (staleLockChecks + 1);
+                                }
+                                else
+                                {
+                                    staleLockChecks = 0;
                                 }
                             }
                             else

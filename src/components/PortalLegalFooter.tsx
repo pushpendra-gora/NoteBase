@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FileCheck2, Lock, ShieldCheck, X } from 'lucide-react';
+import { useModalBackHandler } from '../lib/modalBackStack';
 
 type LegalDocTab = 'privacy' | 'terms';
 
@@ -73,9 +74,6 @@ export default function PortalLegalFooter() {
   const [activeTab, setActiveTab] = useState<LegalDocTab | null>(null);
   const [mounted, setMounted] = useState(false);
 
-  const hasPushedHistoryRef = useRef(false);
-  const ignoreNextPopCountRef = useRef(0);
-
   const closeModal = useCallback(() => {
     setActiveTab(null);
   }, []);
@@ -84,58 +82,21 @@ export default function PortalLegalFooter() {
     setMounted(true);
   }, []);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (activeTab !== null && !hasPushedHistoryRef.current) {
-      window.history.pushState({ modal: 'portal-legal' }, '');
-      hasPushedHistoryRef.current = true;
-    } else if (activeTab === null && hasPushedHistoryRef.current) {
-      hasPushedHistoryRef.current = false;
-      if (window.history.state?.modal === 'portal-legal') {
-        ignoreNextPopCountRef.current += 1;
-        window.history.back();
-      }
-    }
-  }, [activeTab]);
+  useModalBackHandler(activeTab !== null, closeModal, {
+    modalKey: 'portal-legal',
+    pushHistory: true,
+  });
 
   useEffect(() => {
-    const handlePopState = () => {
-      if (ignoreNextPopCountRef.current > 0) {
-        ignoreNextPopCountRef.current -= 1;
-        return;
-      }
-      hasPushedHistoryRef.current = false;
-      setActiveTab(null);
-    };
-
+    if (activeTab === null) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setActiveTab(null);
       }
     };
-
-    window.addEventListener('popstate', handlePopState);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || activeTab === null) return;
-    const win = window as Window & { __closeNoteBaseModalIfOpen?: () => boolean };
-    const prevHandler = win.__closeNoteBaseModalIfOpen;
-    win.__closeNoteBaseModalIfOpen = () => {
-      setActiveTab(null);
-      return true;
-    };
-    return () => {
-      if (prevHandler) {
-        win.__closeNoteBaseModalIfOpen = prevHandler;
-      } else {
-        delete win.__closeNoteBaseModalIfOpen;
-      }
     };
   }, [activeTab]);
 

@@ -87,7 +87,10 @@ export async function GET(req: NextRequest) {
       : isStaff
       ? null
       : maxAllowedLimit;
-    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
+    const maxAllowedOffset = isStaff ? 20000 : 2000;
+    const offset = offsetParam
+      ? Math.min(maxAllowedOffset, Math.max(0, parseInt(offsetParam, 10) || 0))
+      : 0;
 
     const client = getSupabaseClient();
     if (!client) {
@@ -106,9 +109,15 @@ export async function GET(req: NextRequest) {
       if (semester && semester !== 'All') q = q.eq('semester', semester);
       if (subject && subject !== 'All') q = q.eq('subject', subject);
       if (search) {
-        const clean = search.replace(/[%_,().:*\\"]/g, ' ').replace(/\s+/g, ' ').trim();
+        const clean = search
+          .replace(/["\\\x00-\x1f]/g, ' ')
+          .replace(/[%_]/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120);
         if (clean) {
-          q = q.or(`title.ilike.%${clean}%,subject.ilike.%${clean}%,owner.ilike.%${clean}%`);
+          const quotedPattern = `"%${clean}%"`;
+          q = q.or(`title.ilike.${quotedPattern},subject.ilike.${quotedPattern},owner.ilike.${quotedPattern}`);
         }
       }
       return q;

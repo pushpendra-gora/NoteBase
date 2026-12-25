@@ -57,6 +57,16 @@ export function getSubjectsFor(
         if (map[key] && Array.isArray(map[key])) {
           return map[key];
         }
+        const prefix = `${year}___`;
+        const suffix = `___${semester}`;
+        for (const [entryKey, list] of Object.entries(map)) {
+          if (entryKey.startsWith(prefix) && entryKey.endsWith(suffix) && Array.isArray(list)) {
+            const entryBranch = entryKey.slice(prefix.length, entryKey.length - suffix.length);
+            if (isBranchMatch(entryBranch, branch)) {
+              return list;
+            }
+          }
+        }
       }
     } catch {
       // Ignore
@@ -156,7 +166,7 @@ export function updateSubjectFor(
         const customDocs: NoteDocument[] = JSON.parse(raw);
         const docsUpdated = customDocs.map((d) =>
           d.year === year &&
-          d.branch === branch &&
+          isBranchMatch(d.branch || '', branch) &&
           d.semester === semester &&
           d.subject === oldTitle
             ? { ...d, subject: updatedSubj.title! }
@@ -172,7 +182,7 @@ export function updateSubjectFor(
         const lecsUpdated = customLecs.map((l) =>
           l &&
           l.year === year &&
-          l.branch === branch &&
+          isBranchMatch(l.branch || '', branch) &&
           l.semester === semester &&
           l.subject === oldTitle
             ? { ...l, subject: updatedSubj.title! }

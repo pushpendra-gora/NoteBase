@@ -259,6 +259,9 @@ export default function AdminPage() {
     onConfirm: () => Promise<void> | void;
   } | null>(null);
   const [isDeletingConfirm, setIsDeletingConfirm] = useState(false);
+  const isDeletingConfirmRef = useRef(false);
+  isDeletingConfirmRef.current = isDeletingConfirm;
+  const lastAutoUploadTitleRef = useRef<string>('');
 
   // Real Materials List State & Lazy Cache Tracking (fetch ONLY the section Admin clicks!)
   const [materials, setMaterials] = useState<AdminMaterial[]>([]);
@@ -788,12 +791,17 @@ export default function AdminPage() {
       if (Array.isArray(allSubjs)) {
         loadedResourcesRef.current.subjects = true;
         const nextMap: Record<string, SubjectMeta[]> = {};
+        const canonicalBranches = [...FIRST_YEAR_GROUPS, ...STANDARD_BRANCHES];
         allSubjs.forEach(({ year, branch, semester, subject }) => {
-          const key = `${year}___${branch}___${semester}`;
+          const canonicalBranch =
+            canonicalBranches.find((b) => isBranchMatch(b, branch)) || branch;
+          const key = `${year}___${canonicalBranch}___${semester}`;
           if (!nextMap[key]) {
             nextMap[key] = [];
           }
-          nextMap[key].push(subject);
+          if (!nextMap[key].some((s) => s.title === subject.title)) {
+            nextMap[key].push(subject);
+          }
         });
         if (typeof window !== 'undefined') {
           try {
@@ -954,25 +962,37 @@ export default function AdminPage() {
 
   useEffect(() => {
     let active = true;
-    // Verify existing admin session from server httpOnly cookie BEFORE querying any DB tables
-    fetch('/api/admin/auth', { cache: 'no-store' })
-      .then((res) => res.json())
-      .then((data) => {
-        if (!active) return;
-        if (data && data.authenticated) {
-          setIsLoggedIn(true);
-          if (data.adminId) {
-            setStoredAdminId(data.adminId);
-            try {
-              localStorage.setItem('notehub_admin_id', data.adminId);
-            } catch {}
+    const verifyAdminSession = (isBfcacheRestore = false) => {
+      fetch('/api/admin/auth', { cache: 'no-store' })
+        .then((res) => res.json())
+        .then((data) => {
+          if (!active) return;
+          if (data && data.authenticated) {
+            setIsLoggedIn(true);
+            if (data.adminId) {
+              setStoredAdminId(data.adminId);
+              try {
+                localStorage.setItem('notehub_admin_id', data.adminId);
+              } catch {}
+            }
+          } else if (isBfcacheRestore) {
+            setIsLoggedIn(false);
           }
-        }
-        setAuthChecked(true);
-      })
-      .catch(() => {
-        if (active) setAuthChecked(true);
-      });
+          setAuthChecked(true);
+        })
+        .catch(() => {
+          if (active) setAuthChecked(true);
+        });
+    };
+
+    verifyAdminSession(false);
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        verifyAdminSession(true);
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
 
     // Clear any legacy secret keys/URLs from browser localStorage so nothing sensitive is inspectable
     if (typeof window !== 'undefined') {
@@ -986,6 +1006,7 @@ export default function AdminPage() {
 
     return () => {
       active = false;
+      window.removeEventListener('pageshow', handlePageShow);
     };
   }, []);
 
@@ -1766,7 +1787,7 @@ export default function AdminPage() {
           let mappedLectures: AdminMaterial[] = [];
           if (typeFilter === 'All' && reset && lecRes?.ok && lecData?.success && Array.isArray(lecData.lectures)) {
             const qStr = searchQuery.trim().toLowerCase();
-            mappedLectures = lecData.lectures
+            const filteredLectures = lecData.lectures
               .filter((l: any) => {
                 if (!qStr) return true;
                 return (
@@ -1786,6 +1807,7 @@ export default function AdminPage() {
                 uploadedBy: l.faculty || 'Coordinator',
                 link: l.link,
               }));
+            mappedLectures = showAllUnfiltered ? filteredLectures : filteredLectures.slice(0, 5);
           }
 
           recentServerOffsetRef.current = offset + mappedDocs.length;
@@ -1795,7 +1817,10 @@ export default function AdminPage() {
           } else {
             setRecentMaterials((prev) => {
               const seen = new Set(prev.map((p) => p.id));
-              return [...prev, ...mappedDocs.filter((m) => !seen.has(m.id))];
+              const newDocs = mappedDocs.filter((m) => !seen.has(m.id));
+              const existingDocs = prev.filter((p) => p.type !== 'Lectures');
+              const existingLectures = prev.filter((p) => p.type === 'Lectures');
+              return [...existingDocs, ...newDocs, ...existingLectures];
             });
           }
         } else {
@@ -1901,9 +1926,18 @@ export default function AdminPage() {
         return;
       }
 
-      const isPdfDoc = isPdfFile(editingMaterial.fileName);
+      const originalCategory = detectPreviewFileCategory(
+        editingMaterial.fileName,
+        editingMaterial.file_url,
+        editingMaterial.file_path
+      );
+      const isPdfDoc = originalCategory === 'pdf';
+      const strippedPdfTitle = rawNewName.replace(/\.pdf$/i, '').trim() || rawNewName;
+      const pdfTitleExt = getFileExtension(strippedPdfTitle);
       const dbTitle = isPdfDoc
-        ? rawNewName.replace(/\.pdf$/i, '')
+        ? pdfTitleExt
+          ? resolveDocumentFilename(strippedPdfTitle, 'document.pdf')
+          : strippedPdfTitle
         : resolveDocumentFilename(rawNewName, editingMaterial.fileName);
       const displayFileName = resolveDocumentFilename(dbTitle, editingMaterial.fileName);
 
@@ -2256,10 +2290,13 @@ export default function AdminPage() {
       return;
     }
     setSelectedUploadFile(file);
-    if (!uploadDisplayTitle.trim()) {
-      setUploadDisplayTitle(
-        isPdfFile(file.name, file.type) ? file.name.replace(/\.pdf$/i, '') : file.name
-      );
+    const nextAutoTitle = isPdfFile(file.name, file.type)
+      ? file.name.replace(/\.pdf$/i, '')
+      : file.name;
+    const currentTrimmed = uploadDisplayTitle.trim();
+    if (!currentTrimmed || currentTrimmed === lastAutoUploadTitleRef.current) {
+      setUploadDisplayTitle(nextAutoTitle);
+      lastAutoUploadTitleRef.current = nextAutoTitle;
     }
   };
 
@@ -2399,7 +2436,7 @@ export default function AdminPage() {
     const isPdfUpload = Boolean(
       selectedUploadFile && (isPdfFile(selectedUploadFile.name, selectedUploadFile.type) || resolvedExt === 'pdf')
     );
-    const uploadStartedAt = Date.now();
+    let uploadStartedAt = Date.now();
     isUploadingMaterialRef.current = true;
     setIsUploadingMaterial(true);
     setAdminUploadProgress(
@@ -2436,6 +2473,7 @@ export default function AdminPage() {
         fileToUpload && isPdfUpload
           ? await extractPdfPageCount(fileToUpload)
           : 0;
+      uploadStartedAt = Date.now();
       let uploadedFileUrl: string | undefined = undefined;
       let uploadedFilePath: string | undefined = undefined;
 
@@ -3186,7 +3224,7 @@ export default function AdminPage() {
 
   // Support Android hardware back press & browser back navigation to close Admin modals or mobile sidebar
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || !isLoggedIn) return;
     (window as any).__closeNoteBaseModalIfOpen = () => {
       if (previewMaterial) {
         try {
@@ -3250,7 +3288,9 @@ export default function AdminPage() {
       setIsAddCoordOpen(false);
       setIsAddDriveModalOpen(false);
       setIsChangePasswordOpen(false);
-      setDeleteConfirm(null);
+      if (!isDeletingConfirmRef.current) {
+        setDeleteConfirm(null);
+      }
     };
     window.addEventListener('popstate', handlePopState);
     return () => {
@@ -3258,6 +3298,7 @@ export default function AdminPage() {
       window.removeEventListener('popstate', handlePopState);
     };
   }, [
+    isLoggedIn,
     previewMaterial,
     deleteConfirm,
     isDeletingConfirm,
@@ -4061,6 +4102,11 @@ export default function AdminPage() {
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('Notes');
+                  setYearFilter('All');
+                  setBranchFilter('All');
+                  setSemesterFilter('All');
+                  setSubjectFilter('All');
+                  setSearchQuery('');
                   setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-indigo-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
@@ -4086,6 +4132,11 @@ export default function AdminPage() {
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('PYQs');
+                  setYearFilter('All');
+                  setBranchFilter('All');
+                  setSemesterFilter('All');
+                  setSubjectFilter('All');
+                  setSearchQuery('');
                   setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-blue-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
@@ -4111,6 +4162,11 @@ export default function AdminPage() {
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('Lab Manual');
+                  setYearFilter('All');
+                  setBranchFilter('All');
+                  setSemesterFilter('All');
+                  setSubjectFilter('All');
+                  setSearchQuery('');
                   setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-teal-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"
@@ -4155,6 +4211,11 @@ export default function AdminPage() {
                 onClick={() => {
                   setActiveNav('All Materials');
                   setTypeFilter('All');
+                  setYearFilter('All');
+                  setBranchFilter('All');
+                  setSemesterFilter('All');
+                  setSubjectFilter('All');
+                  setSearchQuery('');
                   setShowAllUnfiltered(true);
                 }}
                 className="bg-white hover:border-emerald-200 hover:shadow-md transition-all rounded-3xl border border-slate-100/90 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] flex items-center justify-between text-left cursor-pointer group"

@@ -45,7 +45,9 @@ import {
   markDocAsCachedOffline,
   openGeminiViaDesktopBridge,
   peekOfflineFileMime,
+  removeOfflineFileBlob,
   saveOfflineFileBlob,
+  unmarkDocCachedOffline,
   waitForAndroidBridgeReady,
 } from '../lib/offlineCache';
 import { copyToClipboard } from '../lib/clipboard';
@@ -270,6 +272,22 @@ export default function PdfPreviewModal({
   const geminiCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    setImageFallbackStep(0);
+    setHtmlContent(null);
+    setTextContent(null);
+    setExcelSheets(null);
+    setActiveExcelSheetIdx(0);
+    setTextCopied(false);
+    setIsHtmlOfflineCached(false);
+    setPreviewError(null);
+    setOfflineBlobUrl(null);
+    setOfflinePdfBlob(null);
+    setUseWebPdfFallback(false);
+    setIsIframeLoading(false);
+    setDocDarkOverride(null);
+    setDarkPdfCanvasFallback(false);
+    setGeminiContextCopied(false);
+
     if (!doc?.id) {
       setCachedMimeState({ docId: null, mime: null });
       return;
@@ -604,6 +622,7 @@ export default function PdfPreviewModal({
       }
       return new Promise((resolve) => {
         const requestId = `drv_${doc.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const chunkMap = ((window as any).__directDriveChunks ||= {});
         const readyMap = ((window as any).__directDriveReady ||= {});
         const errMap = ((window as any).__directDriveError ||= {});
         let settled = false;
@@ -616,6 +635,7 @@ export default function PdfPreviewModal({
             clearTimeout(timeoutId);
             timeoutId = null;
           }
+          delete chunkMap[requestId];
           delete readyMap[requestId];
           delete errMap[requestId];
           directDriveCleanups.delete(cancelCleanup);
@@ -627,7 +647,40 @@ export default function PdfPreviewModal({
 
         timeoutId = setTimeout(() => {
           teardown(null);
-        }, 25000);
+        }, 30000);
+
+        chunkMap[requestId] = (() => {
+          let parts: Array<Uint8Array | undefined> = [];
+          let receivedCount = 0;
+          return (b64Chunk: string, chunkIdx: number, totalChunks: number, mime: string) => {
+            try {
+              if (settled || totalChunks <= 0 || chunkIdx < 0 || chunkIdx >= totalChunks) return;
+              if (parts.length !== totalChunks) {
+                parts = new Array(totalChunks);
+                receivedCount = 0;
+              }
+              const binary = atob(b64Chunk);
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              if (!parts[chunkIdx]) {
+                receivedCount += 1;
+              }
+              parts[chunkIdx] = bytes;
+              if (receivedCount === totalChunks) {
+                const cleanMime = mime || 'application/octet-stream';
+                const validParts = parts.filter((p): p is Uint8Array => Boolean(p));
+                teardown({
+                  blob: new Blob(validParts as unknown as BlobPart[], { type: cleanMime }),
+                  mimeType: cleanMime,
+                });
+              }
+            } catch {
+              teardown(null);
+            }
+          };
+        })();
 
         readyMap[requestId] = (b64: string, mime: string) => {
           try {
@@ -648,6 +701,15 @@ export default function PdfPreviewModal({
 
         if (!(window as any).__onDirectDriveHookInstalled) {
           (window as any).__onDirectDriveHookInstalled = true;
+          (window as any).onDirectDriveFileChunk = (
+            id: string,
+            b64Chunk: string,
+            idx: number,
+            total: number,
+            mime: string
+          ) => {
+            (window as any).__directDriveChunks?.[id]?.(b64Chunk, idx, total, mime);
+          };
           (window as any).onDirectDriveFileReady = (id: string, b64: string, mime: string) => {
             (window as any).__directDriveReady?.[id]?.(b64, mime);
           };
@@ -799,6 +861,7 @@ export default function PdfPreviewModal({
           markDocAsCachedOffline(doc.id);
           activeObjectUrl = URL.createObjectURL(cached.blob);
           setOfflineBlobUrl(activeObjectUrl);
+          setPreviewError(null);
           setIsIframeLoading(false);
           onWebLoadedRef.current?.(doc.id, true);
           return;
@@ -1602,8 +1665,7 @@ export default function PdfPreviewModal({
     !isAndroidStudentApp() &&
     Boolean(offlineBlobUrl) &&
     fileCategory === 'pdf' &&
-    !darkPdfCanvasFallback &&
-    (docDarkActive || isDesktopApp);
+    !darkPdfCanvasFallback;
 
   return (
     <div
@@ -1908,6 +1970,8 @@ export default function PdfPreviewModal({
                           if (offlineBlobUrl) {
                             URL.revokeObjectURL(offlineBlobUrl);
                             setOfflineBlobUrl(null);
+                            unmarkDocCachedOffline(doc.id);
+                            removeOfflineFileBlob(doc.id).catch(() => {});
                             if (!isDeviceOffline() && imageCandidates.length > 0) {
                               setImageFallbackStep(0);
                               return;

@@ -432,21 +432,47 @@ export async function uploadPdfToGoogleDrive(
 
       emitProgress(98, totalSize, 'finalizing', 'Finalizing Google Drive permissions...');
 
-      // Step 3: Finalize file permissions (Anyone with link -> View) via Apps Script
-      const finRes = await fetch('/api/upload-drive', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'finalize',
-          fileId: uploadedDriveFileId,
-          driveId: initData.driveUsedId || driveId || undefined,
-          uploadInitToken: initData.uploadInitToken || undefined,
-        }),
-      });
-      const finData = await finRes.json().catch(() => ({}));
-      if (!finRes.ok || !finData?.success) {
+      // Step 3: Finalize file permissions (Anyone with link -> View) via Apps Script (with 1 automatic retry on transient errors)
+      let finRes: Response | null = null;
+      let finData: any = {};
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          finRes = await fetch('/api/upload-drive', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'finalize',
+              fileId: uploadedDriveFileId,
+              driveId: initData.driveUsedId || driveId || undefined,
+              uploadInitToken: initData.uploadInitToken || undefined,
+            }),
+          });
+          finData = await finRes.json().catch(() => ({}));
+          if (finRes.ok && finData?.success) {
+            break;
+          }
+          const canRetry = Boolean(finData?.retryable) || finRes.status >= 500 || finRes.status === 429;
+          if (attempt === 0 && canRetry) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          break;
+        } catch (finNetErr: any) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          finRes = null;
+          finData = { error: finNetErr?.message || 'Network error while finalizing Google Drive permissions.' };
+        }
+      }
+
+      if (!finRes || !finRes.ok || !finData?.success) {
+        if (uploadedDriveFileId) {
+          await rollbackOrphanDriveUpload(undefined, `gdrive://${uploadedDriveFileId}`);
+        }
         throw new Error(
-          finData?.error || `Failed to finalize Google Drive sharing permissions (Status ${finRes.status}).`
+          finData?.error || `Failed to finalize Google Drive sharing permissions${finRes ? ` (Status ${finRes.status})` : ''}.`
         );
       }
 

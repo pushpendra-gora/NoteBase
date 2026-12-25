@@ -821,8 +821,11 @@ public class MainActivity extends AppCompatActivity {
             return "notebase-sigma.vercel.app".equals(lower)
                     || "drive.google.com".equals(lower)
                     || "docs.google.com".equals(lower)
+                    || "docs.googleusercontent.com".equals(lower)
                     || "drive.usercontent.google.com".equals(lower)
-                    || "lh3.googleusercontent.com".equals(lower);
+                    || lower.matches("^lh[3-9]\\.googleusercontent\\.com$")
+                    || lower.endsWith(".supabase.co")
+                    || lower.endsWith(".supabase.in");
         } catch (Exception ignored) {
             return false;
         }
@@ -1009,7 +1012,10 @@ public class MainActivity extends AppCompatActivity {
         if (splashSubtitleText != null) splashSubtitleText.setTextColor(dark ? 0xFFA1A1AA : 0xFF64748B);
         try {
             getWindow().setStatusBarColor(surfaceColor);
-            getWindow().setNavigationBarColor(surfaceColor);
+            int navColor = (!dark && Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1)
+                    ? 0xFF0F172A
+                    : surfaceColor;
+            getWindow().setNavigationBarColor(navColor);
         } catch (Exception ignored) {}
         if (customView == null) {
             applyLightSystemBars();
@@ -1269,6 +1275,8 @@ public class MainActivity extends AppCompatActivity {
         if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
         if (lower.endsWith(".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
         if (lower.endsWith(".ppt")) return "application/vnd.ms-powerpoint";
+        if (lower.endsWith(".docx")) return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        if (lower.endsWith(".doc")) return "application/msword";
         if (lower.endsWith(".xlsx")) return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
         if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
         if (lower.endsWith(".csv")) return "text/csv";
@@ -1831,18 +1839,42 @@ public class MainActivity extends AppCompatActivity {
                 @Override
                 public void onSuccess(byte[] data, String contentType) {
                     if (isFinishing() || isDestroyed() || webView == null) return;
-                    // Encode large Base64 payloads off UI thread to prevent ~40 MB UI heap spikes
+                    // Stream large payloads (> 2 MB) in 768 KB Base64 chunks to avoid ~80-100 MB single evaluateJavascript spikes
                     runIoSafe(() -> {
-                        final String jsPayload =
-                                "if (window.onDirectDriveFileReady) { window.onDirectDriveFileReady("
-                                        + JSONObject.quote(requestId) + ", "
-                                        + JSONObject.quote(Base64.encodeToString(data, Base64.NO_WRAP)) + ", "
-                                        + JSONObject.quote(contentType) + "); }";
-                        runOnUiThread(() -> {
-                            if (!isFinishing() && !isDestroyed() && webView != null && isTrustedAppUrl(webView.getUrl())) {
-                                webView.evaluateJavascript(jsPayload, null);
-                            }
-                        });
+                        final int chunkSize = 768 * 1024;
+                        if (data.length <= 2 * 1024 * 1024) {
+                            final String jsPayload =
+                                    "if (window.onDirectDriveFileReady) { window.onDirectDriveFileReady("
+                                            + JSONObject.quote(requestId) + ", "
+                                            + JSONObject.quote(Base64.encodeToString(data, Base64.NO_WRAP)) + ", "
+                                            + JSONObject.quote(contentType) + "); }";
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed() && webView != null && isTrustedAppUrl(webView.getUrl())) {
+                                    webView.evaluateJavascript(jsPayload, null);
+                                }
+                            });
+                            return;
+                        }
+                        final int totalChunks = (data.length + chunkSize - 1) / chunkSize;
+                        for (int idx = 0; idx < totalChunks; idx++) {
+                            if (isFinishing() || isDestroyed() || webView == null) return;
+                            int start = idx * chunkSize;
+                            int len = Math.min(chunkSize, data.length - start);
+                            String b64Chunk = Base64.encodeToString(data, start, len, Base64.NO_WRAP);
+                            final int chunkIndex = idx;
+                            final String jsChunk =
+                                    "if (window.onDirectDriveFileChunk) { window.onDirectDriveFileChunk("
+                                            + JSONObject.quote(requestId) + ", "
+                                            + JSONObject.quote(b64Chunk) + ", "
+                                            + chunkIndex + ", "
+                                            + totalChunks + ", "
+                                            + JSONObject.quote(contentType) + "); }";
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed() && webView != null && isTrustedAppUrl(webView.getUrl())) {
+                                    webView.evaluateJavascript(jsChunk, null);
+                                }
+                            });
+                        }
                     });
                 }
 

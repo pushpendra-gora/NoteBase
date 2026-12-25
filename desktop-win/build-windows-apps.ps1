@@ -36,6 +36,7 @@ foreach ($p in $portals) {
   & $csc /nologo /optimize+ /target:winexe /platform:anycpu /define:$($p.Define) `
     "/win32icon:$iconPath" `
     "/win32manifest:$manifestPath" `
+    "/r:System.Management.dll" `
     "/r:System.Web.Extensions.dll" `
     "/r:System.Windows.Forms.dll" `
     "/out:$launcherOut" `
@@ -50,6 +51,7 @@ foreach ($p in $portals) {
     "/r:System.Core.dll" `
     "/r:Microsoft.CSharp.dll" `
     "/r:System.Drawing.dll" `
+    "/r:System.Management.dll" `
     "/r:System.Windows.Forms.dll" `
     "/resource:$launcherOut,NoteBase.Launcher.exe" `
     "/resource:$iconPath,NoteBase.app.ico" `

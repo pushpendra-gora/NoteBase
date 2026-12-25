@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '../data/notesData';
 import NoteBaseLogoToggle from './NoteBaseLogoToggle';
+import { useModalBackHandler } from '../lib/modalBackStack';
 
 interface PortalAboutMenuProps {
   onOpenMenu?: () => void;
@@ -66,23 +67,7 @@ export default function PortalAboutMenu({
     resetIssueForm();
   }, [resetIssueForm]);
 
-  const hasPushedHistoryRef = useRef(false);
-  const ignoreNextPopCountRef = useRef(0);
   const anyPortalModalOpen = aboutOpen || issueOpen;
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (anyPortalModalOpen && !hasPushedHistoryRef.current) {
-      window.history.pushState({ modal: 'portal-about' }, '');
-      hasPushedHistoryRef.current = true;
-    } else if (!anyPortalModalOpen && hasPushedHistoryRef.current) {
-      hasPushedHistoryRef.current = false;
-      if (window.history.state?.modal === 'portal-about') {
-        ignoreNextPopCountRef.current += 1;
-        window.history.back();
-      }
-    }
-  }, [anyPortalModalOpen]);
 
   useEffect(() => {
     setMounted(true);
@@ -95,57 +80,32 @@ export default function PortalAboutMenu({
       }
     };
 
-    const handlePopState = () => {
-      if (ignoreNextPopCountRef.current > 0) {
-        ignoreNextPopCountRef.current -= 1;
-        return;
-      }
-      if (issueSubmittingRef.current) {
-        window.history.pushState({ modal: 'portal-about' }, '');
-        hasPushedHistoryRef.current = true;
-        return;
-      }
-      hasPushedHistoryRef.current = false;
+    document.addEventListener('pointerdown', handleClickOutside);
+    return () => {
+      document.removeEventListener('pointerdown', handleClickOutside);
+    };
+  }, []);
+
+  useModalBackHandler(
+    menuOpen && !anyPortalModalOpen,
+    () => setMenuOpen(false),
+    { modalKey: 'portal-menu', pushHistory: false }
+  );
+
+  useModalBackHandler(
+    anyPortalModalOpen,
+    () => {
       setMenuOpen(false);
       setAboutOpen(false);
       setIssueOpen(false);
       resetIssueForm();
-    };
-
-    document.addEventListener('pointerdown', handleClickOutside);
-    window.addEventListener('popstate', handlePopState);
-    return () => {
-      document.removeEventListener('pointerdown', handleClickOutside);
-      window.removeEventListener('popstate', handlePopState);
-    };
-  }, [resetIssueForm]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || (!aboutOpen && !issueOpen && !menuOpen)) return;
-    const prevHandler = (window as any).__closeNoteBaseModalIfOpen;
-    (window as any).__closeNoteBaseModalIfOpen = () => {
-      if (issueOpen) {
-        if (!issueSubmitting) closeIssueModal();
-        return true;
-      }
-      if (aboutOpen) {
-        setAboutOpen(false);
-        return true;
-      }
-      if (menuOpen) {
-        setMenuOpen(false);
-        return true;
-      }
-      return typeof prevHandler === 'function' ? prevHandler() : false;
-    };
-    return () => {
-      if (prevHandler) {
-        (window as any).__closeNoteBaseModalIfOpen = prevHandler;
-      } else {
-        delete (window as any).__closeNoteBaseModalIfOpen;
-      }
-    };
-  }, [aboutOpen, closeIssueModal, issueOpen, issueSubmitting, menuOpen]);
+    },
+    {
+      modalKey: 'portal-about',
+      pushHistory: true,
+      canClose: () => !issueSubmittingRef.current,
+    }
+  );
 
   const handleSubmitStudentIssue = async (e: React.FormEvent) => {
     e.preventDefault();
