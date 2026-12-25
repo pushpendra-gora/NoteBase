@@ -637,7 +637,7 @@ export default function NoteBaseHome() {
 
         </div>
 
-        <PortalLegalFooter portal="student" />
+        <PortalLegalFooter />
 
       </div>
 

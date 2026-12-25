@@ -466,7 +466,7 @@ export default function CoordinatorLoginPage() {
 
         </div>
 
-        <PortalLegalFooter portal="coordinator" />
+        <PortalLegalFooter />
 
       </div>
 

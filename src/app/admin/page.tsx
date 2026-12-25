@@ -3542,7 +3542,7 @@ export default function AdminPage() {
 
           </div>
 
-          <PortalLegalFooter portal="admin" />
+          <PortalLegalFooter />
         </div>
 
       </div>

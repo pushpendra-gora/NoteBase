@@ -5,11 +5,6 @@ import { createPortal } from 'react-dom';
 import { FileCheck2, Lock, ShieldCheck, X } from 'lucide-react';
 
 type LegalDocTab = 'privacy' | 'terms';
-type PortalRole = 'student' | 'coordinator' | 'admin';
-
-interface PortalLegalFooterProps {
-  portal: PortalRole;
-}
 
 interface LegalSection {
   title: string;
@@ -70,17 +65,11 @@ const TERMS_SECTIONS: readonly LegalSection[] = [
   },
 ];
 
-const PORTAL_HIGHLIGHT: Record<PortalRole, string> = {
-  student: 'No login required for students • Local offline cache & annotations stay on your device.',
-  coordinator: 'Protected portal • Activity & uploads apply strictly to your assigned Year & Branch.',
-  admin: 'Protected portal • Login attempts & system alerts are monitored for security.',
-};
-
 /**
  * Compact Privacy Policy & Terms & Conditions footer shown directly below
  * the Student filter box, Coordinator login box, and Admin login box.
  */
-export default function PortalLegalFooter({ portal }: PortalLegalFooterProps) {
+export default function PortalLegalFooter() {
   const [activeTab, setActiveTab] = useState<LegalDocTab | null>(null);
   const [mounted, setMounted] = useState(false);
 
@@ -154,14 +143,14 @@ export default function PortalLegalFooter({ portal }: PortalLegalFooterProps) {
 
   return (
     <>
-      <footer className="w-full mt-4 px-2 flex flex-col items-center text-center gap-1.5 select-none">
-        <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs font-semibold text-slate-500">
+      <footer className="w-full mt-4 px-2 flex items-center justify-center select-none">
+        <div className="flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1 text-xs font-medium text-slate-500">
           <button
             type="button"
             onClick={() => setActiveTab('privacy')}
-            className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg hover:bg-white hover:text-slate-900 transition-colors cursor-pointer"
+            className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-slate-500 hover:bg-white hover:text-slate-700 transition-colors cursor-pointer"
           >
-            <Lock className="w-3 h-3 text-indigo-600 shrink-0" />
+            <Lock className="w-3 h-3 text-slate-400 shrink-0" />
             <span>Privacy Policy</span>
           </button>
           <span aria-hidden="true" className="text-slate-400">
@@ -170,15 +159,12 @@ export default function PortalLegalFooter({ portal }: PortalLegalFooterProps) {
           <button
             type="button"
             onClick={() => setActiveTab('terms')}
-            className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg hover:bg-white hover:text-slate-900 transition-colors cursor-pointer"
+            className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-slate-500 hover:bg-white hover:text-slate-700 transition-colors cursor-pointer"
           >
-            <FileCheck2 className="w-3 h-3 text-indigo-600 shrink-0" />
+            <FileCheck2 className="w-3 h-3 text-slate-400 shrink-0" />
             <span>Terms &amp; Conditions</span>
           </button>
         </div>
-        <p className="text-[11px] text-slate-400 font-medium max-w-md leading-snug">
-          {PORTAL_HIGHLIGHT[portal]}
-        </p>
       </footer>
 
       {mounted &&
