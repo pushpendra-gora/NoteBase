@@ -88,7 +88,7 @@ export async function PUT(req: NextRequest) {
 
   const client = getSupabaseClient();
   if (client) {
-    const { error: touchErr } = await client
+    const { data: touchedRows, error: touchErr } = await client
       .from('coordinators')
       .update({
         session_expires_at: new Date(
@@ -96,12 +96,21 @@ export async function PUT(req: NextRequest) {
         ).toISOString(),
       })
       .eq('id', session.id)
-      .eq('active_session_id', session.jti);
+      .eq('active_session_id', session.jti)
+      .select('id');
     if (touchErr) {
       return NextResponse.json(
         { authenticated: false, error: 'Failed to refresh session.' },
         { status: 500, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
       );
+    }
+    if (!touchedRows || touchedRows.length === 0) {
+      const expiredRes = NextResponse.json(
+        { authenticated: false, expired: true },
+        { status: 401, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+      );
+      expiredRes.cookies.delete(COORDINATOR_COOKIE_NAME);
+      return expiredRes;
     }
   }
 

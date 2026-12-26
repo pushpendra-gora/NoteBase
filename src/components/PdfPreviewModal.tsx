@@ -254,6 +254,7 @@ export default function PdfPreviewModal({
   const [excelSheets, setExcelSheets] = useState<Array<{ name: string; rows: string[][]; truncated?: boolean }> | null>(null);
   const [activeExcelSheetIdx, setActiveExcelSheetIdx] = useState(0);
   const [wordDocData, setWordDocData] = useState<{ html: string; plainText: string; wordCount: number } | null>(null);
+  const [hasOfflineWordCopy, setHasOfflineWordCopy] = useState(false);
   const [textCopied, setTextCopied] = useState(false);
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -280,6 +281,7 @@ export default function PdfPreviewModal({
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
     setWordDocData(null);
+    setHasOfflineWordCopy(false);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
@@ -417,6 +419,7 @@ export default function PdfPreviewModal({
 
   useEffect(() => {
     if (!doc || typeof window === 'undefined') return;
+    let isDocEffectActive = true;
     const prevModalHandler = (window as any).__closeNoteBaseModalIfOpen;
     const prevPdfHandler = (window as any).__closeNoteBasePdfIfOpen;
 
@@ -430,19 +433,35 @@ export default function PdfPreviewModal({
       return true;
     };
 
-    if (!prevModalHandler) {
-      (window as any).__closeNoteBaseModalIfOpen = closeThisPdf;
-    }
-    if (!prevPdfHandler) {
-      (window as any).__closeNoteBasePdfIfOpen = closeThisPdf;
-    }
+    const wrapHandler = (prev: (() => boolean) | undefined) => {
+      return () => {
+        if (isDocEffectActive) {
+          return closeThisPdf();
+        }
+        return typeof prev === 'function' ? prev() : false;
+      };
+    };
+
+    const nextModalHandler = wrapHandler(prevModalHandler);
+    const nextPdfHandler = wrapHandler(prevPdfHandler);
+    (window as any).__closeNoteBaseModalIfOpen = nextModalHandler;
+    (window as any).__closeNoteBasePdfIfOpen = nextPdfHandler;
 
     return () => {
-      if (!prevModalHandler) {
-        delete (window as any).__closeNoteBaseModalIfOpen;
+      isDocEffectActive = false;
+      if ((window as any).__closeNoteBaseModalIfOpen === nextModalHandler) {
+        if (prevModalHandler) {
+          (window as any).__closeNoteBaseModalIfOpen = prevModalHandler;
+        } else {
+          delete (window as any).__closeNoteBaseModalIfOpen;
+        }
       }
-      if (!prevPdfHandler) {
-        delete (window as any).__closeNoteBasePdfIfOpen;
+      if ((window as any).__closeNoteBasePdfIfOpen === nextPdfHandler) {
+        if (prevPdfHandler) {
+          (window as any).__closeNoteBasePdfIfOpen = prevPdfHandler;
+        } else {
+          delete (window as any).__closeNoteBasePdfIfOpen;
+        }
       }
     };
   }, [doc?.id]);
@@ -606,6 +625,7 @@ export default function PdfPreviewModal({
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
     setWordDocData(null);
+    setHasOfflineWordCopy(false);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
@@ -1105,7 +1125,7 @@ export default function PdfPreviewModal({
             }
           }
         }
-        if (!cancelled) {
+        if (!cancelled && !htmlEmbedCheck) {
           setIsIframeLoading(false);
         }
       })();
@@ -1273,6 +1293,8 @@ export default function PdfPreviewModal({
         let hasOfflineCopy = Boolean(cached);
         let parsedOfficeInline = false;
         if (cached) {
+          hasOfflineCopy = true;
+          setHasOfflineWordCopy(true);
           markDocAsCachedOffline(doc.id);
           onWebLoadedRef.current?.(doc.id, true);
           parsedOfficeInline = await tryRenderOfficeOffline(cached.blob);
@@ -1292,6 +1314,7 @@ export default function PdfPreviewModal({
             );
             if (cancelled) return;
             hasOfflineCopy = true;
+            setHasOfflineWordCopy(Boolean(saved || true));
             markDocAsCachedOffline(doc.id);
             onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
             parsedOfficeInline = await tryRenderOfficeOffline(diskCached.blob);
@@ -1327,6 +1350,7 @@ export default function PdfPreviewModal({
             );
             if (cancelled) return;
             if (saved) {
+              setHasOfflineWordCopy(true);
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, true);
             }
@@ -1620,6 +1644,7 @@ export default function PdfPreviewModal({
       offlineBlobUrl ||
       htmlContent !== null ||
       textContent !== null ||
+      (excelSheets && excelSheets.length > 0) ||
       wordDocData !== null
   );
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
@@ -2309,7 +2334,9 @@ export default function PdfPreviewModal({
                     referrerPolicy="no-referrer"
                     onLoad={() => {
                       setIsIframeLoading(false);
-                      onWebLoadedRef.current?.(doc.id, true);
+                      if (hasOfflineWordCopy) {
+                        onWebLoadedRef.current?.(doc.id, true);
+                      }
                     }}
                     className={`w-full h-full flex-1 border-0 ${docDarkActive ? 'bg-black' : 'bg-white'}`}
                   />

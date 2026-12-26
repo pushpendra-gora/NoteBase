@@ -313,23 +313,6 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (!updatedRows || updatedRows.length === 0) {
-      if (isStatusTransition && adminReply !== undefined) {
-        const { data: replyRows, error: replyErr } = await client
-          .from('student_issues')
-          .update({
-            admin_reply: adminReply,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', id)
-          .select();
-        if (replyErr) {
-          console.error('Student issues PATCH concurrent reply error:', replyErr);
-          return NextResponse.json({ success: false, error: 'Failed to update student issue reply.' }, { status: 500 });
-        }
-        if (replyRows && replyRows.length > 0) {
-          return NextResponse.json({ success: true, issue: replyRows[0] });
-        }
-      }
       const { data: currentRow } = await client
         .from('student_issues')
         .select('*')
@@ -338,6 +321,12 @@ export async function PATCH(req: NextRequest) {
         .maybeSingle();
       if (!currentRow) {
         return NextResponse.json({ success: false, error: 'Student issue not found.' }, { status: 404 });
+      }
+      if (isStatusTransition) {
+        return NextResponse.json(
+          { success: false, error: 'Student issue status changed concurrently. Please refresh and try again.', issue: currentRow },
+          { status: 409 }
+        );
       }
       return NextResponse.json({ success: true, issue: currentRow });
     }
@@ -390,6 +379,17 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
+    let preAllOpenCount: number | null = null;
+    if (!id && mode === 'all') {
+      const { count, error: cntErr } = await client
+        .from('student_issues')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'Open');
+      if (!cntErr && typeof count === 'number') {
+        preAllOpenCount = count;
+      }
+    }
+
     let query = client.from('student_issues').delete();
     if (id) {
       query = query.eq('id', id);
@@ -412,7 +412,10 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Failed to delete student issue.' }, { status: 500 });
     }
 
-    const deletedOpenCount = (deletedRows || []).filter((r: { status?: string }) => r.status === 'Open').length;
+    const deletedOpenCount =
+      !id && mode === 'all' && preAllOpenCount !== null
+        ? preAllOpenCount
+        : (deletedRows || []).filter((r: { status?: string }) => r.status === 'Open').length;
     if (deletedOpenCount > 0) {
       await adjustMaterialCounts(client, { openStudentIssues: -deletedOpenCount });
     }

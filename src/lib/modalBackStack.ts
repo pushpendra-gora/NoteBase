@@ -19,6 +19,7 @@ let nextEntryId = 1;
 const activeStack: ModalBackEntry[] = [];
 let listenerAttached = false;
 let pendingHistoryBackCount = 0;
+let orphanedHistoryCount = 0;
 let baseExternalHandler: (() => boolean) | undefined;
 let hasCapturedBaseHandler = false;
 
@@ -28,7 +29,10 @@ function handleSharedPopState() {
     return;
   }
   const top = activeStack[activeStack.length - 1];
-  if (!top) return;
+  if (!top) {
+    orphanedHistoryCount = 0;
+    return;
+  }
 
   if (!top.canClose()) {
     if (top.pushHistory) {
@@ -41,6 +45,14 @@ function handleSharedPopState() {
   }
 
   top.hasHistoryEntry = false;
+  if (orphanedHistoryCount > 0) {
+    const extraSteps = orphanedHistoryCount;
+    orphanedHistoryCount = 0;
+    pendingHistoryBackCount += extraSteps;
+    try {
+      window.history.go(-extraSteps);
+    } catch {}
+  }
   top.close();
 }
 
@@ -133,10 +145,14 @@ export function useModalBackHandler(
       if (idx !== -1) {
         activeStack.splice(idx, 1);
       }
-      if (entry.hasHistoryEntry && window.history.state?.nbModalId === id) {
+      if (entry.hasHistoryEntry) {
         entry.hasHistoryEntry = false;
-        pendingHistoryBackCount += 1;
-        window.history.back();
+        if (window.history.state?.nbModalId === id) {
+          pendingHistoryBackCount += 1;
+          window.history.back();
+        } else {
+          orphanedHistoryCount += 1;
+        }
       }
       syncGlobalBackHook();
     };

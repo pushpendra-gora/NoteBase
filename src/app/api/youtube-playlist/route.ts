@@ -42,6 +42,7 @@ async function readBoundedText(res: Response, maxBytes = YT_MAX_RESPONSE_BYTES):
       chunks.push(value);
     }
   } finally {
+    await reader.cancel().catch(() => {});
     try {
       reader.releaseLock();
     } catch {}

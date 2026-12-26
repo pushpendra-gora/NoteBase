@@ -37,6 +37,7 @@ import {
   fetchViaDesktopCache,
   getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
+  getAllOfflineFileMimes,
   getDesktopCachedDocIds,
   getOfflineFileBlob,
   getSavedOfflineDocsMap,
@@ -482,6 +483,7 @@ function ResultsContent() {
 
   // Local device storage cache for already-opened files
   const [cachedPdfIds, setCachedPdfIds] = useState<Set<string>>(() => new Set<string>());
+  const [offlineMimeMap, setOfflineMimeMap] = useState<Record<string, string>>({});
   const cachedPdfIdsRef = useRef<Set<string>>(cachedPdfIds);
   cachedPdfIdsRef.current = cachedPdfIds;
 
@@ -534,8 +536,12 @@ function ResultsContent() {
     Promise.all([
       getAllOfflineBlobIds().catch(() => [] as string[]),
       getDesktopCachedDocIds().catch(() => [] as string[]),
+      getAllOfflineFileMimes().catch(() => ({} as Record<string, string>)),
     ])
-      .then(([idbIds, desktopIds]) => {
+      .then(([idbIds, desktopIds, mimeMap]) => {
+        if (active && mimeMap && Object.keys(mimeMap).length > 0) {
+          setOfflineMimeMap((prev) => ({ ...prev, ...mimeMap }));
+        }
         const mergedIds = Array.from(new Set([...idbIds, ...desktopIds]));
         const idbSet = new Set(idbIds);
         const bridge = appMode && isAndroidBridgeReady() ? getAndroidBridge() : null;
@@ -2336,7 +2342,8 @@ function ResultsContent() {
                 </div>
               ) : displayedDocuments.length > 0 ? (
                 displayedDocuments.map((doc) => {
-                  const docCategory = detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path);
+                  const docMimeHint = offlineMimeMap[doc.id];
+                  const docCategory = detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path, docMimeHint);
                   const badgeStyle =
                     docCategory === 'image'
                       ? 'bg-emerald-50 text-emerald-600 border-emerald-100 group-hover:bg-emerald-600 group-hover:text-white'
@@ -2351,7 +2358,7 @@ function ResultsContent() {
                       : docCategory === 'text'
                       ? 'bg-sky-50 text-sky-600 border-sky-100 group-hover:bg-sky-600 group-hover:text-white'
                       : 'bg-red-50 text-red-600 border-red-100 group-hover:bg-red-600 group-hover:text-white';
-                  const badgeLabel = getDocumentBadgeLabel(doc.title, doc.file_url, doc.file_path);
+                  const badgeLabel = getDocumentBadgeLabel(doc.title, doc.file_url, doc.file_path, docMimeHint);
 
                   return (
                   <div

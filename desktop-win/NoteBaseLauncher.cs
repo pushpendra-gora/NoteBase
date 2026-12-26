@@ -552,7 +552,10 @@ namespace NoteBaseDesktop
                             {
                                 if (shouldClear)
                                 {
-                                    if (File.Exists(annPath)) File.Delete(annPath);
+                                    long nowMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                                    string clearedJson = string.Format(CultureInfo.InvariantCulture, "{{\"ok\":true,\"strokes\":[],\"updatedAt\":{0}}}", nowMs);
+                                    File.WriteAllText(tmpAnnPath, clearedJson, Encoding.UTF8);
+                                    AtomicReplaceFile(tmpAnnPath, annPath);
                                 }
                                 else
                                 {
@@ -713,7 +716,7 @@ namespace NoteBaseDesktop
 
         private static void AtomicReplaceFile(string tmpPath, string targetPath)
         {
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int attempt = 0; attempt < 5; attempt++)
             {
                 try
                 {
@@ -732,12 +735,12 @@ namespace NoteBaseDesktop
                 }
                 catch (UnauthorizedAccessException)
                 {
-                    if (attempt == 0) { Thread.Sleep(60); continue; }
+                    if (attempt < 4) { Thread.Sleep(100); continue; }
                     throw;
                 }
                 catch (IOException)
                 {
-                    if (attempt == 0) { Thread.Sleep(60); continue; }
+                    if (attempt < 4) { Thread.Sleep(100); continue; }
                     throw;
                 }
             }
@@ -894,7 +897,8 @@ namespace NoteBaseDesktop
             return h == "drive.google.com"
                 || h == "drive.usercontent.google.com"
                 || h == "docs.google.com"
-                || h == "lh3.googleusercontent.com"
+                || h == "docs.googleusercontent.com"
+                || Regex.IsMatch(h, @"^lh\d+\.googleusercontent\.com$")
                 || (h.StartsWith("doc-") && h.EndsWith(".googleusercontent.com"))
                 || h.EndsWith(".supabase.co")
                 || h.EndsWith(".supabase.in")
@@ -1105,16 +1109,17 @@ namespace NoteBaseDesktop
             }
         }
 
-        private static bool HasBlockedExecutableMagic(byte[] bytes)
+        private static bool HasBlockedExecutableMagic(byte[] bytes, string expectedCategory = "")
         {
             if (bytes == null || bytes.Length < 2) return false;
-            if (bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
+            bool isTextExpectation = expectedCategory == "text";
+            if (!isTextExpectation && bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
             if (bytes.Length >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46) return true; // ELF
             if (bytes.Length >= 4 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21) return true; // Rar!
             if (bytes.Length >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == 0xBC && bytes[3] == 0xAF && bytes[4] == 0x27 && bytes[5] == 0x1C) return true; // 7z
             if (bytes.Length >= 4 && ((bytes[0] == 0xFE && bytes[1] == 0xED && bytes[2] == 0xFA && (bytes[3] == 0xCE || bytes[3] == 0xCF))
                 || ((bytes[0] == 0xCE || bytes[0] == 0xCF) && bytes[1] == 0xFA && bytes[2] == 0xED && bytes[3] == 0xFE))) return true; // Mach-O
-            if (bytes.Length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
+            if (!isTextExpectation && bytes.Length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
             return false;
         }
 
@@ -1131,8 +1136,10 @@ namespace NoteBaseDesktop
             string lowerCt = (mime ?? "").ToLowerInvariant();
             if (lowerCt.Contains("html")) return true;
             if (bytes == null || bytes.Length == 0) return false;
-            int len = Math.Min(bytes.Length, 512);
-            string lowerPreview = Encoding.UTF8.GetString(bytes, 0, len).TrimStart().ToLowerInvariant();
+            int start = (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) ? 3 : 0;
+            int len = Math.Min(bytes.Length - start, 512);
+            if (len <= 0) return false;
+            string lowerPreview = Encoding.UTF8.GetString(bytes, start, len).TrimStart().ToLowerInvariant();
             return lowerPreview.StartsWith("<!doctype html") || lowerPreview.StartsWith("<html");
         }
 
@@ -1183,6 +1190,7 @@ namespace NoteBaseDesktop
             }
 
             string clean = (reportedMime ?? "").Split(';')[0].Trim().ToLowerInvariant();
+            if (clean == "text/csv" || clean == "application/csv") return "text/csv";
             if (!string.IsNullOrEmpty(clean) && clean != "application/octet-stream" && clean != "binary/octet-stream")
             {
                 return clean;
@@ -1201,6 +1209,7 @@ namespace NoteBaseDesktop
             if (string.IsNullOrEmpty(html) || string.IsNullOrEmpty(driveId)) return null;
             string confirm = null;
             string uuid = null;
+            string authToken = null;
             foreach (Match im in InputTagRegex.Matches(html))
             {
                 string attrs = im.Groups[1].Value;
@@ -1211,6 +1220,20 @@ namespace NoteBaseDesktop
                 string val = (vm.Groups[1].Success ? vm.Groups[1].Value : vm.Groups[2].Value).Trim();
                 if (string.Equals(name, "confirm", StringComparison.OrdinalIgnoreCase)) confirm = val;
                 else if (string.Equals(name, "uuid", StringComparison.OrdinalIgnoreCase)) uuid = val;
+                else if (string.Equals(name, "at", StringComparison.OrdinalIgnoreCase)) authToken = val;
+            }
+            if (string.IsNullOrEmpty(confirm))
+            {
+                Match hrefMatch = Regex.Match(
+                    html,
+                    @"confirm=([0-9A-Za-z_\-]+)(?:&amp;|&)uuid=([0-9A-Za-z_\-]+)",
+                    RegexOptions.IgnoreCase
+                );
+                if (hrefMatch.Success)
+                {
+                    confirm = hrefMatch.Groups[1].Value;
+                    if (string.IsNullOrEmpty(uuid)) uuid = hrefMatch.Groups[2].Value;
+                }
             }
             if (!string.IsNullOrEmpty(confirm))
             {
@@ -1220,6 +1243,10 @@ namespace NoteBaseDesktop
                 if (!string.IsNullOrEmpty(uuid))
                 {
                     sb.Append("&uuid=").Append(Uri.EscapeDataString(uuid));
+                }
+                if (!string.IsNullOrEmpty(authToken))
+                {
+                    sb.Append("&at=").Append(Uri.EscapeDataString(authToken));
                 }
                 return sb.ToString();
             }
@@ -1266,11 +1293,11 @@ namespace NoteBaseDesktop
                         fs.Position = 0;
 
                         string storedMime = ReadMimeMeta(metaPath);
-                        bool hasExeHeader = HasBlockedExecutableMagic(head);
+                        bool hasExeHeader = HasBlockedExecutableMagic(head, expectedCategory);
                         bool corruptPdf = expectedCategory == "pdf" && !LooksLikePdf(head);
                         bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel" || expectedCategory == "word")
                             ? LooksLikeHtml(head, storedMime)
-                            : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(head, storedMime) && LooksLikeHtml(head, storedMime));
+                            : ((expectedCategory == "text" || expectedCategory == "html") && LooksLikeDriveInterstitialHtml(head, storedMime) && LooksLikeHtml(head, storedMime));
 
                         if (hasExeHeader || corruptPdf || corruptNonHtml)
                         {
@@ -1407,30 +1434,37 @@ namespace NoteBaseDesktop
                             bool looksHtml = LooksLikeHtml(headBytes, rawCt);
                             if (looksHtml && !string.IsNullOrEmpty(driveId))
                             {
-                                if (totalRead > 2 * 1024 * 1024) break;
-                                string fullHtml = File.ReadAllText(tmpPath, Encoding.UTF8);
-                                string confirmUrl = ExtractDriveConfirmUrl(fullHtml, driveId);
-                                if (!string.IsNullOrEmpty(confirmUrl) &&
-                                    confirmUrl != currentUrl &&
-                                    IsAllowedSourceUrl(confirmUrl))
+                                if (totalRead <= 4 * 1024 * 1024)
                                 {
-                                    currentUrl = confirmUrl;
-                                    continue;
-                                }
+                                    string fullHtml = File.ReadAllText(tmpPath, Encoding.UTF8);
+                                    string confirmUrl = ExtractDriveConfirmUrl(fullHtml, driveId);
+                                    if (!string.IsNullOrEmpty(confirmUrl) &&
+                                        confirmUrl != currentUrl &&
+                                        IsAllowedSourceUrl(confirmUrl))
+                                    {
+                                        currentUrl = confirmUrl;
+                                        continue;
+                                    }
 
-                                string lowerHtml = fullHtml.ToLowerInvariant();
-                                bool isDriveError = lowerHtml.Contains("virus scan warning")
-                                    || lowerHtml.Contains("servicelogin")
-                                    || lowerHtml.Contains("sign in - google accounts")
-                                    || lowerHtml.Contains("accounts.google.com")
-                                    || lowerHtml.Contains("quota exceeded")
-                                    || lowerHtml.Contains("you need access")
-                                    || lowerHtml.Contains("request access")
-                                    || lowerHtml.Contains("file you have requested does not exist");
-                                if (isDriveError || (expectedCategory != "html" && expectedCategory != "text")) break;
+                                    string lowerHtml = fullHtml.ToLowerInvariant();
+                                    bool isDriveError = lowerHtml.Contains("virus scan warning")
+                                        || lowerHtml.Contains("servicelogin")
+                                        || lowerHtml.Contains("sign in - google accounts")
+                                        || lowerHtml.Contains("accounts.google.com")
+                                        || lowerHtml.Contains("quota exceeded")
+                                        || lowerHtml.Contains("too many users have viewed or downloaded")
+                                        || lowerHtml.Contains("you need access")
+                                        || lowerHtml.Contains("request access")
+                                        || lowerHtml.Contains("file you have requested does not exist");
+                                    if (isDriveError || (expectedCategory != "html" && expectedCategory != "text")) break;
+                                }
+                                else if (expectedCategory != "html" && expectedCategory != "text")
+                                {
+                                    break;
+                                }
                             }
 
-                            if (HasBlockedExecutableMagic(headBytes))
+                            if (HasBlockedExecutableMagic(headBytes, expectedCategory))
                             {
                                 break;
                             }
@@ -1438,7 +1472,7 @@ namespace NoteBaseDesktop
                             {
                                 break;
                             }
-                            if (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(headBytes, rawCt) && looksHtml)
+                            if ((expectedCategory == "text" || expectedCategory == "html") && LooksLikeDriveInterstitialHtml(headBytes, rawCt) && looksHtml)
                             {
                                 break;
                             }
@@ -1644,19 +1678,29 @@ namespace NoteBaseDesktop
                     "SELECT CommandLine FROM Win32_Process WHERE Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'"))
                 using (ManagementObjectCollection results = searcher.Get())
                 {
+                    int seenProcesses = 0;
+                    int accessibleCommands = 0;
                     foreach (ManagementObject obj in results)
                     {
+                        seenProcesses++;
                         try
                         {
                             string cmd = obj["CommandLine"] as string;
-                            if (!string.IsNullOrEmpty(cmd)
-                                && cmd.IndexOf(normalizedProfile, StringComparison.OrdinalIgnoreCase) >= 0)
+                            if (!string.IsNullOrEmpty(cmd))
                             {
-                                return true;
+                                accessibleCommands++;
+                                if (cmd.IndexOf(normalizedProfile, StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    return true;
+                                }
                             }
                         }
                         catch { }
                         finally { try { obj.Dispose(); } catch { } }
+                    }
+                    if (seenProcesses > 0 && accessibleCommands == 0)
+                    {
+                        return File.Exists(Path.Combine(profileDir, "lockfile"));
                     }
                     return false;
                 }

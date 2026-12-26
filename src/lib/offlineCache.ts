@@ -628,6 +628,45 @@ export async function getAllOfflineBlobIds(): Promise<string[]> {
   return ids;
 }
 
+export async function getAllOfflineFileMimes(): Promise<Record<string, string>> {
+  const db = await openOfflineDb();
+  if (!db) return {};
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const mimes: Record<string, string> = {};
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try { db.close(); } catch {}
+      resolve(mimes);
+    };
+    try {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const rec = cursor.value as StoredOfflineFileRecord | undefined;
+        if (rec && rec.id) {
+          const mime = cleanMimeType(rec.mimeType || rec.blob?.type);
+          if (mime && mime !== 'application/octet-stream' && mime !== 'binary/octet-stream') {
+            mimes[String(rec.id)] = mime;
+          }
+        }
+        cursor.continue();
+      };
+      req.onerror = finish;
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
+    } catch {
+      finish();
+    }
+  });
+}
+
 export async function removeOfflineFileBlob(docId: string): Promise<void> {
   if (!docId) return;
   const db = await openOfflineDb();

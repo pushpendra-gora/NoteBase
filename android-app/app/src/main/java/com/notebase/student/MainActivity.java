@@ -18,6 +18,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
 import android.provider.Settings;
 import android.util.Base64;
 import android.view.View;
@@ -308,6 +309,7 @@ public class MainActivity extends AppCompatActivity {
         webSettings.setDisplayZoomControls(false);
         webSettings.setMediaPlaybackRequiresUserGesture(false);
         webSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        webSettings.setSupportMultipleWindows(true);
 
         updateWebViewCacheMode(isDeviceOnline());
         registerLiveNetworkMonitor();
@@ -396,13 +398,6 @@ public class MainActivity extends AppCompatActivity {
                     }
                     return true;
                 }
-                if (isMainFrame && (url.contains("export=download") || lowerPath.endsWith(".pdf"))) {
-                    String defaultMime = lowerPath.endsWith(".pdf") ? "application/pdf" : null;
-                    String mime = defaultMime != null ? resolveDownloadMimeType(url, defaultMime) : null;
-                    downloadFile(url, webView.getSettings().getUserAgentString(), null, mime);
-                    return true;
-                }
-
                 if (!isMainFrame && (url.startsWith("https://") || url.startsWith("http://"))) {
                     return !isAllowedWebViewHost(url);
                 }
@@ -413,6 +408,13 @@ public class MainActivity extends AppCompatActivity {
                             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                         } catch (Exception ignored) {}
                     }
+                    return true;
+                }
+
+                if (isMainFrame && (url.contains("export=download") || lowerPath.endsWith(".pdf"))) {
+                    String defaultMime = lowerPath.endsWith(".pdf") ? "application/pdf" : null;
+                    String mime = defaultMime != null ? resolveDownloadMimeType(url, defaultMime) : null;
+                    downloadFile(url, webView.getSettings().getUserAgentString(), null, mime);
                     return true;
                 }
 
@@ -594,6 +596,47 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onHideCustomView() {
                 exitFullscreenVideo();
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                    return false;
+                }
+                final WebView tempWebView = new WebView(view.getContext());
+                tempWebView.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        if (req != null && req.getUrl() != null) {
+                            String targetUrl = req.getUrl().toString();
+                            String targetPath = req.getUrl().getPath();
+                            String lowerTargetPath = targetPath != null ? targetPath.toLowerCase(Locale.US) : "";
+                            if (targetUrl.startsWith("vnd.youtube:") || isYouTubeHostUrl(targetUrl)) {
+                                launchYouTubeApp(targetUrl);
+                            } else if (isTrustedAppUrl(targetUrl) && !targetUrl.contains("export=download")) {
+                                if (webView != null) webView.loadUrl(targetUrl);
+                            } else if ((targetUrl.contains("export=download") || lowerTargetPath.endsWith(".pdf"))
+                                    && isAllowedWebViewHost(targetUrl)) {
+                                String ua = webView != null ? webView.getSettings().getUserAgentString() : null;
+                                String mime = lowerTargetPath.endsWith(".pdf") ? "application/pdf" : null;
+                                downloadFile(targetUrl, ua, null, mime);
+                            } else if (targetUrl.startsWith("https://")) {
+                                try {
+                                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)));
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                        try {
+                            v.stopLoading();
+                            v.destroy();
+                        } catch (Exception ignored) {}
+                        return true;
+                    }
+                });
+                WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                transport.setWebView(tempWebView);
+                resultMsg.sendToTarget();
+                return true;
             }
         });
 
@@ -823,7 +866,8 @@ public class MainActivity extends AppCompatActivity {
                     || "docs.google.com".equals(lower)
                     || "docs.googleusercontent.com".equals(lower)
                     || "drive.usercontent.google.com".equals(lower)
-                    || lower.matches("^lh[3-9]\\.googleusercontent\\.com$")
+                    || lower.matches("^lh\\d+\\.googleusercontent\\.com$")
+                    || (lower.startsWith("doc-") && lower.endsWith(".googleusercontent.com"))
                     || lower.endsWith(".supabase.co")
                     || lower.endsWith(".supabase.in");
         } catch (Exception ignored) {
@@ -1836,13 +1880,24 @@ public class MainActivity extends AppCompatActivity {
         private void fetchDirectDriveBase64Internal(String requestId, String rawUrl) {
             if (pdfCacheManager == null || requestId == null || rawUrl == null) return;
             pdfCacheManager.fetchDirectAssetAsync(rawUrl, 20 * 1024 * 1024, new PdfCacheManager.DirectAssetCallback() {
+                private void postErrorToWebView(String reason) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || webView == null || !isTrustedAppUrl(webView.getUrl())) return;
+                        webView.evaluateJavascript(
+                                "if (window.onDirectDriveFileError) { window.onDirectDriveFileError("
+                                        + JSONObject.quote(requestId) + ", "
+                                        + JSONObject.quote(reason) + "); }",
+                                null
+                        );
+                    });
+                }
+
                 @Override
                 public void onSuccess(byte[] data, String contentType) {
                     if (isFinishing() || isDestroyed() || webView == null) return;
-                    // Stream large payloads (> 2 MB) in 768 KB Base64 chunks to avoid ~80-100 MB single evaluateJavascript spikes
-                    runIoSafe(() -> {
-                        final int chunkSize = 768 * 1024;
-                        if (data.length <= 2 * 1024 * 1024) {
+                    final int chunkSize = 768 * 1024;
+                    if (data.length <= 2 * 1024 * 1024) {
+                        runIoSafe(() -> {
                             final String jsPayload =
                                     "if (window.onDirectDriveFileReady) { window.onDirectDriveFileReady("
                                             + JSONObject.quote(requestId) + ", "
@@ -1853,40 +1908,49 @@ public class MainActivity extends AppCompatActivity {
                                     webView.evaluateJavascript(jsPayload, null);
                                 }
                             });
-                            return;
-                        }
-                        final int totalChunks = (data.length + chunkSize - 1) / chunkSize;
-                        for (int idx = 0; idx < totalChunks; idx++) {
+                        });
+                        return;
+                    }
+                    final int totalChunks = (data.length + chunkSize - 1) / chunkSize;
+                    sendChunkSequentially(data, contentType, chunkSize, 0, totalChunks);
+                }
+
+                private void sendChunkSequentially(
+                        byte[] data,
+                        String contentType,
+                        int chunkSize,
+                        int idx,
+                        int totalChunks
+                ) {
+                    if (idx >= totalChunks) return;
+                    if (isFinishing() || isDestroyed() || webView == null) return;
+                    runIoSafe(() -> {
+                        int start = idx * chunkSize;
+                        int len = Math.min(chunkSize, data.length - start);
+                        String b64Chunk = Base64.encodeToString(data, start, len, Base64.NO_WRAP);
+                        final String jsChunk =
+                                "if (window.onDirectDriveFileChunk) { window.onDirectDriveFileChunk("
+                                        + JSONObject.quote(requestId) + ", "
+                                        + JSONObject.quote(b64Chunk) + ", "
+                                        + idx + ", "
+                                        + totalChunks + ", "
+                                        + JSONObject.quote(contentType) + "); }";
+                        runOnUiThread(() -> {
                             if (isFinishing() || isDestroyed() || webView == null) return;
-                            int start = idx * chunkSize;
-                            int len = Math.min(chunkSize, data.length - start);
-                            String b64Chunk = Base64.encodeToString(data, start, len, Base64.NO_WRAP);
-                            final int chunkIndex = idx;
-                            final String jsChunk =
-                                    "if (window.onDirectDriveFileChunk) { window.onDirectDriveFileChunk("
-                                            + JSONObject.quote(requestId) + ", "
-                                            + JSONObject.quote(b64Chunk) + ", "
-                                            + chunkIndex + ", "
-                                            + totalChunks + ", "
-                                            + JSONObject.quote(contentType) + "); }";
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed() && webView != null && isTrustedAppUrl(webView.getUrl())) {
-                                    webView.evaluateJavascript(jsChunk, null);
-                                }
-                            });
-                        }
+                            if (!isTrustedAppUrl(webView.getUrl())) {
+                                postErrorToWebView("WebView navigated away from trusted app URL");
+                                return;
+                            }
+                            webView.evaluateJavascript(jsChunk, value ->
+                                    sendChunkSequentially(data, contentType, chunkSize, idx + 1, totalChunks)
+                            );
+                        });
                     });
                 }
 
                 @Override
                 public void onError(String reason) {
-                    if (isFinishing() || isDestroyed() || webView == null || !isTrustedAppUrl(webView.getUrl())) return;
-                    webView.evaluateJavascript(
-                            "if (window.onDirectDriveFileError) { window.onDirectDriveFileError("
-                                    + JSONObject.quote(requestId) + ", "
-                                    + JSONObject.quote(reason) + "); }",
-                            null
-                    );
+                    postErrorToWebView(reason);
                 }
             });
         }

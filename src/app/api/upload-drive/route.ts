@@ -14,6 +14,7 @@ import {
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
+  collectOle2DirectoryBytes,
   extractZipEntryNamesFromSlices,
   inspectFileSignatureAndContent,
   inspectImageSafetyBytes,
@@ -22,7 +23,7 @@ import {
   inspectPdfSafetyBytes,
   MAX_HTML_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
-  parseOle2HeaderDirectoryOffset,
+  parseOle2HeaderInfo,
   validateFileMetadataOnly,
 } from '@/lib/fileValidation';
 
@@ -564,13 +565,45 @@ export async function POST(req: NextRequest) {
         // Fetch header & structural directory/tail bytes from Google Drive to verify actual file type & block disguised malware/scripts
         const headRangeEnd = 65535;
         const headSliceLimit = 65536;
+        const readBoundedBody = async (res: Response, maxBytes: number): Promise<Uint8Array | null> => {
+          const reader = res.body?.getReader();
+          if (!reader) {
+            const buf = await res.arrayBuffer();
+            return new Uint8Array(buf.slice(0, maxBytes));
+          }
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          try {
+            while (total < maxBytes) {
+              const { done, value } = await reader.read();
+              if (done || !value) break;
+              const remaining = maxBytes - total;
+              const take = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+              chunks.push(take);
+              total += take.byteLength;
+              if (value.byteLength > remaining) break;
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+          }
+          const out = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) {
+            out.set(c, off);
+            off += c.byteLength;
+          }
+          return out;
+        };
+
         const fetchDriveRange = async (start: number, endInclusive: number): Promise<Uint8Array | null> => {
+          if (start < 0 || endInclusive < start) return null;
+          const maxBytes = Math.min(262144, endInclusive - start + 1);
           const rangeRes = await fetch(
             `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
             {
               headers: {
                 Authorization: `Bearer ${metaTokenJson.accessToken}`,
-                Range: `bytes=${start}-${endInclusive}`,
+                Range: `bytes=${start}-${start + maxBytes - 1}`,
               },
               signal: AbortSignal.timeout(10_000),
             }
@@ -581,7 +614,19 @@ export async function POST(req: NextRequest) {
           if (!rangeRes.ok && rangeRes.status !== 206) {
             return null;
           }
-          return new Uint8Array(await rangeRes.arrayBuffer());
+          if (start > 0 && rangeRes.status === 200) {
+            await rangeRes.body?.cancel().catch(() => {});
+            return null;
+          }
+          if (rangeRes.status === 206) {
+            const cr = rangeRes.headers.get('content-range') || '';
+            const m = cr.match(/bytes\s+(\d+)-(\d+)\//i);
+            if (m && Number(m[1]) !== start) {
+              await rangeRes.body?.cancel().catch(() => {});
+              return null;
+            }
+          }
+          return await readBoundedBody(rangeRes, maxBytes);
         };
 
         try {
@@ -596,8 +641,17 @@ export async function POST(req: NextRequest) {
             }
           );
           if (headRes.ok || headRes.status === 206) {
-            const headBuf = await headRes.arrayBuffer();
-            const headBytes = new Uint8Array(headBuf.slice(0, headSliceLimit));
+            const headBytes = await readBoundedBody(headRes, headSliceLimit);
+            if (!headBytes || headBytes.length === 0) {
+              await deleteOrphanDriveFile();
+              return NextResponse.json(
+                {
+                  success: false,
+                  error: 'Uploaded file is empty or unreadable on Google Drive.',
+                },
+                { status: 400 }
+              );
+            }
             const sigCheck = inspectFileSignatureAndContent(
               resolvedDriveName,
               driveMeta?.mimeType || undefined,
@@ -625,46 +679,58 @@ export async function POST(req: NextRequest) {
                 if (fetchedTail) tailBytes = fetchedTail;
               }
               const entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
-              if (entries) {
-                const ooxmlErr = inspectOoxmlEntries(entries, ext);
-                if (ooxmlErr) {
+              if (!entries) {
+                await deleteOrphanDriveFile();
+                return NextResponse.json(
+                  {
+                    success: false,
+                    error: `Corrupted or invalid .${ext.toUpperCase()} ZIP package rejected.`,
+                  },
+                  { status: 400 }
+                );
+              }
+              const ooxmlErr = inspectOoxmlEntries(entries, ext);
+              if (ooxmlErr) {
+                await deleteOrphanDriveFile();
+                return NextResponse.json(
+                  {
+                    success: false,
+                    error: ooxmlErr.error || 'Uploaded Office document failed structural verification.',
+                  },
+                  { status: 400 }
+                );
+              }
+            }
+
+            // Deep OLE2 directory verification (.doc / .xls / .ppt) following FAT sector chain
+            if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
+              const oleInfo = parseOle2HeaderInfo(headBytes);
+              if (oleInfo) {
+                const dirSlice = await collectOle2DirectoryBytes(
+                  headBytes,
+                  fetchDriveRange,
+                  driveSize
+                );
+                if (!dirSlice) {
                   await deleteOrphanDriveFile();
                   return NextResponse.json(
                     {
                       success: false,
-                      error: ooxmlErr.error || 'Uploaded Office document failed structural verification.',
+                      error: `Corrupted .${ext.toUpperCase()} OLE2 structure rejected.`,
                     },
                     { status: 400 }
                   );
                 }
-              }
-            }
-
-            // Deep OLE2 directory verification (.doc / .xls / .ppt) to block .msi installers, VBA macros & spoofed Office streams
-            if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
-              const oleInfo = parseOle2HeaderDirectoryOffset(headBytes);
-              if (oleInfo) {
-                let dirSlice: Uint8Array | null = null;
-                if (oleInfo.dirByteOffset + 128 <= headBytes.length) {
-                  dirSlice = headBytes.subarray(oleInfo.dirByteOffset);
-                } else if (typeof driveSize === 'number' && oleInfo.dirByteOffset < driveSize) {
-                  dirSlice = await fetchDriveRange(
-                    oleInfo.dirByteOffset,
-                    Math.min(driveSize - 1, oleInfo.dirByteOffset + 65535)
+                const oleErr = inspectOle2DirectoryBytes(dirSlice, ext);
+                if (oleErr) {
+                  await deleteOrphanDriveFile();
+                  return NextResponse.json(
+                    {
+                      success: false,
+                      error: oleErr.error || 'Uploaded legacy Office document failed security verification.',
+                    },
+                    { status: 400 }
                   );
-                }
-                if (dirSlice) {
-                  const oleErr = inspectOle2DirectoryBytes(dirSlice, ext);
-                  if (oleErr) {
-                    await deleteOrphanDriveFile();
-                    return NextResponse.json(
-                      {
-                        success: false,
-                        error: oleErr.error || 'Uploaded legacy Office document failed security verification.',
-                      },
-                      { status: 400 }
-                    );
-                  }
                 }
               }
             }
@@ -767,7 +833,20 @@ export async function POST(req: NextRequest) {
         } catch {}
 
         if (!finRes.ok || !finJson || finJson.success !== true) {
-          if (finRes.status >= 500 || finRes.status === 429 || !finRes.ok) {
+          const finErrLower = String(finJson?.error || '').toLowerCase();
+          const isTransientAppsScript =
+            finRes.status >= 500 ||
+            finRes.status === 429 ||
+            !finRes.ok ||
+            Boolean(finJson?.retryable) ||
+            finErrLower.includes('too many times') ||
+            finErrLower.includes('timed out') ||
+            finErrLower.includes('quota') ||
+            finErrLower.includes('rate limit') ||
+            finErrLower.includes('service unavailable') ||
+            finErrLower.includes('internal error') ||
+            finErrLower.includes('temporarily');
+          if (isTransientAppsScript) {
             await releaseReservedJti();
             return NextResponse.json(
               {

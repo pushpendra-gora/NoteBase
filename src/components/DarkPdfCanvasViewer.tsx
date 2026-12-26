@@ -2101,6 +2101,8 @@ export default function DarkPdfCanvasViewer({
                       onClick={() => {
                         const next = strokesRef.current.filter((s) => s.pageNumber !== currentPage);
                         strokesRef.current = next;
+                        hasUserEditedStrokesRef.current = true;
+                        strokeRevisionRef.current += 1;
                         setStrokes(next);
                         redoStackRef.current = [];
                         setRedoStack([]);

@@ -61,9 +61,9 @@ foreach ($p in $portals) {
     throw "Failed to compile installer $($p.SetupName)"
   }
 
-  & $setupOut --verify
-  if ($LASTEXITCODE -ne 0) {
-    throw "Resource verification failed for $($p.SetupName)"
+  $verifyProc = Start-Process -FilePath $setupOut -ArgumentList "--verify" -Wait -PassThru -NoNewWindow
+  if ($verifyProc.ExitCode -ne 0) {
+    throw "Resource verification failed for $($p.SetupName) (exit $($verifyProc.ExitCode))"
   }
 
   Write-Output ("Built & verified: {0} ({1} bytes)" -f $setupOut, (Get-Item $setupOut).Length)

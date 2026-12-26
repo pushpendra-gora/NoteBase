@@ -377,7 +377,7 @@ export async function consumeSingleUseTokenPersistent(
       .from('auth_rate_limits')
       .delete()
       .like('key', 'upload_jti:%')
-      .lt('locked_until', new Date().toISOString());
+      .lte('locked_until', new Date().toISOString());
 
     const { error } = await client.from('auth_rate_limits').insert({
       key,
@@ -465,6 +465,7 @@ export async function safeReadJsonBody<T = Record<string, any>>(
           chunks.push(value);
         }
       } finally {
+        await reader.cancel().catch(() => {});
         try {
           reader.releaseLock();
         } catch {}

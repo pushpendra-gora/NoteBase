@@ -376,7 +376,7 @@ export async function PUT(req: NextRequest) {
       }
       updatePayload.password = await hashPasswordAsync(password);
     }
-    if (typeof initials === 'string' && initials.trim()) updatePayload.initials = initials.trim();
+    if (typeof initials === 'string' && initials.trim()) updatePayload.initials = initials.trim().toUpperCase().slice(0, 2);
     if (status === 'Active' || status === 'Inactive') updatePayload.status = status;
 
     if (Object.keys(updatePayload).length === 0) {

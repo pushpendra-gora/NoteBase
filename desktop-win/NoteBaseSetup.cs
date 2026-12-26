@@ -200,6 +200,18 @@ namespace NoteBaseSetup
                         Thread.Sleep(350);
                         if (FindPortalBrowserPids(webProfileDir).Count == 0) break;
                     }
+                    foreach (uint remPid in FindPortalBrowserPids(webProfileDir))
+                    {
+                        try
+                        {
+                            using (Process bp = Process.GetProcessById((int)remPid))
+                            {
+                                bp.Kill();
+                                bp.WaitForExit(1500);
+                            }
+                        }
+                        catch { }
+                    }
                 }
             }
             catch { }
@@ -342,7 +354,21 @@ namespace NoteBaseSetup
                             }
                         }
                     }
-                    if (Directory.Exists(fileCache)) Directory.Delete(fileCache, true);
+                    if (Directory.Exists(fileCache))
+                    {
+                        for (int retry = 0; retry < 6; retry++)
+                        {
+                            try
+                            {
+                                Directory.Delete(fileCache, true);
+                                break;
+                            }
+                            catch
+                            {
+                                Thread.Sleep(500);
+                            }
+                        }
+                    }
                 }
             }
             catch { }
@@ -363,9 +389,10 @@ namespace NoteBaseSetup
                 {
                     string systemCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
                     string targetUninstall = runningFromInstallDir ? selfExe : uninstallExePath;
+                    string appExePath = Path.Combine(installDir, SetupMeta.AppExeName);
                     string cmdArgs = removeProfileData
-                        ? string.Format("/c ping 127.0.0.1 -n 4 > nul & rmdir /s /q \"{0}\"", installDir)
-                        : string.Format("/c ping 127.0.0.1 -n 4 > nul & del /f /q \"{0}\" 2>nul & rmdir \"{1}\" 2>nul", targetUninstall, installDir);
+                        ? string.Format("/c ping 127.0.0.1 -n 4 > nul & if not exist \"{0}\" rmdir /s /q \"{1}\"", appExePath, installDir)
+                        : string.Format("/c ping 127.0.0.1 -n 4 > nul & if not exist \"{0}\" (del /f /q \"{1}\" 2>nul & rmdir \"{2}\" 2>nul)", appExePath, targetUninstall, installDir);
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = File.Exists(systemCmd) ? systemCmd : "cmd.exe",

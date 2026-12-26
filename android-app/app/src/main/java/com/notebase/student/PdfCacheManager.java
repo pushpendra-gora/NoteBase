@@ -12,6 +12,7 @@ import android.os.Looper;
 import android.provider.MediaStore;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -33,6 +34,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * Thread-safe native disk cache for NoteBase PDFs.
@@ -231,7 +234,7 @@ public class PdfCacheManager {
                     || "drive.usercontent.google.com".equals(lower)
                     || "docs.google.com".equals(lower)
                     || "docs.googleusercontent.com".equals(lower)
-                    || lower.matches("^lh[3-9]\\.googleusercontent\\.com$")
+                    || lower.matches("^lh\\d+\\.googleusercontent\\.com$")
                     || (lower.startsWith("doc-") && lower.endsWith(".googleusercontent.com"))
                     || lower.endsWith(".supabase.co")
                     || lower.endsWith(".supabase.in")
@@ -699,6 +702,9 @@ public class PdfCacheManager {
     private static boolean startsWithHtmlTag(byte[] buffer) {
         if (buffer == null || buffer.length == 0) return false;
         int idx = 0;
+        if (buffer.length >= 3 && (buffer[0] & 0xFF) == 0xEF && (buffer[1] & 0xFF) == 0xBB && (buffer[2] & 0xFF) == 0xBF) {
+            idx = 3;
+        }
         int maxScan = Math.min(buffer.length, 64);
         while (idx < maxScan && (buffer[idx] == ' ' || buffer[idx] == '\t' || buffer[idx] == '\r' || buffer[idx] == '\n')) {
             idx++;
@@ -852,224 +858,250 @@ public class PdfCacheManager {
         try {
             downloadExecutor.execute(() -> {
                 File tempDl = null;
-                HttpURLConnection conn = null;
                 boolean ok = false;
                 String savedName = sanitizeDownloadFilename(desiredFileName, mimeType);
                 try {
                     tempDl = File.createTempFile("dl_", ".tmp", cacheDir);
-                    String currentUrl = resolvedUrl;
-                    for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
-                        if (!isAllowedDownloadSourceUrl(currentUrl)) break;
-                        URL url = new URL(currentUrl);
-                        conn = (HttpURLConnection) url.openConnection();
-                        conn.setInstanceFollowRedirects(false);
-                        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                        conn.setReadTimeout(READ_TIMEOUT_MS);
-                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
-
-                        int status = conn.getResponseCode();
-                        if (status == HttpURLConnection.HTTP_MOVED_PERM
-                                || status == HttpURLConnection.HTTP_MOVED_TEMP
-                                || status == 303 || status == 307 || status == 308) {
-                            String location = conn.getHeaderField("Location");
-                            conn.disconnect();
-                            conn = null;
-                            if (location == null || location.isEmpty()) break;
-                            String nextUrl = new URL(url, location).toString();
-                            if (!isAllowedDownloadSourceUrl(nextUrl)) break;
-                            currentUrl = nextUrl;
-                            continue;
-                        }
-                        if (status < 200 || status >= 300) {
-                            conn.disconnect();
-                            conn = null;
-                            break;
-                        }
-
-                        String contentType = conn.getContentType();
-                        String headerFileName = extractHeaderFilename(conn.getHeaderField("Content-Disposition"));
-                        String effectiveDesiredName = (headerFileName != null && !headerFileName.isEmpty())
-                                ? headerFileName
-                                : desiredFileName;
-                        boolean isPlaceholderDesiredName = effectiveDesiredName == null
-                                || effectiveDesiredName.equalsIgnoreCase("uc.pdf")
-                                || effectiveDesiredName.equalsIgnoreCase("uc.html")
-                                || effectiveDesiredName.equalsIgnoreCase("uc.bin")
-                                || effectiveDesiredName.equalsIgnoreCase("downloadfile.bin")
-                                || effectiveDesiredName.equalsIgnoreCase("NoteBase_Document.pdf");
-                        long contentLength = conn.getContentLengthLong();
-                        String fallbackMimeForFile = inferMimeFromFilename(effectiveDesiredName, mimeType);
-                        String resolvedMime = (contentType != null && !contentType.trim().isEmpty())
-                                ? contentType.split(";")[0].trim()
-                                : fallbackMimeForFile;
-                        if ("application/octet-stream".equalsIgnoreCase(resolvedMime)) {
-                            resolvedMime = fallbackMimeForFile;
-                        }
-
-                        try (InputStream rawIn = new BufferedInputStream(conn.getInputStream())) {
-                            byte[] headerBuf = new byte[4096];
-                            int firstRead = 0;
-                            while (firstRead < 64) {
-                                int nRead = rawIn.read(headerBuf, firstRead, headerBuf.length - firstRead);
-                                if (nRead == -1) break;
-                                firstRead += nRead;
+                    String[] candidates = driveId != null
+                            ? new String[]{
+                                    resolvedUrl,
+                                    "https://drive.google.com/uc?export=download&id=" + driveId + "&confirm=t"
                             }
-                            if (firstRead <= 0) break;
-                            if (hasBlockedExecutableMagic(Arrays.copyOf(headerBuf, firstRead))) {
-                                break;
-                            }
+                            : new String[]{resolvedUrl};
 
-                            boolean looksHtml = (contentType != null && contentType.toLowerCase(Locale.US).contains("html"))
-                                    || startsWithHtmlTag(Arrays.copyOf(headerBuf, firstRead));
-                            if (looksHtml && driveId != null) {
-                                ByteArrayOutputStream htmlOut = new ByteArrayOutputStream();
-                                htmlOut.write(headerBuf, 0, firstRead);
-                                byte[] restBuf = new byte[8192];
-                                int r;
-                                int totalHtml = firstRead;
-                                boolean truncatedAtProbeCap = false;
-                                while ((r = rawIn.read(restBuf)) != -1) {
-                                    htmlOut.write(restBuf, 0, r);
-                                    totalHtml += r;
-                                    if (totalHtml >= 256 * 1024) {
-                                        truncatedAtProbeCap = true;
-                                        break;
-                                    }
-                                }
-                                String html = htmlOut.toString(StandardCharsets.UTF_8.name());
-                                String confirmUrl = extractDriveConfirmUrl(html, driveId);
-                                if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
+                    outerLoop:
+                    for (String startUrl : candidates) {
+                        String currentUrl = startUrl;
+                        HttpURLConnection conn = null;
+                        for (int redirectCount = 0; redirectCount < MAX_REDIRECTS; redirectCount++) {
+                            if (!isAllowedDownloadSourceUrl(currentUrl)) break;
+                            try {
+                                URL url = new URL(currentUrl);
+                                conn = (HttpURLConnection) url.openConnection();
+                                conn.setInstanceFollowRedirects(false);
+                                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                                conn.setReadTimeout(READ_TIMEOUT_MS);
+                                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
+
+                                int status = conn.getResponseCode();
+                                if (status == HttpURLConnection.HTTP_MOVED_PERM
+                                        || status == HttpURLConnection.HTTP_MOVED_TEMP
+                                        || status == 303 || status == 307 || status == 308) {
+                                    String location = conn.getHeaderField("Location");
                                     conn.disconnect();
                                     conn = null;
-                                    currentUrl = confirmUrl;
+                                    if (location == null || location.isEmpty()) break;
+                                    String nextUrl = new URL(url, location).toString();
+                                    if (!isAllowedDownloadSourceUrl(nextUrl)) break;
+                                    currentUrl = nextUrl;
                                     continue;
                                 }
-                                String lowerHtml = html.toLowerCase(Locale.US);
-                                boolean isDriveInterstitial = lowerHtml.contains("virus scan warning")
-                                        || lowerHtml.contains("servicelogin")
-                                        || lowerHtml.contains("sign in - google accounts")
-                                        || lowerHtml.contains("accounts.google.com")
-                                        || lowerHtml.contains("drive.google.com/uc")
-                                        || lowerHtml.contains("quota exceeded")
-                                        || lowerHtml.contains("you need access")
-                                        || lowerHtml.contains("request access")
-                                        || lowerHtml.contains("file you have requested does not exist")
-                                        || lowerHtml.contains("google drive - ")
-                                        || lowerHtml.contains("drive.usercontent.google.com/download");
-                                String headerLower = headerFileName != null ? headerFileName.toLowerCase(Locale.US) : "";
-                                String desiredLower = effectiveDesiredName != null ? effectiveDesiredName.toLowerCase(Locale.US) : "";
-                                String origMimeLower = mimeType != null ? mimeType.toLowerCase(Locale.US) : "";
-                                boolean headerExplicitHtml = headerLower.endsWith(".html") || headerLower.endsWith(".htm");
-                                boolean headerExplicitNonHtml = !headerExplicitHtml && (
-                                        headerLower.endsWith(".pdf")
-                                                || headerLower.endsWith(".png")
-                                                || headerLower.endsWith(".jpg")
-                                                || headerLower.endsWith(".jpeg")
-                                                || headerLower.endsWith(".webp")
-                                                || headerLower.endsWith(".gif")
-                                                || headerLower.endsWith(".pptx")
-                                                || headerLower.endsWith(".ppt")
-                                                || headerLower.endsWith(".docx")
-                                                || headerLower.endsWith(".doc")
-                                                || headerLower.endsWith(".xlsx")
-                                                || headerLower.endsWith(".xls")
-                                                || headerLower.endsWith(".csv")
-                                                || headerLower.endsWith(".txt")
-                                );
-                                boolean expectsStructuredOrImage = origMimeLower.startsWith("image/")
-                                        || origMimeLower.contains("presentation")
-                                        || origMimeLower.contains("powerpoint")
-                                        || origMimeLower.contains("wordprocessingml")
-                                        || origMimeLower.contains("msword")
-                                        || origMimeLower.contains("spreadsheet")
-                                        || origMimeLower.contains("excel")
-                                        || origMimeLower.contains("csv")
-                                        || origMimeLower.equals("text/plain")
-                                        || (!isPlaceholderDesiredName && (
-                                                desiredLower.endsWith(".png")
-                                                || desiredLower.endsWith(".jpg")
-                                                || desiredLower.endsWith(".jpeg")
-                                                || desiredLower.endsWith(".webp")
-                                                || desiredLower.endsWith(".gif")
-                                                || desiredLower.endsWith(".pptx")
-                                                || desiredLower.endsWith(".ppt")
-                                                || desiredLower.endsWith(".docx")
-                                                || desiredLower.endsWith(".doc")
-                                                || desiredLower.endsWith(".xlsx")
-                                                || desiredLower.endsWith(".xls")
-                                                || desiredLower.endsWith(".csv")
-                                                || desiredLower.endsWith(".txt")
-                                        ));
-                                // Web callers default extensionless titles to .pdf / application/pdf when Drive serves HTML notes;
-                                // abort only if it's a Drive error/interstitial OR Drive's own Content-Disposition / non-HTML expectation contradicts HTML.
-                                boolean expectsNonHtml = headerExplicitNonHtml || expectsStructuredOrImage;
-                                if (isDriveInterstitial || expectsNonHtml) {
+                                if (status < 200 || status >= 300) {
+                                    conn.disconnect();
+                                    conn = null;
                                     break;
                                 }
 
-                                // Valid HTML note document: stream remainder (if > 256 KB) cleanly to temp file and export
-                                String htmlBaseName = isPlaceholderDesiredName
-                                        ? "NoteBase_Document.html"
-                                        : (desiredLower.endsWith(".pdf") ? effectiveDesiredName.substring(0, effectiveDesiredName.length() - 4) + ".html" : effectiveDesiredName);
-                                savedName = sanitizeDownloadFilename(htmlBaseName, "text/html");
-                                if (!truncatedAtProbeCap) {
-                                    ok = saveBytesToDownloads(htmlOut.toByteArray(), savedName, "text/html");
-                                } else {
-                                    try (FileOutputStream out = new FileOutputStream(tempDl)) {
-                                        out.write(htmlOut.toByteArray());
-                                        long totalHtmlWritten = totalHtml;
-                                        byte[] streamBuf = new byte[16 * 1024];
-                                        int sr;
-                                        while ((sr = rawIn.read(streamBuf)) != -1) {
-                                            out.write(streamBuf, 0, sr);
-                                            totalHtmlWritten += sr;
+                                String contentType = conn.getContentType();
+                                String headerFileName = extractHeaderFilename(conn.getHeaderField("Content-Disposition"));
+                                String effectiveDesiredName = (headerFileName != null && !headerFileName.isEmpty())
+                                        ? headerFileName
+                                        : desiredFileName;
+                                boolean isPlaceholderDesiredName = effectiveDesiredName == null
+                                        || effectiveDesiredName.equalsIgnoreCase("uc.pdf")
+                                        || effectiveDesiredName.equalsIgnoreCase("uc.html")
+                                        || effectiveDesiredName.equalsIgnoreCase("uc.bin")
+                                        || effectiveDesiredName.equalsIgnoreCase("downloadfile.bin")
+                                        || effectiveDesiredName.equalsIgnoreCase("NoteBase_Document.pdf");
+                                long contentLength = conn.getContentLengthLong();
+                                String fallbackMimeForFile = inferMimeFromFilename(effectiveDesiredName, mimeType);
+                                String resolvedMime = (contentType != null && !contentType.trim().isEmpty())
+                                        ? contentType.split(";")[0].trim()
+                                        : fallbackMimeForFile;
+                                if ("application/octet-stream".equalsIgnoreCase(resolvedMime)) {
+                                    resolvedMime = fallbackMimeForFile;
+                                }
+                                String lowerResolvedInit = resolvedMime.toLowerCase(Locale.US);
+                                String lowerEffName = effectiveDesiredName != null ? effectiveDesiredName.toLowerCase(Locale.US) : "";
+                                boolean allowTextPrefixes = lowerResolvedInit.startsWith("text/")
+                                        || lowerEffName.endsWith(".txt")
+                                        || lowerEffName.endsWith(".csv");
+
+                                try (InputStream rawIn = new BufferedInputStream(conn.getInputStream())) {
+                                    byte[] headerBuf = new byte[4096];
+                                    int firstRead = 0;
+                                    while (firstRead < 64) {
+                                        int nRead = rawIn.read(headerBuf, firstRead, headerBuf.length - firstRead);
+                                        if (nRead == -1) break;
+                                        firstRead += nRead;
+                                    }
+                                    if (firstRead <= 0) break;
+                                    byte[] headerSlice = Arrays.copyOf(headerBuf, firstRead);
+                                    if (hasBlockedExecutableMagic(headerSlice, allowTextPrefixes)) {
+                                        break;
+                                    }
+
+                                    boolean looksHtml = (contentType != null && contentType.toLowerCase(Locale.US).contains("html"))
+                                            || startsWithHtmlTag(headerSlice);
+                                    if (looksHtml && driveId != null) {
+                                        ByteArrayOutputStream htmlOut = new ByteArrayOutputStream();
+                                        htmlOut.write(headerBuf, 0, firstRead);
+                                        byte[] restBuf = new byte[8192];
+                                        int r;
+                                        int totalHtml = firstRead;
+                                        boolean truncatedAtProbeCap = false;
+                                        while ((r = rawIn.read(restBuf)) != -1) {
+                                            htmlOut.write(restBuf, 0, r);
+                                            totalHtml += r;
+                                            if (totalHtml >= 256 * 1024) {
+                                                truncatedAtProbeCap = true;
+                                                break;
+                                            }
                                         }
-                                        out.flush();
-                                        if (contentLength > 0 && totalHtmlWritten < contentLength) {
+                                        String html = htmlOut.toString(StandardCharsets.UTF_8.name());
+                                        String confirmUrl = extractDriveConfirmUrl(html, driveId);
+                                        if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
+                                            conn.disconnect();
+                                            conn = null;
+                                            currentUrl = confirmUrl;
+                                            continue;
+                                        }
+                                        String lowerHtml = html.toLowerCase(Locale.US);
+                                        boolean isDriveInterstitial = lowerHtml.contains("virus scan warning")
+                                                || lowerHtml.contains("servicelogin")
+                                                || lowerHtml.contains("sign in - google accounts")
+                                                || lowerHtml.contains("accounts.google.com")
+                                                || lowerHtml.contains("drive.google.com/uc")
+                                                || lowerHtml.contains("quota exceeded")
+                                                || lowerHtml.contains("too many users have viewed or downloaded")
+                                                || lowerHtml.contains("you need access")
+                                                || lowerHtml.contains("request access")
+                                                || lowerHtml.contains("file you have requested does not exist")
+                                                || lowerHtml.contains("google drive - ")
+                                                || lowerHtml.contains("drive.usercontent.google.com/download");
+                                        String headerLower = headerFileName != null ? headerFileName.toLowerCase(Locale.US) : "";
+                                        String desiredLower = effectiveDesiredName != null ? effectiveDesiredName.toLowerCase(Locale.US) : "";
+                                        String origMimeLower = mimeType != null ? mimeType.toLowerCase(Locale.US) : "";
+                                        boolean headerExplicitHtml = headerLower.endsWith(".html") || headerLower.endsWith(".htm");
+                                        boolean headerExplicitNonHtml = !headerExplicitHtml && (
+                                                headerLower.endsWith(".pdf")
+                                                        || headerLower.endsWith(".png")
+                                                        || headerLower.endsWith(".jpg")
+                                                        || headerLower.endsWith(".jpeg")
+                                                        || headerLower.endsWith(".webp")
+                                                        || headerLower.endsWith(".gif")
+                                                        || headerLower.endsWith(".pptx")
+                                                        || headerLower.endsWith(".ppt")
+                                                        || headerLower.endsWith(".docx")
+                                                        || headerLower.endsWith(".doc")
+                                                        || headerLower.endsWith(".xlsx")
+                                                        || headerLower.endsWith(".xls")
+                                                        || headerLower.endsWith(".csv")
+                                                        || headerLower.endsWith(".txt")
+                                        );
+                                        boolean expectsStructuredOrImage = origMimeLower.startsWith("image/")
+                                                || origMimeLower.contains("presentation")
+                                                || origMimeLower.contains("powerpoint")
+                                                || origMimeLower.contains("wordprocessingml")
+                                                || origMimeLower.contains("msword")
+                                                || origMimeLower.contains("spreadsheet")
+                                                || origMimeLower.contains("excel")
+                                                || origMimeLower.contains("csv")
+                                                || origMimeLower.equals("text/plain")
+                                                || (!isPlaceholderDesiredName && (
+                                                        desiredLower.endsWith(".png")
+                                                        || desiredLower.endsWith(".jpg")
+                                                        || desiredLower.endsWith(".jpeg")
+                                                        || desiredLower.endsWith(".webp")
+                                                        || desiredLower.endsWith(".gif")
+                                                        || desiredLower.endsWith(".pptx")
+                                                        || desiredLower.endsWith(".ppt")
+                                                        || desiredLower.endsWith(".docx")
+                                                        || desiredLower.endsWith(".doc")
+                                                        || desiredLower.endsWith(".xlsx")
+                                                        || desiredLower.endsWith(".xls")
+                                                        || desiredLower.endsWith(".csv")
+                                                        || desiredLower.endsWith(".txt")
+                                                ));
+                                        boolean expectsNonHtml = headerExplicitNonHtml || expectsStructuredOrImage;
+                                        if (isDriveInterstitial || expectsNonHtml) {
                                             break;
                                         }
-                                    }
-                                    ok = exportTempFileToDownloads(tempDl, savedName, "text/html");
-                                }
-                                break;
-                            }
 
-                            try (FileOutputStream out = new FileOutputStream(tempDl)) {
-                                out.write(headerBuf, 0, firstRead);
-                                long totalWritten = firstRead;
-                                byte[] buf = new byte[16 * 1024];
-                                int n;
-                                while ((n = rawIn.read(buf)) != -1) {
-                                    out.write(buf, 0, n);
-                                    totalWritten += n;
+                                        String htmlBaseName = isPlaceholderDesiredName
+                                                ? "NoteBase_Document.html"
+                                                : (desiredLower.endsWith(".pdf") ? effectiveDesiredName.substring(0, effectiveDesiredName.length() - 4) + ".html" : effectiveDesiredName);
+                                        savedName = sanitizeDownloadFilename(htmlBaseName, "text/html");
+                                        if (!truncatedAtProbeCap) {
+                                            if (contentLength > 0 && totalHtml < contentLength) {
+                                                break;
+                                            }
+                                            ok = saveBytesToDownloads(htmlOut.toByteArray(), savedName, "text/html");
+                                        } else {
+                                            long totalHtmlWritten = totalHtml;
+                                            try (FileOutputStream out = new FileOutputStream(tempDl)) {
+                                                out.write(htmlOut.toByteArray());
+                                                byte[] streamBuf = new byte[16 * 1024];
+                                                int sr;
+                                                while ((sr = rawIn.read(streamBuf)) != -1) {
+                                                    out.write(streamBuf, 0, sr);
+                                                    totalHtmlWritten += sr;
+                                                }
+                                                out.flush();
+                                            }
+                                            if (contentLength > 0 && totalHtmlWritten < contentLength) {
+                                                break;
+                                            }
+                                            ok = exportTempFileToDownloads(tempDl, savedName, "text/html");
+                                        }
+                                        if (ok) break outerLoop;
+                                        break;
+                                    }
+
+                                    long totalWritten = firstRead;
+                                    try (FileOutputStream out = new FileOutputStream(tempDl)) {
+                                        out.write(headerBuf, 0, firstRead);
+                                        byte[] buf = new byte[16 * 1024];
+                                        int n;
+                                        while ((n = rawIn.read(buf)) != -1) {
+                                            out.write(buf, 0, n);
+                                            totalWritten += n;
+                                        }
+                                        out.flush();
+                                    }
+                                    if (contentLength > 0 && totalWritten < contentLength) {
+                                        break;
+                                    }
+                                    if (tempDl.length() <= 50L * 1024L * 1024L && hasDangerousPackageInFile(tempDl, headerSlice)) {
+                                        break;
+                                    }
+                                    String targetNameForMime = effectiveDesiredName;
+                                    String lowerResolved = resolvedMime.toLowerCase(Locale.US);
+                                    if (targetNameForMime != null && !lowerResolved.contains("html")) {
+                                        String lowerDesired = targetNameForMime.toLowerCase(Locale.US);
+                                        if (lowerDesired.endsWith(".html")) {
+                                            targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 5);
+                                        } else if (lowerDesired.endsWith(".htm")) {
+                                            targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
+                                        } else if (lowerDesired.endsWith(".pdf")
+                                                && !lowerResolved.contains("pdf")
+                                                && !"application/octet-stream".equals(lowerResolved)
+                                                && !".pdf".equals(inferExtensionFromMime(resolvedMime))) {
+                                            targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
+                                        }
+                                    }
+                                    savedName = sanitizeDownloadFilename(targetNameForMime, resolvedMime);
+                                    ok = exportTempFileToDownloads(tempDl, savedName, resolvedMime);
                                 }
-                                out.flush();
-                                if (contentLength > 0 && totalWritten < contentLength) {
-                                    break;
-                                }
+                                if (ok) break outerLoop;
+                                break;
+                            } finally {
+                                if (conn != null) conn.disconnect();
                             }
-                            String targetNameForMime = effectiveDesiredName;
-                            String lowerResolved = resolvedMime.toLowerCase(Locale.US);
-                            if (targetNameForMime != null && !lowerResolved.contains("html")) {
-                                String lowerDesired = targetNameForMime.toLowerCase(Locale.US);
-                                if (lowerDesired.endsWith(".html")) {
-                                    targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 5);
-                                } else if (lowerDesired.endsWith(".htm")) {
-                                    targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
-                                } else if (lowerDesired.endsWith(".pdf")
-                                        && !lowerResolved.contains("pdf")
-                                        && !"application/octet-stream".equals(lowerResolved)) {
-                                    targetNameForMime = targetNameForMime.substring(0, targetNameForMime.length() - 4);
-                                }
-                            }
-                            savedName = sanitizeDownloadFilename(targetNameForMime, resolvedMime);
-                            ok = exportTempFileToDownloads(tempDl, savedName, resolvedMime);
                         }
-                        break;
                     }
                 } catch (Exception ignored) {
                 } finally {
-                    if (conn != null) conn.disconnect();
                     if (tempDl != null && tempDl.exists()) {
                         //noinspection ResultOfMethodCallIgnored
                         tempDl.delete();
@@ -1316,13 +1348,82 @@ public class PdfCacheManager {
     }
 
     private static boolean hasBlockedExecutableMagic(byte[] bytes) {
+        return hasBlockedExecutableMagic(bytes, false);
+    }
+
+    private static boolean hasBlockedExecutableMagic(byte[] bytes, boolean allowTextPrefixes) {
         if (bytes == null || bytes.length < 2) return false;
-        if (bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
+        if (!allowTextPrefixes && bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
         if (bytes.length >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46) return true; // ELF
         if (bytes.length >= 4 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21) return true; // Rar!
         if (bytes.length >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == (byte) 0xBC
                 && bytes[3] == (byte) 0xAF && bytes[4] == 0x27 && bytes[5] == 0x1C) return true; // 7z
-        if (bytes.length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
+        if (bytes.length >= 4 && (((bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xED && (bytes[2] & 0xFF) == 0xFA
+                && ((bytes[3] & 0xFF) == 0xCE || (bytes[3] & 0xFF) == 0xCF))
+                || (((bytes[0] & 0xFF) == 0xCE || (bytes[0] & 0xFF) == 0xCF) && (bytes[1] & 0xFF) == 0xFA
+                && (bytes[2] & 0xFF) == 0xED && (bytes[3] & 0xFF) == 0xFE))) return true; // Mach-O
+        if (!allowTextPrefixes && bytes.length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
+        return false;
+    }
+
+    private static boolean isDangerousZipEntryName(String rawName) {
+        if (rawName == null) return false;
+        String entry = rawName.replace('\\', '/').toLowerCase(Locale.US);
+        return entry.contains("vbaproject.bin")
+                || entry.contains("vbadata.xml")
+                || entry.contains("activex/")
+                || "classes.dex".equals(entry)
+                || entry.endsWith("/classes.dex")
+                || "androidmanifest.xml".equals(entry)
+                || entry.startsWith("meta-inf/")
+                || entry.matches(".*\\.(?:exe|dll|msi|msp|apk|jar|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|com|sh|bash|elf|lnk|hta|reg|pif|cpl)$");
+    }
+
+    private static boolean hasDangerousZipStream(InputStream stream) {
+        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(stream))) {
+            ZipEntry entry;
+            int count = 0;
+            while ((entry = zis.getNextEntry()) != null && count < 3000) {
+                count++;
+                if (isDangerousZipEntryName(entry.getName())) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private static boolean containsUtf16LeAscii(byte[] bytes, String tokenLower) {
+        if (bytes == null || tokenLower == null || bytes.length < tokenLower.length() * 2) return false;
+        String decoded = new String(bytes, StandardCharsets.UTF_16LE).toLowerCase(Locale.US);
+        return decoded.contains(tokenLower);
+    }
+
+    private static boolean hasDangerousOle2Bytes(byte[] bytes) {
+        return containsUtf16LeAscii(bytes, "_vba_project_cur")
+                || containsUtf16LeAscii(bytes, "installexecutesequence")
+                || containsUtf16LeAscii(bytes, "adminexecutesequence")
+                || containsUtf16LeAscii(bytes, "windows installer");
+    }
+
+    private static boolean hasDangerousPackageInBytes(byte[] bytes) {
+        if (bytes == null || bytes.length < 8) return false;
+        if (bytes[0] == 0x50 && bytes[1] == 0x4B && bytes[2] == 0x03 && bytes[3] == 0x04) {
+            return hasDangerousZipStream(new ByteArrayInputStream(bytes));
+        }
+        if ((bytes[0] & 0xFF) == 0xD0 && (bytes[1] & 0xFF) == 0xCF && bytes[2] == 0x11 && (bytes[3] & 0xFF) == 0xE0) {
+            return hasDangerousOle2Bytes(bytes);
+        }
+        return false;
+    }
+
+    private static boolean hasDangerousPackageInFile(File file, byte[] headBytes) {
+        if (file == null || !file.exists() || headBytes == null || headBytes.length < 4) return false;
+        if (headBytes[0] == 0x50 && headBytes[1] == 0x4B && headBytes[2] == 0x03 && headBytes[3] == 0x04) {
+            try (FileInputStream fis = new FileInputStream(file)) {
+                return hasDangerousZipStream(fis);
+            } catch (Exception ignored) {}
+        }
         return false;
     }
 
@@ -1402,6 +1503,7 @@ public class PdfCacheManager {
                         }
 
                         String contentType = conn.getContentType();
+                        String headerFileName = extractHeaderFilename(conn.getHeaderField("Content-Disposition"));
                         try (InputStream in = new BufferedInputStream(conn.getInputStream());
                              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                             byte[] buf = new byte[16 * 1024];
@@ -1421,12 +1523,20 @@ public class PdfCacheManager {
                                 return;
                             }
                             byte[] bytes = out.toByteArray();
-                            if (hasBlockedExecutableMagic(bytes)) {
-                                break;
-                            }
                             final String finalMime = contentType != null ? contentType.split(";")[0].trim() : "application/octet-stream";
                             String lowerMime = finalMime.toLowerCase(Locale.US);
                             String lowerRaw = rawUrl.toLowerCase(Locale.US);
+                            String lowerHeaderFile = headerFileName != null ? headerFileName.toLowerCase(Locale.US) : "";
+                            boolean isPlainTextOrCsv = "text/plain".equals(lowerMime)
+                                    || "text/csv".equals(lowerMime)
+                                    || "application/csv".equals(lowerMime)
+                                    || lowerRaw.contains(".txt")
+                                    || lowerRaw.contains(".csv")
+                                    || lowerHeaderFile.endsWith(".txt")
+                                    || lowerHeaderFile.endsWith(".csv");
+                            if (hasBlockedExecutableMagic(bytes, isPlainTextOrCsv) || hasDangerousPackageInBytes(bytes)) {
+                                break;
+                            }
                             boolean expectsNonHtmlAsset = lowerRaw.contains(".png")
                                     || lowerRaw.contains(".jpg")
                                     || lowerRaw.contains(".jpeg")
@@ -1439,7 +1549,21 @@ public class PdfCacheManager {
                                     || lowerRaw.contains(".xlsx")
                                     || lowerRaw.contains(".xls")
                                     || lowerRaw.contains(".csv")
-                                    || lowerRaw.contains(".txt");
+                                    || lowerRaw.contains(".txt")
+                                    || lowerHeaderFile.endsWith(".png")
+                                    || lowerHeaderFile.endsWith(".jpg")
+                                    || lowerHeaderFile.endsWith(".jpeg")
+                                    || lowerHeaderFile.endsWith(".webp")
+                                    || lowerHeaderFile.endsWith(".gif")
+                                    || lowerHeaderFile.endsWith(".pptx")
+                                    || lowerHeaderFile.endsWith(".ppt")
+                                    || lowerHeaderFile.endsWith(".docx")
+                                    || lowerHeaderFile.endsWith(".doc")
+                                    || lowerHeaderFile.endsWith(".xlsx")
+                                    || lowerHeaderFile.endsWith(".xls")
+                                    || lowerHeaderFile.endsWith(".csv")
+                                    || lowerHeaderFile.endsWith(".txt")
+                                    || lowerHeaderFile.endsWith(".pdf");
                             boolean looksLikeHtml = lowerMime.contains("html") || startsWithHtmlTag(bytes);
 
                             if (looksLikeHtml) {
@@ -1454,8 +1578,7 @@ public class PdfCacheManager {
                                     }
                                 }
                                 String lowerHtml = htmlPreview.toLowerCase(Locale.US);
-                                boolean isDriveInterstitialOrAuth = expectsNonHtmlAsset
-                                        || lowerHtml.contains("accounts.google.com")
+                                boolean hasDriveInterstitialMarkers = lowerHtml.contains("accounts.google.com")
                                         || lowerHtml.contains("servicelogin")
                                         || lowerHtml.contains("sign in - google accounts")
                                         || lowerHtml.contains("virus scan warning")
@@ -1467,6 +1590,8 @@ public class PdfCacheManager {
                                         || lowerHtml.contains("request access")
                                         || lowerHtml.contains("file you have requested does not exist")
                                         || lowerHtml.contains("google drive - ");
+                                boolean isDriveInterstitialOrAuth = hasDriveInterstitialMarkers
+                                        || (expectsNonHtmlAsset && (!isPlainTextOrCsv || lowerMime.contains("html")));
                                 if (isDriveInterstitialOrAuth) {
                                     break;
                                 }

@@ -157,7 +157,7 @@ export async function POST(req: NextRequest) {
 
       const cleanId = id.trim();
       const ipKey = `admin-login:${getClientIp(req)}`;
-      const accountKey = `admin-login-id:${cleanId.toLowerCase()}`;
+      const accountKey = `admin-login-id:${getClientIp(req)}:${cleanId.toLowerCase()}`;
       const [ipLimit, accountLimit] = await Promise.all([
         checkPersistentRateLimit(client, ipKey),
         checkPersistentRateLimit(client, accountKey),

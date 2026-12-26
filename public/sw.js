@@ -147,12 +147,12 @@ self.addEventListener('fetch', (event) => {
     const isPublicShellRoute = PUBLIC_CACHEABLE_PAGES.has(url.pathname);
     event.respondWith(
       caches.open(CACHE_VERSION).then(async (cache) => {
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timerId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        let timerId = null;
         try {
-          const response = await fetch(
-            controller ? new Request(request, { signal: controller.signal }) : request
-          );
+          const timeoutPromise = new Promise((_, reject) => {
+            timerId = setTimeout(() => reject(new Error('SW_NAV_TIMEOUT')), 8000);
+          });
+          const response = await Promise.race([fetch(request), timeoutPromise]);
           if (timerId) clearTimeout(timerId);
           const ct = (response.headers.get('content-type') || '').toLowerCase();
           if (response.status >= 500 && isPublicShellRoute) {
@@ -195,15 +195,22 @@ self.addEventListener('fetch', (event) => {
     const pathRscKey = buildNormalizedRscKey(new URL(url.pathname, self.location.origin).toString());
     event.respondWith(
       (async () => {
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timerId = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        let timerId = null;
         try {
-          const response = await fetch(
-            controller ? new Request(request, { signal: controller.signal }) : request
-          );
+          const timeoutPromise = new Promise((_, reject) => {
+            timerId = setTimeout(() => reject(new Error('SW_RSC_TIMEOUT')), 5000);
+          });
+          const response = await Promise.race([fetch(request), timeoutPromise]);
           if (timerId) clearTimeout(timerId);
           const ct = (response.headers.get('content-type') || '').toLowerCase();
           const isValidRscType = !ct.includes('text/html');
+          if (response.status >= 500 && isPublicShellRoute) {
+            const cache = await caches.open(CACHE_VERSION);
+            const cachedRsc =
+              (await cache.match(rscKey, { ignoreVary: true })) ||
+              (await cache.match(pathRscKey, { ignoreVary: true }));
+            if (cachedRsc) return cachedRsc;
+          }
           if (isCacheableStaticResponse(response) && isPublicShellRoute && isValidRscType) {
             const cache = await caches.open(CACHE_VERSION);
             event.waitUntil(cache.put(rscKey, response.clone()));

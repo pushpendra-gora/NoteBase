@@ -95,10 +95,12 @@ import { normalizeSafeExternalUrl } from '../../../lib/urlSafety';
 import {
   getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
+  getDesktopCachedDocIds,
   getOfflineFileBlob,
   getSavedCachedIdSet,
   isAndroidBridgeReady,
   isAndroidStudentApp,
+  isDesktopCacheBridgeActive,
   isDeviceOffline,
   markDocAsCachedOffline,
   removeOfflineFileBlob,
@@ -1235,9 +1237,16 @@ function DashboardContent() {
               bridge?.removeCachedPdf?.(delId);
             } catch {}
           }
-          const idbResult = await getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] }));
+          const [idbResult, desktopIds] = await Promise.all([
+            getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] })),
+            !isAndroidStudentApp() && isDesktopCacheBridgeActive()
+              ? getDesktopCachedDocIds().catch(() => [] as string[])
+              : Promise.resolve([] as string[]),
+          ]);
           const idbSet = new Set(idbResult.ids);
+          const desktopSet = new Set(desktopIds);
           const hasDiskChecker = typeof bridge?.isPdfCachedOnDisk === 'function';
+          const canCheckDesktop = !isAndroidStudentApp() && isDesktopCacheBridgeActive();
           setCachedPdfIds((prev) => {
             const next = new Set(prev);
             let changed = false;
@@ -1245,7 +1254,11 @@ function DashboardContent() {
               if (next.delete(delId)) changed = true;
             }
             for (const f of mappedFiles) {
-              const onDisk = hasDiskChecker ? Boolean(bridge.isPdfCachedOnDisk(f.id)) : false;
+              const onDisk = hasDiskChecker
+                ? Boolean(bridge.isPdfCachedOnDisk(f.id))
+                : canCheckDesktop
+                ? desktopSet.has(f.id)
+                : false;
               const inIdb = idbSet.has(f.id);
               if (onDisk || inIdb) {
                 if (!next.has(f.id)) {
@@ -1902,7 +1915,10 @@ function DashboardContent() {
         const docRes = await fetch('/api/documents', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(noteDoc),
+          body: JSON.stringify({
+            ...noteDoc,
+            ...(uploadedRollbackToken ? { driveProofToken: uploadedRollbackToken } : {}),
+          }),
         });
         const docData = await docRes.json();
         if (!docRes.ok || !docData.success) {
@@ -1929,6 +1945,7 @@ function DashboardContent() {
       // Keep watermarked File blob in memory only — cache to offline storage only when the Coordinator opens the file
       if (fileToUpload) {
         const mime =
+          fileMeta?.canonicalMime ||
           fileToUpload.type ||
           (isPdfFile(fileToUpload.name, fileToUpload.type) ? 'application/pdf' : 'application/octet-stream');
         if (uploadedWatermarkedBlobsRef.current.size >= 20) {
@@ -2061,7 +2078,10 @@ function DashboardContent() {
       ? editedExt
         ? resolveDocumentFilename(pdfSafeTitle, 'document.pdf')
         : pdfSafeTitle
-      : resolveDocumentFilename(formatted, editingFile.name);
+      : resolveDocumentFilename(
+          formatted,
+          editingFile.file_url || editingFile.file_path || editingFile.name
+        );
 
     setIsSavingEdit(true);
     try {

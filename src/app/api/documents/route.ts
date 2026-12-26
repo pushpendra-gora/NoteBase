@@ -5,6 +5,7 @@ import {
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
   verifyActiveStaffSession,
+  verifySignedSessionToken,
 } from '@/lib/serverAuth';
 import { getBranchFilterAliases, isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId } from '@/lib/serverDrive';
@@ -111,7 +112,7 @@ export async function GET(req: NextRequest) {
       if (search) {
         const clean = search
           .replace(/["\\\x00-\x1f]/g, ' ')
-          .replace(/[%_]/g, '')
+          .replace(/[%_*]/g, '')
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 120);
@@ -321,7 +322,7 @@ export async function POST(req: NextRequest) {
     if (!parsed.ok) {
       return NextResponse.json({ success: false, error: 'Invalid JSON request payload.' }, { status: 400 });
     }
-    const { id, title, subject, code, year, branch, semester, type, pages, size, owner, file_url, file_path } = parsed.body;
+    const { id, title, subject, code, year, branch, semester, type, pages, size, owner, file_url, file_path, driveProofToken } = parsed.body;
 
     if (
       typeof title !== 'string' || !title.trim() ||
@@ -417,7 +418,7 @@ export async function POST(req: NextRequest) {
 
     // Check ALL tables for ID collision and Coordinator Drive ID cross-tenant reuse
     const [existingRes, ...otherResList] = await Promise.all([
-      client.from(targetTable).select('id, year, branch, created_at').eq('id', targetId).limit(1).maybeSingle(),
+      client.from(targetTable).select('id, year, branch, file_url, file_path, created_at').eq('id', targetId).limit(1).maybeSingle(),
       ...otherTables.map((t) =>
         client.from(t).select('id').eq('id', targetId).limit(1).maybeSingle().then((res) => ({ table: t, ...res }))
       ),
@@ -487,7 +488,25 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
+      const existingDocDriveIds = new Set(
+        [existingDoc?.file_url, existingDoc?.file_path]
+          .map((val) => extractGoogleDriveFileId(val || ''))
+          .filter((val): val is string => Boolean(val))
+      );
+      const proofPayload =
+        typeof driveProofToken === 'string' && driveProofToken.trim()
+          ? verifySignedSessionToken(driveProofToken.trim(), 'coordinator')
+          : null;
       for (const candidateDriveId of candidateDriveIds) {
+        if (!existingDocDriveIds.has(candidateDriveId)) {
+          const expectedProofId = `rollback:${coordSession.id}:${candidateDriveId}`;
+          if (!proofPayload || proofPayload.id !== expectedProofId) {
+            return NextResponse.json(
+              { success: false, error: 'Forbidden. Missing verified upload proof for that Google Drive file.' },
+              { status: 403 }
+            );
+          }
+        }
         const escapedDriveId = escapeIlikePattern(candidateDriveId);
         const [nDrive, pDrive, lmDrive, lDrive] = await Promise.all([
           fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
@@ -938,10 +957,26 @@ export async function DELETE(req: NextRequest) {
       }
     }
 
-    const fileRefToDelete: string | null =
-      matchedRows.find((r) => Boolean(r.file_url || r.file_path))?.file_url ||
-      matchedRows.find((r) => Boolean(r.file_url || r.file_path))?.file_path ||
-      (adminSession ? paramFileUrl || paramFilePath || null : null);
+    const rawFileRefs = Array.from(
+      new Set(
+        [
+          ...matchedRows.flatMap((r) => [r.file_url, r.file_path]),
+          ...(adminSession ? [paramFileUrl, paramFilePath] : []),
+        ]
+          .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+          .map((v) => v.trim())
+      )
+    );
+    const dedupedFileRefs: string[] = [];
+    const seenDriveIds = new Set<string>();
+    for (const ref of rawFileRefs) {
+      const did = extractGoogleDriveFileId(ref);
+      if (did) {
+        if (seenDriveIds.has(did)) continue;
+        seenDriveIds.add(did);
+      }
+      dedupedFileRefs.push(ref);
+    }
 
     const skipCount = Boolean(adminSession && searchParams.get('skipCount') === '1');
 
@@ -1017,79 +1052,90 @@ export async function DELETE(req: NextRequest) {
       deletedLabManualsRows = lmDel.error ? [] : lmDel.data || [];
     }
 
-    let canTrashDriveFile =
+    const hasDeletedRows =
       deletedNotesRows.length > 0 ||
       deletedPyqsRows.length > 0 ||
       deletedLabManualsRows.length > 0 ||
       Boolean(adminSession && (paramFileUrl || paramFilePath));
-    if (canTrashDriveFile && fileRefToDelete) {
-      const targetDriveId = extractGoogleDriveFileId(fileRefToDelete);
-      if (targetDriveId) {
-        const escapedDriveId = escapeIlikePattern(targetDriveId);
-        const [remNotes, remPyqs, remLabManuals, remLectures] = await Promise.all([
-          fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
-            client
-              .from('notes')
-              .select('id, file_url, file_path')
-              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
-              .order('id', { ascending: true })
-          ),
-          fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
-            client
-              .from('pyqs')
-              .select('id, file_url, file_path')
-              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
-              .order('id', { ascending: true })
-          ),
-          fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
-            client
-              .from('lab_manuals')
-              .select('id, file_url, file_path')
-              .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
-              .order('id', { ascending: true })
-          ),
-          fetchAllRowsPaginated<{ id: string; link: string | null }>(() =>
-            client
-              .from('lectures')
-              .select('id, link')
-              .ilike('link', `%${escapedDriveId}%`)
-              .order('id', { ascending: true })
-          ),
-        ]);
-        const remLmErr =
-          remLabManuals.error && !isMissingOptionalTable(remLabManuals.error) ? remLabManuals.error : null;
-        if (remNotes.error || remPyqs.error || remLmErr || remLectures.error) {
-          console.error(
-            'Documents DELETE reference lookup error:',
-            remNotes.error || remPyqs.error || remLmErr || remLectures.error
-          );
-          canTrashDriveFile = false;
-        } else {
-          const remainingDocRows = [
-            ...(remNotes.data || []),
-            ...(remPyqs.data || []),
-            ...(remLabManuals.error ? [] : remLabManuals.data || []),
-          ];
-          const stillReferencedElsewhere =
-            remainingDocRows.some(
-              (r) =>
-                extractGoogleDriveFileId(r.file_url) === targetDriveId ||
-                extractGoogleDriveFileId(r.file_path) === targetDriveId
-            ) ||
-            (remLectures.data || []).some(
-              (r) => extractGoogleDriveFileId(r.link) === targetDriveId
+    let driveResult: Awaited<ReturnType<typeof deleteFileFromGoogleDriveServer>> = {
+      attempted: false,
+      deleted: false,
+    };
+    if (hasDeletedRows && dedupedFileRefs.length > 0) {
+      for (const fileRefToDelete of dedupedFileRefs) {
+        let canTrashThisFile = true;
+        const targetDriveId = extractGoogleDriveFileId(fileRefToDelete);
+        if (targetDriveId) {
+          const escapedDriveId = escapeIlikePattern(targetDriveId);
+          const [remNotes, remPyqs, remLabManuals, remLectures] = await Promise.all([
+            fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
+              client
+                .from('notes')
+                .select('id, file_url, file_path')
+                .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+                .order('id', { ascending: true })
+            ),
+            fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
+              client
+                .from('pyqs')
+                .select('id, file_url, file_path')
+                .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+                .order('id', { ascending: true })
+            ),
+            fetchAllRowsPaginated<{ id: string; file_url: string | null; file_path: string | null }>(() =>
+              client
+                .from('lab_manuals')
+                .select('id, file_url, file_path')
+                .or(`file_url.ilike.%${escapedDriveId}%,file_path.ilike.%${escapedDriveId}%`)
+                .order('id', { ascending: true })
+            ),
+            fetchAllRowsPaginated<{ id: string; link: string | null }>(() =>
+              client
+                .from('lectures')
+                .select('id, link')
+                .ilike('link', `%${escapedDriveId}%`)
+                .order('id', { ascending: true })
+            ),
+          ]);
+          const remLmErr =
+            remLabManuals.error && !isMissingOptionalTable(remLabManuals.error) ? remLabManuals.error : null;
+          if (remNotes.error || remPyqs.error || remLmErr || remLectures.error) {
+            console.error(
+              'Documents DELETE reference lookup error:',
+              remNotes.error || remPyqs.error || remLmErr || remLectures.error
             );
-          if (stillReferencedElsewhere) {
-            canTrashDriveFile = false;
+            canTrashThisFile = false;
+          } else {
+            const remainingDocRows = [
+              ...(remNotes.data || []),
+              ...(remPyqs.data || []),
+              ...(remLabManuals.error ? [] : remLabManuals.data || []),
+            ];
+            const stillReferencedElsewhere =
+              remainingDocRows.some(
+                (r) =>
+                  extractGoogleDriveFileId(r.file_url) === targetDriveId ||
+                  extractGoogleDriveFileId(r.file_path) === targetDriveId
+              ) ||
+              (remLectures.data || []).some(
+                (r) => extractGoogleDriveFileId(r.link) === targetDriveId
+              );
+            if (stillReferencedElsewhere) {
+              canTrashThisFile = false;
+            }
           }
+        }
+        if (canTrashThisFile) {
+          const singleDriveRes = await deleteFileFromGoogleDriveServer(fileRefToDelete, client);
+          driveResult = {
+            attempted: driveResult.attempted || singleDriveRes.attempted,
+            deleted: driveResult.deleted || singleDriveRes.deleted,
+            ...(singleDriveRes.error ? { error: singleDriveRes.error } : {}),
+            ...(singleDriveRes.needsScriptUpdate ? { needsScriptUpdate: true } : {}),
+          };
         }
       }
     }
-
-    const driveResult: Awaited<ReturnType<typeof deleteFileFromGoogleDriveServer>> =
-      canTrashDriveFile
-        ? await deleteFileFromGoogleDriveServer(fileRefToDelete, client)
-        : { attempted: false, deleted: false };
 
     if (!skipCount && (deletedNotesRows.length > 0 || deletedPyqsRows.length > 0 || deletedLabManualsRows.length > 0)) {
       const yearAdjustments = [

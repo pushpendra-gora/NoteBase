@@ -114,7 +114,7 @@ import {
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
 import { addNoteBaseLogoWatermark } from '../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
-import { isAndroidBridgeReady } from '../../lib/offlineCache';
+import { isAndroidBridgeReady, removeOfflineFileBlob, unmarkDocCachedOffline } from '../../lib/offlineCache';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
@@ -1842,6 +1842,7 @@ export default function AdminPage() {
     },
     [
       isLoggedIn,
+      showAllUnfiltered,
       typeFilter,
       yearFilter,
       branchFilter,
@@ -1939,7 +1940,10 @@ export default function AdminPage() {
           ? resolveDocumentFilename(strippedPdfTitle, 'document.pdf')
           : strippedPdfTitle
         : resolveDocumentFilename(rawNewName, editingMaterial.fileName);
-      const displayFileName = resolveDocumentFilename(dbTitle, editingMaterial.fileName);
+      const displayFileName = resolveDocumentFilename(
+        dbTitle,
+        editingMaterial.file_url || editingMaterial.file_path || editingMaterial.fileName
+      );
 
       try {
         const res = await fetch('/api/documents', {
@@ -2726,6 +2730,8 @@ export default function AdminPage() {
         setSelectedMaterialIds(prev => prev.filter(item => item !== id));
         loadedResourcesRef.current.summary = false;
         deleteCustomUploadedDocument(id);
+        unmarkDocCachedOffline(id);
+        void removeOfflineFileBlob(id).catch(() => {});
 
         if (res.driveDeleted) {
           showToast(`"${fileName}" deleted from Database & Google Drive!`, 'success');
@@ -2831,7 +2837,11 @@ export default function AdminPage() {
           loadedResourcesRef.current.summary = false;
 
           results.forEach(r => {
-            if (r.success && r.type !== 'Lectures') deleteCustomUploadedDocument(r.id);
+            if (r.success && r.type !== 'Lectures') {
+              deleteCustomUploadedDocument(r.id);
+              unmarkDocCachedOffline(r.id);
+              void removeOfflineFileBlob(r.id).catch(() => {});
+            }
           });
           if (typeof window !== 'undefined' && results.some(r => r.success && r.type === 'Lectures')) {
             try {

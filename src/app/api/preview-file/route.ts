@@ -25,7 +25,7 @@ function isAllowedUpstreamUrl(rawUrl: string): boolean {
       h === 'drive.usercontent.google.com' ||
       h === 'docs.google.com' ||
       h === 'docs.googleusercontent.com' ||
-      /^lh[3-9]\.googleusercontent\.com$/.test(h) ||
+      /^lh\d+\.googleusercontent\.com$/.test(h) ||
       (h.startsWith('doc-') && h.endsWith('.googleusercontent.com')) ||
       h.endsWith('.supabase.co') ||
       h.endsWith('.supabase.in')
@@ -103,15 +103,17 @@ export async function GET(req: NextRequest) {
     }
 
     let sourceUrl = '';
+    let docTitle = '';
     for (const table of ['notes', 'pyqs', 'lab_manuals'] as const) {
       const { data, error } = await client
         .from(table)
-        .select('id, file_url, file_path')
+        .select('id, title, file_url, file_path')
         .eq('id', docId)
         .limit(1)
         .maybeSingle();
       if (!error && data) {
         sourceUrl = String(data.file_url || data.file_path || '').trim();
+        docTitle = String(data.title || '').trim();
         break;
       }
     }
@@ -233,8 +235,13 @@ export async function GET(req: NextRequest) {
             .split(';')[0]
             .trim()
             .toLowerCase();
-          const headStr = new TextDecoder('utf-8', { fatal: false }).decode(merged.slice(0, 4096));
-          const trimmedLower = headStr.trimStart().slice(0, 128).toLowerCase();
+          const headSlice = merged.slice(0, 4096);
+          const headStr = new TextDecoder('utf-8', { fatal: false }).decode(headSlice);
+          const headAsciiStart = new TextDecoder('latin1')
+            .decode(merged.slice(0, 128))
+            .replace(/^\xef\xbb\xbf/, '')
+            .trimStart();
+          const trimmedLower = headStr.replace(/^\ufeff/, '').trimStart().slice(0, 128).toLowerCase();
           const looksHtml =
             rawCt.includes('html') ||
             trimmedLower.startsWith('<!doctype html') ||
@@ -260,9 +267,22 @@ export async function GET(req: NextRequest) {
           if (looksHtml && expectedCategory && expectedCategory !== 'html' && expectedCategory !== 'text') {
             break;
           }
-          // Reject Windows/Linux/macOS executables or raw RAR/7z archives disguised as documents
+          const isUtf16Bom =
+            merged.byteLength >= 2 &&
+            ((merged[0] === 0xff && merged[1] === 0xfe) || (merged[0] === 0xfe && merged[1] === 0xff));
+          const isCsvRequest =
+            expectedCategory === 'csv' ||
+            rawCt === 'text/csv' ||
+            docTitle.toLowerCase().endsWith('.csv') ||
+            sourceUrl.split(/[?#]/)[0].toLowerCase().endsWith('.csv');
+          // Reject Windows/Linux/macOS executables or raw RAR/7z archives disguised as documents (except UTF-8/16 plain text/CSV)
           const hasExeHeader =
-            (merged.byteLength >= 2 && merged[0] === 0x4d && merged[1] === 0x5a) || // MZ
+            (!isUtf16Bom &&
+              expectedCategory !== 'text' &&
+              !isCsvRequest &&
+              merged.byteLength >= 2 &&
+              merged[0] === 0x4d &&
+              merged[1] === 0x5a) || // MZ
             (merged.byteLength >= 4 && merged[0] === 0x7f && merged[1] === 0x45 && merged[2] === 0x4c && merged[3] === 0x46) || // ELF
             (merged.byteLength >= 4 && merged[0] === 0x52 && merged[1] === 0x61 && merged[2] === 0x72 && merged[3] === 0x21) || // Rar!
             (merged.byteLength >= 6 && merged[0] === 0x37 && merged[1] === 0x7a && merged[2] === 0xbc && merged[3] === 0xaf && merged[4] === 0x27 && merged[5] === 0x1c); // 7z
@@ -270,62 +290,68 @@ export async function GET(req: NextRequest) {
             break;
           }
 
-          if (expectedCategory === 'pdf' && !headStr.includes('%PDF-')) {
+          const isPdfSignature = headAsciiStart.startsWith('%PDF-');
+          if (expectedCategory === 'pdf' && !isPdfSignature) {
             break;
           }
           const isPng = merged.byteLength >= 8 && merged[0] === 0x89 && merged[1] === 0x50 && merged[2] === 0x4e && merged[3] === 0x47;
           const isJpg = merged.byteLength >= 3 && merged[0] === 0xff && merged[1] === 0xd8 && merged[2] === 0xff;
-          const isGif = headStr.startsWith('GIF87a') || headStr.startsWith('GIF89a');
-          const isWebp = headStr.startsWith('RIFF') && headStr.slice(8, 12) === 'WEBP';
+          const isGif = headAsciiStart.startsWith('GIF87a') || headAsciiStart.startsWith('GIF89a');
+          const isWebp =
+            merged.byteLength >= 12 &&
+            merged[0] === 0x52 &&
+            merged[1] === 0x49 &&
+            merged[2] === 0x46 &&
+            merged[3] === 0x46 &&
+            merged[8] === 0x57 &&
+            merged[9] === 0x45 &&
+            merged[10] === 0x42 &&
+            merged[11] === 0x50;
           if (expectedCategory === 'image' && !isPng && !isJpg && !isGif && !isWebp) {
             break;
           }
           const isZipPkg = merged.byteLength >= 4 && merged[0] === 0x50 && merged[1] === 0x4b && merged[2] === 0x03 && merged[3] === 0x04;
           const isOlePkg = merged.byteLength >= 8 && merged[0] === 0xd0 && merged[1] === 0xcf && merged[2] === 0x11 && merged[3] === 0xe0;
+          const isWorkspaceDocPdfExport = Boolean(workspaceExportUrl?.includes('docs.google.com/document/d/') && isPdfSignature);
           if (expectedCategory === 'pptx' && !isZipPkg && !isOlePkg) {
             break;
           }
-          if (expectedCategory === 'word' && !isZipPkg && !isOlePkg && !headStr.trimStart().startsWith('{\\rtf') && !headStr.trimStart().toLowerCase().startsWith('<?xml')) {
+          if (
+            expectedCategory === 'word' &&
+            !isZipPkg &&
+            !isOlePkg &&
+            !isWorkspaceDocPdfExport &&
+            !headStr.trimStart().startsWith('{\\rtf') &&
+            !headStr.trimStart().toLowerCase().startsWith('<?xml')
+          ) {
             break;
           }
-          if ((expectedCategory === 'text' || expectedCategory === 'html') && (isZipPkg || headStr.includes('%PDF-'))) {
+          if ((expectedCategory === 'text' || expectedCategory === 'html') && (isZipPkg || isPdfSignature)) {
             break;
           }
 
           let finalCt = rawCt || 'application/octet-stream';
-          if (expectedCategory !== 'text' && expectedCategory !== 'html' && headStr.includes('%PDF-')) {
+          if (expectedCategory !== 'text' && expectedCategory !== 'html' && isPdfSignature) {
             finalCt = 'application/pdf';
           } else if (finalCt === 'application/octet-stream' || finalCt === 'binary/octet-stream') {
             if (expectedCategory === 'html') finalCt = 'text/html; charset=utf-8';
-            else if (expectedCategory === 'text') finalCt = 'text/plain; charset=utf-8';
+            else if (expectedCategory === 'text') finalCt = isUtf16Bom ? 'text/plain' : 'text/plain; charset=utf-8';
+            else if (isCsvRequest) finalCt = isUtf16Bom ? 'text/csv' : 'text/csv; charset=utf-8';
             else if (expectedCategory === 'excel') {
-              const hasOle2 =
-                merged.byteLength >= 8 &&
-                merged[0] === 0xd0 &&
-                merged[1] === 0xcf &&
-                merged[2] === 0x11 &&
-                merged[3] === 0xe0;
-              finalCt = hasOle2
-                ? 'application/vnd.ms-excel'
-                : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+              const lowerXmlHead = headStr.toLowerCase();
+              const isSpreadsheetXml =
+                lowerXmlHead.trimStart().startsWith('<?xml') && lowerXmlHead.includes('workbook');
+              if (isOlePkg || isSpreadsheetXml) {
+                finalCt = 'application/vnd.ms-excel';
+              } else {
+                finalCt = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+              }
             } else if (expectedCategory === 'pptx') {
-              const hasOle2 =
-                merged.byteLength >= 8 &&
-                merged[0] === 0xd0 &&
-                merged[1] === 0xcf &&
-                merged[2] === 0x11 &&
-                merged[3] === 0xe0;
-              finalCt = hasOle2
+              finalCt = isOlePkg
                 ? 'application/vnd.ms-powerpoint'
                 : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
             } else if (expectedCategory === 'word') {
-              const hasOle2 =
-                merged.byteLength >= 8 &&
-                merged[0] === 0xd0 &&
-                merged[1] === 0xcf &&
-                merged[2] === 0x11 &&
-                merged[3] === 0xe0;
-              finalCt = hasOle2
+              finalCt = isOlePkg
                 ? 'application/msword'
                 : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
             }

@@ -221,14 +221,15 @@ export function resolveDocumentFilename(title: string, sourceFileName?: string, 
   const cleanTitle = (title || 'document').trim() || 'document';
   const cleanSourceName = (sourceFileName || '').split(/[?#]/)[0].trim();
   const rawSourceExt = getFileExtension(cleanSourceName);
+  const workspaceExt = inferGoogleWorkspaceExt(sourceFileName);
   const sourceExt =
+    workspaceExt ||
     (rawSourceExt && isAllowedExtension(rawSourceExt) ? rawSourceExt : '') ||
-    inferGoogleWorkspaceExt(sourceFileName) ||
     mimeTypeToExtension(cachedMimeType);
   const validSourceExt = sourceExt && ALLOWED_EXTENSIONS.has(sourceExt) ? sourceExt : null;
   if (validSourceExt) {
     const titleExt = getFileExtension(cleanTitle);
-    if (titleExt && EXTENSION_MIME_MAP[titleExt]?.category === EXTENSION_MIME_MAP[validSourceExt]?.category) {
+    if (titleExt === validSourceExt) {
       return cleanTitle;
     }
     const baseTitle =
@@ -249,6 +250,12 @@ export function detectPreviewFileCategory(
   filePath?: string,
   cachedMimeType?: string
 ): AllowedFileCategory {
+  for (const raw of [fileUrl, filePath]) {
+    const wsExt = inferGoogleWorkspaceExt(raw);
+    if (wsExt && EXTENSION_MIME_MAP[wsExt]) {
+      return EXTENSION_MIME_MAP[wsExt].category;
+    }
+  }
   const candidates = [title, fileUrl, filePath];
   for (const raw of candidates) {
     if (!raw) continue;
@@ -272,6 +279,12 @@ export function getDocumentBadgeLabel(
   filePath?: string,
   cachedMimeType?: string
 ): string {
+  for (const raw of [fileUrl, filePath]) {
+    const wsExt = inferGoogleWorkspaceExt(raw);
+    if (wsExt && EXTENSION_MIME_MAP[wsExt]) {
+      return wsExt.toUpperCase();
+    }
+  }
   for (const raw of [title, fileUrl, filePath]) {
     if (!raw) continue;
     const rawExt = getFileExtension(raw.split('#')[0].split('?')[0]);
@@ -509,11 +522,12 @@ export function extractZipEntryNamesFromSlices(
       tailSource[i + 2] === 0x05 &&
       tailSource[i + 3] === 0x06
     ) {
-      const cdSize =
+      const cdSize = (
         tailSource[i + 12] |
         (tailSource[i + 13] << 8) |
         (tailSource[i + 14] << 16) |
-        ((tailSource[i + 15] << 24) >>> 0);
+        (tailSource[i + 15] << 24)
+      ) >>> 0;
       const totalEntries = tailSource[i + 10] | (tailSource[i + 11] << 8);
       if (cdSize > 0 && cdSize <= i && totalEntries > 0) {
         let pos = i - cdSize;
@@ -562,12 +576,22 @@ export function extractZipEntryNamesFromSlices(
       headBytes[p + 2] === 0x03 &&
       headBytes[p + 3] === 0x04
     ) {
+      const flags = headBytes[p + 6] | (headBytes[p + 7] << 8);
+      const compSize = (
+        headBytes[p + 18] |
+        (headBytes[p + 19] << 8) |
+        (headBytes[p + 20] << 16) |
+        (headBytes[p + 21] << 24)
+      ) >>> 0;
       const fnLen = headBytes[p + 26] | (headBytes[p + 27] << 8);
       const exLen = headBytes[p + 28] | (headBytes[p + 29] << 8);
       if (fnLen > 0 && fnLen < 512 && p + 30 + fnLen <= headBytes.length) {
         fallback.push(decoder.decode(headBytes.subarray(p + 30, p + 30 + fnLen)));
       }
-      p += 30 + fnLen + exLen;
+      const skipData = (flags & 0x08) === 0 && compSize > 0 && compSize <= headBytes.length - (p + 30 + fnLen + exLen)
+        ? compSize
+        : 0;
+      p += Math.max(1, 30 + fnLen + exLen + skipData);
     } else {
       p += 1;
     }
@@ -575,23 +599,123 @@ export function extractZipEntryNamesFromSlices(
   return fallback.length > 0 ? fallback : null;
 }
 
-export function parseOle2HeaderDirectoryOffset(headBytes: Uint8Array): { sectorSize: number; dirByteOffset: number } | null {
-  if (!startsWithBytes(headBytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) || headBytes.length < 56) {
+export interface Ole2HeaderInfo {
+  sectorSize: number;
+  dirStartSector: number;
+  dirByteOffset: number;
+  difatSectors: number[];
+}
+
+export function parseOle2HeaderInfo(headBytes: Uint8Array): Ole2HeaderInfo | null {
+  if (!startsWithBytes(headBytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) || headBytes.length < 512) {
     return null;
   }
   const sectorShift = headBytes[30] | (headBytes[31] << 8);
   if (sectorShift < 7 || sectorShift > 16) return null;
   const sectorSize = 1 << sectorShift;
-  const dirStartSector =
-    (headBytes[48] |
-      (headBytes[49] << 8) |
-      (headBytes[50] << 16) |
-      ((headBytes[51] << 24) >>> 0)) >>>
+  const readU32 = (pos: number): number =>
+    (headBytes[pos] |
+      (headBytes[pos + 1] << 8) |
+      (headBytes[pos + 2] << 16) |
+      (headBytes[pos + 3] << 24)) >>>
     0;
+  const dirStartSector = readU32(48);
   if (dirStartSector === 0xfffffffe || dirStartSector === 0xffffffff) return null;
   const dirByteOffset = (dirStartSector + 1) * sectorSize;
   if (!Number.isSafeInteger(dirByteOffset) || dirByteOffset < sectorSize) return null;
-  return { sectorSize, dirByteOffset };
+  const difatSectors: number[] = [];
+  for (let i = 0; i < 109 && 76 + i * 4 + 4 <= headBytes.length; i++) {
+    const fatSec = readU32(76 + i * 4);
+    if (fatSec === 0xfffffffe || fatSec === 0xffffffff) break;
+    difatSectors.push(fatSec);
+  }
+  return { sectorSize, dirStartSector, dirByteOffset, difatSectors };
+}
+
+export async function collectOle2DirectoryBytes(
+  headBytes: Uint8Array,
+  readRange: (start: number, endInclusive: number) => Promise<Uint8Array | null>,
+  totalSize?: number
+): Promise<Uint8Array | null> {
+  const info = parseOle2HeaderInfo(headBytes);
+  if (!info) return null;
+  const { sectorSize, dirStartSector, difatSectors } = info;
+  const fatEntriesPerSector = sectorSize >>> 2;
+  const fatSectorCache = new Map<number, Uint8Array>();
+
+  const readSector = async (sectorIdx: number): Promise<Uint8Array | null> => {
+    const byteOff = (sectorIdx + 1) * sectorSize;
+    if (!Number.isSafeInteger(byteOff) || byteOff < sectorSize) return null;
+    if (typeof totalSize === 'number' && byteOff >= totalSize) return null;
+    if (byteOff + sectorSize <= headBytes.length) {
+      return headBytes.subarray(byteOff, byteOff + sectorSize);
+    }
+    const endInc =
+      typeof totalSize === 'number'
+        ? Math.min(totalSize - 1, byteOff + sectorSize - 1)
+        : byteOff + sectorSize - 1;
+    return await readRange(byteOff, endInc);
+  };
+
+  const getNextSector = async (curSector: number): Promise<number> => {
+    const difatIdx = Math.floor(curSector / fatEntriesPerSector);
+    const fatSectorIdx = difatSectors[difatIdx];
+    if (fatSectorIdx === undefined) return 0xfffffffe;
+    let fatSec = fatSectorCache.get(fatSectorIdx);
+    if (!fatSec) {
+      const fetched = await readSector(fatSectorIdx);
+      if (!fetched) return 0xfffffffe;
+      fatSec = fetched;
+      fatSectorCache.set(fatSectorIdx, fatSec);
+    }
+    const entryOff = (curSector % fatEntriesPerSector) * 4;
+    if (entryOff + 4 > fatSec.length) return 0xfffffffe;
+    return (
+      (fatSec[entryOff] |
+        (fatSec[entryOff + 1] << 8) |
+        (fatSec[entryOff + 2] << 16) |
+        (fatSec[entryOff + 3] << 24)) >>>
+      0
+    );
+  };
+
+  const chunks: Uint8Array[] = [];
+  const visited = new Set<number>();
+  let cur = dirStartSector;
+  let totalRead = 0;
+  const MAX_DIR_BYTES = 131072;
+  const MAX_DIR_SECTORS = 32;
+
+  while (
+    cur !== 0xfffffffe &&
+    cur !== 0xffffffff &&
+    cur <= 0x0ffffff0 &&
+    !visited.has(cur) &&
+    visited.size < MAX_DIR_SECTORS &&
+    totalRead < MAX_DIR_BYTES
+  ) {
+    visited.add(cur);
+    const secBytes = await readSector(cur);
+    if (!secBytes || secBytes.length === 0) break;
+    chunks.push(secBytes);
+    totalRead += secBytes.length;
+    if (difatSectors.length === 0) break;
+    cur = await getNextSector(cur);
+  }
+
+  if (chunks.length === 0) return null;
+  const merged = new Uint8Array(totalRead);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.length;
+  }
+  return merged;
+}
+
+export function parseOle2HeaderDirectoryOffset(headBytes: Uint8Array): { sectorSize: number; dirByteOffset: number } | null {
+  const info = parseOle2HeaderInfo(headBytes);
+  return info ? { sectorSize: info.sectorSize, dirByteOffset: info.dirByteOffset } : null;
 }
 
 export function inspectOle2DirectoryBytes(
@@ -673,9 +797,9 @@ export function inspectImageSafetyBytes(headBytes: Uint8Array, tailBytes?: Uint8
     if (
       lower.includes('<script') ||
       lower.includes('<?php') ||
-      lower.includes('<svg') ||
+      /<svg(?:\s|>|\/)/i.test(lower) ||
       lower.includes('<!doctype html') ||
-      lower.includes('<html') ||
+      /<html(?:\s|>)/i.test(lower) ||
       lower.includes('javascript:')
     ) {
       return {
@@ -906,12 +1030,26 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
     if (file.size > headLimit && (ext === 'pdf' || metaCheck.category === 'image' || ext === 'txt' || ext === 'csv')) {
       const tailStart = Math.max(headLimit, file.size - 65536);
       const tailBytes = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
+      const midBytes =
+        file.size > headLimit * 3 && (ext === 'pdf' || metaCheck.category === 'image')
+          ? new Uint8Array(
+              await file
+                .slice(Math.floor(file.size / 2) - 32768, Math.floor(file.size / 2) + 32768)
+                .arrayBuffer()
+            )
+          : undefined;
       if (ext === 'pdf') {
+        const pdfMidErr = midBytes ? inspectPdfSafetyBytes(midBytes) : null;
+        if (pdfMidErr) return pdfMidErr;
         const pdfTailErr = inspectPdfSafetyBytes(tailBytes);
         if (pdfTailErr) return pdfTailErr;
       } else if (metaCheck.category === 'image') {
         const imgTailErr = inspectImageSafetyBytes(headBytes, tailBytes);
         if (imgTailErr) return imgTailErr;
+        if (midBytes) {
+          const imgMidErr = inspectImageSafetyBytes(midBytes);
+          if (imgMidErr) return imgMidErr;
+        }
       } else if (ext === 'txt' || ext === 'csv') {
         const hasUtf16Bom =
           startsWithBytes(headBytes, [0xff, 0xfe]) || startsWithBytes(headBytes, [0xfe, 0xff]);
@@ -931,7 +1069,10 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
           const JSZip = (jszipMod as unknown as { default?: typeof jszipMod }).default || jszipMod;
           const zip = await JSZip.loadAsync(file);
           const entries = Object.keys(zip.files);
-          const ctFile = zip.file('[Content_Types].xml') || zip.file('[content_types].xml');
+          const ctEntryName = entries.find(
+            (e) => e.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === '[content_types].xml'
+          );
+          const ctFile = ctEntryName ? zip.file(ctEntryName) : null;
           const ctXml = ctFile ? await ctFile.async('string').catch(() => undefined) : undefined;
           const ooxmlErr = inspectOoxmlEntries(entries, ext, ctXml);
           if (ooxmlErr) return ooxmlErr;
@@ -957,7 +1098,7 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
     }
 
     if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
-      const oleInfo = parseOle2HeaderDirectoryOffset(headBytes);
+      const oleInfo = parseOle2HeaderInfo(headBytes);
       if (oleInfo) {
         if (oleInfo.dirByteOffset >= file.size) {
           return {
@@ -965,8 +1106,18 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
             error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid OLE2 directory offset.`,
           };
         }
-        const dirEnd = Math.min(file.size, oleInfo.dirByteOffset + 131072);
-        const dirBytes = new Uint8Array(await file.slice(oleInfo.dirByteOffset, dirEnd).arrayBuffer());
+        const dirBytes = await collectOle2DirectoryBytes(
+          headBytes,
+          async (start, endInclusive) =>
+            new Uint8Array(await file.slice(start, endInclusive + 1).arrayBuffer()),
+          file.size
+        );
+        if (!dirBytes) {
+          return {
+            valid: false,
+            error: `Corrupted .${ext.toUpperCase()} rejected: unable to read OLE2 directory.`,
+          };
+        }
         const oleErr = inspectOle2DirectoryBytes(dirBytes, ext);
         if (oleErr) return oleErr;
       }
