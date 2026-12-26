@@ -2281,7 +2281,7 @@ export default function AdminPage() {
     const validation = await validateUploadFileClient(file);
     if (!validation.valid) {
       showToast(
-        validation.error || 'Only valid PDF, Image, HTML, PPTX/PPT, Excel, or TXT files (up to 500 MB) are allowed.',
+        validation.error || 'Only valid PDF, Image, HTML, Word (.docx/.doc), PPTX/PPT, Excel, or TXT files (up to 500 MB) are allowed.',
         'error'
       );
       e.target.value = '';
@@ -4729,6 +4729,8 @@ export default function AdminPage() {
                         ? 'bg-orange-50 text-orange-600 border-orange-100'
                         : fileCat === 'excel'
                         ? 'bg-teal-50 text-teal-600 border-teal-100'
+                        : fileCat === 'word'
+                        ? 'bg-blue-50 text-blue-600 border-blue-100'
                         : fileCat === 'text'
                         ? 'bg-sky-50 text-sky-600 border-sky-100'
                         : 'bg-red-50 text-red-600 border-red-100';
@@ -5296,7 +5298,7 @@ export default function AdminPage() {
               ) : (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    File Attachment (PDF, Image, HTML, PPTX, Excel, or TXT) <span className="text-red-500">*</span>
+                    File Attachment (PDF, Image, HTML, Word, PPTX, Excel, or TXT) <span className="text-red-500">*</span>
                   </label>
                   <input
                     type="file"
@@ -5330,7 +5332,7 @@ export default function AdminPage() {
                           Click to Browse File from Computer
                         </p>
                         <p className="text-[11px] text-slate-400">
-                          Accepts PDF, Image, HTML, PPTX/PPT, Excel (.xlsx, .xls, .csv), or TXT up to 500 MB (uploads directly to Google Drive)
+                          Accepts PDF, Image, HTML, Word (.docx, .doc), PPTX/PPT, Excel (.xlsx, .xls, .csv), or TXT up to 500 MB (uploads directly to Google Drive)
                         </p>
                       </div>
                     )}
@@ -7563,6 +7565,8 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                   ? 'bg-orange-50 text-orange-600 border-orange-100'
                   : editCat === 'excel'
                   ? 'bg-teal-50 text-teal-600 border-teal-100'
+                  : editCat === 'word'
+                  ? 'bg-blue-50 text-blue-600 border-blue-100'
                   : editCat === 'text'
                   ? 'bg-sky-50 text-sky-600 border-sky-100'
                   : 'bg-red-50 text-red-600 border-red-100';

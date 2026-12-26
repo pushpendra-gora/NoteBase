@@ -149,6 +149,8 @@ export async function fetchViaDesktopCache(
         ? ct || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         : options?.expectedCategory === 'pptx'
         ? ct || 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        : options?.expectedCategory === 'word'
+        ? ct || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         : ct;
     const normalized = await sanitizeAndNormalizeBlob(rawBlob, expectedMimeHint);
     if (!normalized) return null;
@@ -345,6 +347,16 @@ async function sanitizeAndNormalizeBlob(
     const bytes = new Uint8Array(await blob.slice(0, headLen).arrayBuffer());
     const asciiHead = new TextDecoder('latin1').decode(bytes);
 
+    // Reject disguised binary executables or unsupported raw archives immediately
+    const hasBlockedBinaryHeader =
+      (bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) || // MZ PE/EXE
+      (bytes.length >= 4 && bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) || // ELF
+      (bytes.length >= 4 && bytes[0] === 0x52 && bytes[1] === 0x61 && bytes[2] === 0x72 && bytes[3] === 0x21) || // Rar!
+      (bytes.length >= 6 && bytes[0] === 0x37 && bytes[1] === 0x7a && bytes[2] === 0xbc && bytes[3] === 0xaf && bytes[4] === 0x27 && bytes[5] === 0x1c); // 7z
+    if (hasBlockedBinaryHeader) {
+      return null;
+    }
+
     if (
       asciiHead.includes('%PDF-') &&
       normalizedExpected !== 'text/plain' &&
@@ -381,6 +393,8 @@ async function sanitizeAndNormalizeBlob(
         sniffedMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
       } else if (normalizedExpected.includes('spreadsheet') || normalizedExpected.includes('excel')) {
         sniffedMime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      } else if (normalizedExpected.includes('wordprocessingml') || normalizedExpected.includes('msword') || normalizedExpected.includes('word')) {
+        sniffedMime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
       }
     } else if (
       bytes.length >= 8 &&
@@ -397,6 +411,8 @@ async function sanitizeAndNormalizeBlob(
         sniffedMime = 'application/vnd.ms-powerpoint';
       } else if (normalizedExpected.includes('spreadsheet') || normalizedExpected.includes('excel')) {
         sniffedMime = 'application/vnd.ms-excel';
+      } else if (normalizedExpected.includes('wordprocessingml') || normalizedExpected.includes('msword') || normalizedExpected.includes('word')) {
+        sniffedMime = 'application/msword';
       }
     }
 

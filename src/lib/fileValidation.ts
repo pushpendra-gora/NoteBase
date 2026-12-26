@@ -1,10 +1,10 @@
 export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
 export const MAX_HTML_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB max for HTML study notes
 
-export type AllowedFileCategory = 'pdf' | 'image' | 'html' | 'pptx' | 'excel' | 'text';
+export type AllowedFileCategory = 'pdf' | 'image' | 'html' | 'pptx' | 'excel' | 'word' | 'text';
 
 export const ALLOWED_FILE_INPUT_ACCEPT =
-  '.pdf,.png,.jpg,.jpeg,.webp,.gif,.html,.htm,.pptx,.ppt,.xlsx,.xls,.csv,.txt,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/html,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,text/plain';
+  '.pdf,.png,.jpg,.jpeg,.webp,.gif,.html,.htm,.pptx,.ppt,.xlsx,.xls,.csv,.docx,.doc,.txt,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/html,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,text/plain';
 
 const ALLOWED_EXTENSIONS = new Set([
   'pdf',
@@ -20,6 +20,8 @@ const ALLOWED_EXTENSIONS = new Set([
   'xlsx',
   'xls',
   'csv',
+  'docx',
+  'doc',
   'txt',
 ]);
 
@@ -113,6 +115,29 @@ const EXTENSION_MIME_MAP: Record<string, { category: AllowedFileCategory; defaul
     category: 'excel',
     defaultMime: 'text/csv',
     allowedMimes: ['text/csv', 'application/csv', 'text/x-csv', 'application/vnd.ms-excel', 'text/plain', ''],
+  },
+  docx: {
+    category: 'word',
+    defaultMime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    allowedMimes: [
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/msword',
+      'application/zip',
+      'application/x-zip-compressed',
+      '',
+    ],
+  },
+  doc: {
+    category: 'word',
+    defaultMime: 'application/msword',
+    allowedMimes: [
+      'application/msword',
+      'application/vnd.ms-word',
+      'application/x-msword',
+      'application/rtf',
+      'text/rtf',
+      '',
+    ],
   },
   txt: {
     category: 'text',
@@ -309,7 +334,7 @@ export function validateFileMetadataOnly(
     return {
       valid: false,
       error:
-        'Invalid file type! Only PDF (.pdf), Image (.png, .jpg, .jpeg, .webp, .gif), HTML (.html, .htm), PowerPoint (.pptx, .ppt), Excel (.xlsx, .xls, .csv), and Text (.txt) files are allowed.',
+        'Invalid file type! Only PDF (.pdf), Image (.png, .jpg, .jpeg, .webp, .gif), HTML (.html, .htm), Word (.docx, .doc), PowerPoint (.pptx, .ppt), Excel (.xlsx, .xls, .csv), and Text (.txt) files are allowed.',
     };
   }
 
@@ -323,7 +348,7 @@ export function validateFileMetadataOnly(
   if (!isGenericBinaryMime && !rule.allowedMimes.includes(normalizedMime)) {
     return {
       valid: false,
-      error: `File MIME type (${normalizedMime}) does not match .${ext}. Only verified PDF, Image, HTML, PPTX, Excel, or TXT files are allowed.`,
+      error: `File MIME type (${normalizedMime}) does not match .${ext}. Only verified PDF, Image, HTML, Word, PPTX, Excel, or TXT files are allowed.`,
     };
   }
 
@@ -367,14 +392,299 @@ function startsWithAscii(bytes: Uint8Array, text: string, offset = 0): boolean {
   return true;
 }
 
-function looksLikeBinaryExecutableOrArchive(bytes: Uint8Array): boolean {
-  // MZ (Windows PE/EXE), ELF, ZIP/JAR/DOCX (PK), RAR, 7z, Mach-O
+export function hasExecutableSignature(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.length < 2) return false;
+  // Windows PE/MZ, ELF, RAR, 7z, Mach-O, Unix #! script
   if (startsWithAscii(bytes, 'MZ')) return true;
-  if (startsWithBytes(bytes, [0x7f, 0x45, 0x4c, 0x46])) return true; // \x7FELF
-  if (startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04])) return true; // PK..
+  if (startsWithBytes(bytes, [0x7f, 0x45, 0x4c, 0x46])) return true;
   if (startsWithAscii(bytes, 'Rar!')) return true;
-  if (startsWithBytes(bytes, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])) return true; // 7z
+  if (startsWithBytes(bytes, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])) return true;
+  if (
+    startsWithBytes(bytes, [0xfe, 0xed, 0xfa, 0xce]) ||
+    startsWithBytes(bytes, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    startsWithBytes(bytes, [0xce, 0xfa, 0xed, 0xfe]) ||
+    startsWithBytes(bytes, [0xcf, 0xfa, 0xed, 0xfe])
+  ) {
+    return true;
+  }
+  if (startsWithAscii(bytes, '#!/')) return true;
   return false;
+}
+
+function looksLikeBinaryExecutableOrArchive(bytes: Uint8Array): boolean {
+  if (hasExecutableSignature(bytes)) return true;
+  if (startsWithBytes(bytes, [0x50, 0x4b, 0x03, 0x04])) return true; // PK..
+  return false;
+}
+
+const DANGEROUS_ZIP_ENTRY_EXT_REGEX =
+  /\.(?:exe|dll|msi|msp|apk|jar|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|com|sh|bash|elf|lnk|hta|reg|pif|cpl)$/i;
+
+export function inspectOoxmlEntries(
+  rawEntries: string[],
+  expectedExt: 'docx' | 'xlsx' | 'pptx',
+  contentTypesXml?: string
+): FileValidationResult | null {
+  const entries = rawEntries.map((e) => e.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase());
+  const entrySet = new Set(entries);
+
+  for (const entry of entries) {
+    if (
+      entry.includes('vbaproject.bin') ||
+      entry.includes('vbadata.xml') ||
+      entry.includes('activex/') ||
+      entry === 'classes.dex' ||
+      entry.endsWith('/classes.dex') ||
+      entry === 'androidmanifest.xml' ||
+      entry.startsWith('meta-inf/') ||
+      DANGEROUS_ZIP_ENTRY_EXT_REGEX.test(entry)
+    ) {
+      return {
+        valid: false,
+        error: `Blocked .${expectedExt.toUpperCase()}: file contains active macros, scripts, or executable/archive components.`,
+      };
+    }
+  }
+
+  if (contentTypesXml) {
+    const lowerCt = contentTypesXml.toLowerCase();
+    if (
+      lowerCt.includes('macroenabled') ||
+      lowerCt.includes('vbaproject') ||
+      lowerCt.includes('<!doctype') ||
+      lowerCt.includes('<!entity')
+    ) {
+      return {
+        valid: false,
+        error: `Blocked .${expectedExt.toUpperCase()}: macro-enabled or unsafe XML directives detected.`,
+      };
+    }
+  }
+
+  if (!entrySet.has('[content_types].xml')) {
+    return {
+      valid: false,
+      error: `Fake or corrupted .${expectedExt.toUpperCase()} rejected: not a valid Office Open XML document.`,
+    };
+  }
+
+  const hasWord = entrySet.has('word/document.xml') || entries.some((e) => e.startsWith('word/'));
+  const hasExcel = entrySet.has('xl/workbook.xml') || entries.some((e) => e.startsWith('xl/'));
+  const hasPptx = entrySet.has('ppt/presentation.xml') || entries.some((e) => e.startsWith('ppt/'));
+
+  if (expectedExt === 'docx' && (!hasWord || hasExcel || hasPptx)) {
+    return {
+      valid: false,
+      error: 'Actual file type does not match .DOCX (file is another Office/ZIP format renamed as .DOCX).',
+    };
+  }
+  if (expectedExt === 'xlsx' && (!hasExcel || hasWord || hasPptx)) {
+    return {
+      valid: false,
+      error: 'Actual file type does not match .XLSX (file is another Office/ZIP format renamed as .XLSX).',
+    };
+  }
+  if (expectedExt === 'pptx' && (!hasPptx || hasWord || hasExcel)) {
+    return {
+      valid: false,
+      error: 'Actual file type does not match .PPTX (file is another Office/ZIP format renamed as .PPTX).',
+    };
+  }
+
+  return null;
+}
+
+export function extractZipEntryNamesFromSlices(
+  headBytes: Uint8Array,
+  tailBytes?: Uint8Array
+): string[] | null {
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const tailSource = tailBytes && tailBytes.length > 0 ? tailBytes : headBytes;
+
+  // Locate ZIP End-of-Central-Directory (PK\x05\x06) scanning backwards
+  for (let i = tailSource.length - 22; i >= 0; i--) {
+    if (
+      tailSource[i] === 0x50 &&
+      tailSource[i + 1] === 0x4b &&
+      tailSource[i + 2] === 0x05 &&
+      tailSource[i + 3] === 0x06
+    ) {
+      const cdSize =
+        tailSource[i + 12] |
+        (tailSource[i + 13] << 8) |
+        (tailSource[i + 14] << 16) |
+        ((tailSource[i + 15] << 24) >>> 0);
+      const totalEntries = tailSource[i + 10] | (tailSource[i + 11] << 8);
+      if (cdSize > 0 && cdSize <= i && totalEntries > 0) {
+        let pos = i - cdSize;
+        const entries: string[] = [];
+        while (pos + 46 <= i && entries.length < 5000) {
+          if (
+            tailSource[pos] !== 0x50 ||
+            tailSource[pos + 1] !== 0x4b ||
+            tailSource[pos + 2] !== 0x01 ||
+            tailSource[pos + 3] !== 0x02
+          ) {
+            break;
+          }
+          const fnLen = tailSource[pos + 28] | (tailSource[pos + 29] << 8);
+          const exLen = tailSource[pos + 30] | (tailSource[pos + 31] << 8);
+          const cmLen = tailSource[pos + 32] | (tailSource[pos + 33] << 8);
+          if (pos + 46 + fnLen > i) break;
+          entries.push(decoder.decode(tailSource.subarray(pos + 46, pos + 46 + fnLen)));
+          pos += 46 + fnLen + exLen + cmLen;
+        }
+        if (entries.length > 0) return entries;
+      }
+      break;
+    }
+  }
+
+  // Fallback for huge ZIPs (>128 KB central directory): collect PK\x01\x02 from tail + PK\x03\x04 local headers from head
+  const fallback: string[] = [];
+  for (let p = 0; p + 46 <= tailSource.length && fallback.length < 5000; p++) {
+    if (
+      tailSource[p] === 0x50 &&
+      tailSource[p + 1] === 0x4b &&
+      tailSource[p + 2] === 0x01 &&
+      tailSource[p + 3] === 0x02
+    ) {
+      const fnLen = tailSource[p + 28] | (tailSource[p + 29] << 8);
+      if (fnLen > 0 && fnLen < 512 && p + 46 + fnLen <= tailSource.length) {
+        fallback.push(decoder.decode(tailSource.subarray(p + 46, p + 46 + fnLen)));
+      }
+    }
+  }
+  for (let p = 0; p + 30 <= headBytes.length && fallback.length < 5000; ) {
+    if (
+      headBytes[p] === 0x50 &&
+      headBytes[p + 1] === 0x4b &&
+      headBytes[p + 2] === 0x03 &&
+      headBytes[p + 3] === 0x04
+    ) {
+      const fnLen = headBytes[p + 26] | (headBytes[p + 27] << 8);
+      const exLen = headBytes[p + 28] | (headBytes[p + 29] << 8);
+      if (fnLen > 0 && fnLen < 512 && p + 30 + fnLen <= headBytes.length) {
+        fallback.push(decoder.decode(headBytes.subarray(p + 30, p + 30 + fnLen)));
+      }
+      p += 30 + fnLen + exLen;
+    } else {
+      p += 1;
+    }
+  }
+  return fallback.length > 0 ? fallback : null;
+}
+
+export function parseOle2HeaderDirectoryOffset(headBytes: Uint8Array): { sectorSize: number; dirByteOffset: number } | null {
+  if (!startsWithBytes(headBytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) || headBytes.length < 56) {
+    return null;
+  }
+  const sectorShift = headBytes[30] | (headBytes[31] << 8);
+  if (sectorShift < 7 || sectorShift > 16) return null;
+  const sectorSize = 1 << sectorShift;
+  const dirStartSector =
+    (headBytes[48] |
+      (headBytes[49] << 8) |
+      (headBytes[50] << 16) |
+      ((headBytes[51] << 24) >>> 0)) >>>
+    0;
+  if (dirStartSector === 0xfffffffe || dirStartSector === 0xffffffff) return null;
+  const dirByteOffset = (dirStartSector + 1) * sectorSize;
+  if (!Number.isSafeInteger(dirByteOffset) || dirByteOffset < sectorSize) return null;
+  return { sectorSize, dirByteOffset };
+}
+
+export function inspectOle2DirectoryBytes(
+  dirBytes: Uint8Array,
+  expectedExt: 'doc' | 'xls' | 'ppt'
+): FileValidationResult | null {
+  if (!dirBytes || dirBytes.length < 128) return null;
+  const names: string[] = [];
+  for (let off = 0; off + 128 <= dirBytes.length && names.length < 256; off += 128) {
+    const typeFlag = dirBytes[off + 66];
+    if (typeFlag === 0) continue;
+    const nameByteLen = dirBytes[off + 64] | (dirBytes[off + 65] << 8);
+    if (nameByteLen >= 2 && nameByteLen <= 64) {
+      let name = '';
+      for (let k = 0; k + 1 < nameByteLen - 2; k += 2) {
+        const ch = dirBytes[off + k] | (dirBytes[off + k + 1] << 8);
+        if (ch === 0) break;
+        name += String.fromCharCode(ch);
+      }
+      if (name) names.push(name.toLowerCase());
+    }
+  }
+  if (names.length === 0) return null;
+  const nameSet = new Set(names);
+
+  if (
+    nameSet.has('_vba_project_cur') ||
+    nameSet.has('vba') ||
+    nameSet.has('macros') ||
+    names.some((n) => n.includes('installexecutesequence') || n.includes('adminexecutesequence') || n.includes('windows installer') || n.includes('\u0005msi'))
+  ) {
+    return {
+      valid: false,
+      error: `Blocked .${expectedExt.toUpperCase()}: macro-enabled or installer/executable OLE2 streams detected.`,
+    };
+  }
+
+  const isWord = nameSet.has('worddocument');
+  const isExcel = nameSet.has('workbook') || nameSet.has('book');
+  const isPpt = nameSet.has('powerpoint document');
+
+  if (expectedExt === 'doc' && (!isWord || isExcel || isPpt)) {
+    return {
+      valid: false,
+      error: 'Actual file type does not match .DOC (OLE2 package is not a valid Word document).',
+    };
+  }
+  if (expectedExt === 'xls' && (!isExcel || isWord || isPpt)) {
+    return {
+      valid: false,
+      error: 'Actual file type does not match .XLS (OLE2 package is not a valid Excel spreadsheet).',
+    };
+  }
+  if (expectedExt === 'ppt' && (!isPpt || isWord || isExcel)) {
+    return {
+      valid: false,
+      error: 'Actual file type does not match .PPT (OLE2 package is not a valid PowerPoint file).',
+    };
+  }
+  return null;
+}
+
+export function inspectPdfSafetyBytes(bytes: Uint8Array): FileValidationResult | null {
+  if (!bytes || bytes.length === 0) return null;
+  const ascii = new TextDecoder('latin1').decode(bytes);
+  if (/\/JavaScript\b|\/JS(?=\s*[\(<\[\/])|\/Launch\b|\/RichMedia\b|\/SubmitForm\b/.test(ascii)) {
+    return {
+      valid: false,
+      error: 'Blocked PDF: active JavaScript, Launch, RichMedia, or SubmitForm action detected.',
+    };
+  }
+  return null;
+}
+
+export function inspectImageSafetyBytes(headBytes: Uint8Array, tailBytes?: Uint8Array): FileValidationResult | null {
+  for (const chunk of tailBytes ? [headBytes, tailBytes] : [headBytes]) {
+    if (!chunk || chunk.length === 0) continue;
+    const lower = new TextDecoder('latin1').decode(chunk).toLowerCase();
+    if (
+      lower.includes('<script') ||
+      lower.includes('<?php') ||
+      lower.includes('<svg') ||
+      lower.includes('<!doctype html') ||
+      lower.includes('<html') ||
+      lower.includes('javascript:')
+    ) {
+      return {
+        valid: false,
+        error: 'Blocked image: active script or HTML/SVG polyglot payload detected inside image.',
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -411,6 +721,8 @@ export function inspectFileSignatureAndContent(
         error: 'Fake or corrupted PDF rejected: file content must begin with %PDF-.',
       };
     }
+    const pdfSafety = inspectPdfSafetyBytes(headBytes);
+    if (pdfSafety) return pdfSafety;
     return metaCheck;
   }
 
@@ -422,6 +734,8 @@ export function inspectFileSignatureAndContent(
         error: 'Fake or corrupted PNG rejected: invalid PNG image header.',
       };
     }
+    const imgSafety = inspectImageSafetyBytes(headBytes);
+    if (imgSafety) return imgSafety;
     return metaCheck;
   }
 
@@ -433,17 +747,21 @@ export function inspectFileSignatureAndContent(
         error: 'Fake or corrupted JPEG rejected: invalid JPG/JPEG image header.',
       };
     }
+    const imgSafety = inspectImageSafetyBytes(headBytes);
+    if (imgSafety) return imgSafety;
     return metaCheck;
   }
 
   if (ext === 'gif') {
     const isGif = startsWithAscii(headBytes, 'GIF87a') || startsWithAscii(headBytes, 'GIF89a');
-    if (!isGif || headerAsciiPreview.includes('<script') || headerAsciiPreview.includes('<html')) {
+    if (!isGif) {
       return {
         valid: false,
         error: 'Fake or polyglot GIF rejected: invalid GIF image header.',
       };
     }
+    const imgSafety = inspectImageSafetyBytes(headBytes);
+    if (imgSafety) return imgSafety;
     return metaCheck;
   }
 
@@ -455,6 +773,8 @@ export function inspectFileSignatureAndContent(
         error: 'Fake or corrupted WEBP rejected: invalid WEBP image header.',
       };
     }
+    const imgSafety = inspectImageSafetyBytes(headBytes);
+    if (imgSafety) return imgSafety;
     return metaCheck;
   }
 
@@ -488,12 +808,31 @@ export function inspectFileSignatureAndContent(
     return metaCheck;
   }
 
-  if (ext === 'pptx' || ext === 'xlsx') {
+  if (ext === 'pptx' || ext === 'xlsx' || ext === 'docx') {
     const isZipContainer = startsWithBytes(headBytes, [0x50, 0x4b, 0x03, 0x04]);
     if (!isZipContainer) {
       return {
         valid: false,
         error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid Office Open XML package header.`,
+      };
+    }
+    return metaCheck;
+  }
+
+  if (ext === 'doc') {
+    const isOle2 = startsWithBytes(headBytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+    const isRtfDoc =
+      !looksLikeBinaryExecutableOrArchive(headBytes) &&
+      startsWithAscii(headBytes, '{\\rtf', 0);
+    const isWordXml =
+      !looksLikeBinaryExecutableOrArchive(headBytes) &&
+      headerAsciiPreview.trimStart().startsWith('<?xml') &&
+      (headerAsciiPreview.includes('word') || headerAsciiPreview.includes('office'));
+    const hasBinaryNul = headBytes.some((b) => b === 0x00);
+    if (!isOle2 && !(isRtfDoc && !hasBinaryNul) && !(isWordXml && !hasBinaryNul)) {
+      return {
+        valid: false,
+        error: 'Fake or corrupted .DOC rejected: invalid Microsoft Word document header.',
       };
     }
     return metaCheck;
@@ -540,25 +879,99 @@ export function inspectFileSignatureAndContent(
 
   return {
     valid: false,
-    error: 'Unsupported file type. Only PDF, Image, HTML, PPTX/PPT, Excel (.xlsx/.xls/.csv), and TXT files are allowed.',
+    error: 'Unsupported file type. Only PDF, Image, HTML, Word (.docx/.doc), PPTX/PPT, Excel (.xlsx/.xls/.csv), and TXT files are allowed.',
   };
 }
 
 /**
- * Browser-side File validator: inspects first 4 KB + extension + MIME + 500 MB size cap.
+ * Browser-side File validator: inspects magic bytes, internal OOXML/OLE2 package structure,
+ * active script/macro traps, and 500 MB size cap.
  */
 export async function validateUploadFileClient(file: File): Promise<FileValidationResult & { headBase64?: string }> {
   const metaCheck = validateFileMetadataOnly(file.name, file.type, file.size);
-  if (!metaCheck.valid) {
+  if (!metaCheck.valid || !metaCheck.extension || !metaCheck.category) {
     return metaCheck;
   }
 
   try {
-    const sliceLimit = metaCheck.category === 'html' ? MAX_HTML_UPLOAD_BYTES : 4096;
-    const slice = file.slice(0, sliceLimit);
-    const buf = await slice.arrayBuffer();
-    const headBytes = new Uint8Array(buf);
+    const ext = metaCheck.extension;
+    const headLimit = metaCheck.category === 'html' ? MAX_HTML_UPLOAD_BYTES : 65536;
+    const headBuf = await file.slice(0, headLimit).arrayBuffer();
+    const headBytes = new Uint8Array(headBuf);
     const inspected = inspectFileSignatureAndContent(file.name, file.type, headBytes, file.size);
+    if (!inspected.valid) {
+      return inspected;
+    }
+
+    if (file.size > headLimit && (ext === 'pdf' || metaCheck.category === 'image' || ext === 'txt' || ext === 'csv')) {
+      const tailStart = Math.max(headLimit, file.size - 65536);
+      const tailBytes = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
+      if (ext === 'pdf') {
+        const pdfTailErr = inspectPdfSafetyBytes(tailBytes);
+        if (pdfTailErr) return pdfTailErr;
+      } else if (metaCheck.category === 'image') {
+        const imgTailErr = inspectImageSafetyBytes(headBytes, tailBytes);
+        if (imgTailErr) return imgTailErr;
+      } else if (ext === 'txt' || ext === 'csv') {
+        const hasUtf16Bom =
+          startsWithBytes(headBytes, [0xff, 0xfe]) || startsWithBytes(headBytes, [0xfe, 0xff]);
+        if (!hasUtf16Bom && tailBytes.some((b) => b === 0x00)) {
+          return {
+            valid: false,
+            error: `Invalid .${ext.toUpperCase()} file rejected: contains binary NUL bytes.`,
+          };
+        }
+      }
+    }
+
+    if (ext === 'docx' || ext === 'xlsx' || ext === 'pptx') {
+      if (file.size <= 50 * 1024 * 1024) {
+        try {
+          const jszipMod = await import('jszip');
+          const JSZip = (jszipMod as unknown as { default?: typeof jszipMod }).default || jszipMod;
+          const zip = await JSZip.loadAsync(file);
+          const entries = Object.keys(zip.files);
+          const ctFile = zip.file('[Content_Types].xml') || zip.file('[content_types].xml');
+          const ctXml = ctFile ? await ctFile.async('string').catch(() => undefined) : undefined;
+          const ooxmlErr = inspectOoxmlEntries(entries, ext, ctXml);
+          if (ooxmlErr) return ooxmlErr;
+        } catch {
+          return {
+            valid: false,
+            error: `Corrupted or unreadable .${ext.toUpperCase()} ZIP package.`,
+          };
+        }
+      } else {
+        const tailStart = Math.max(0, file.size - 262144);
+        const tailBytes = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
+        const entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
+        if (!entries) {
+          return {
+            valid: false,
+            error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid Office Open XML directory.`,
+          };
+        }
+        const ooxmlErr = inspectOoxmlEntries(entries, ext);
+        if (ooxmlErr) return ooxmlErr;
+      }
+    }
+
+    if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
+      const oleInfo = parseOle2HeaderDirectoryOffset(headBytes);
+      if (oleInfo) {
+        if (oleInfo.dirByteOffset >= file.size) {
+          return {
+            valid: false,
+            error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid OLE2 directory offset.`,
+          };
+        }
+        const dirEnd = Math.min(file.size, oleInfo.dirByteOffset + 131072);
+        const dirBytes = new Uint8Array(await file.slice(oleInfo.dirByteOffset, dirEnd).arrayBuffer());
+        const oleErr = inspectOle2DirectoryBytes(dirBytes, ext);
+        if (oleErr) return oleErr;
+      }
+    }
+
     return inspected;
   } catch {
     return { valid: false, error: 'Failed to read and verify selected file.' };

@@ -1665,7 +1665,7 @@ function DashboardContent() {
     const validation = await validateUploadFileClient(file);
     if (!validation.valid) {
       showToast(
-        `⚠️ ${validation.error || 'Only valid PDF, Image, HTML, PPTX/PPT, Excel, or TXT files (up to 500 MB) are allowed.'}`
+        `⚠️ ${validation.error || 'Only valid PDF, Image, HTML, Word (.docx/.doc), PPTX/PPT, Excel, or TXT files (up to 500 MB) are allowed.'}`
       );
       e.target.value = '';
       setSelectedFileObj(null);
@@ -1695,7 +1695,7 @@ function DashboardContent() {
       return;
     }
     if (uploadType !== 'Lectures' && !selectedFileObj) {
-      showToast('⚠️ Please attach a valid PDF, Image, HTML, PPTX, Excel, or TXT file before uploading.');
+      showToast('⚠️ Please attach a valid PDF, Image, HTML, Word (.docx/.doc), PPTX, Excel, or TXT file before uploading.');
       return;
     }
 
@@ -3256,7 +3256,7 @@ function DashboardContent() {
                 ) : (
                   <div className="space-y-1.5 min-w-0 w-full">
                     <label className="text-xs font-semibold text-slate-700 block">
-                      File Attachment (PDF, Image, HTML, PPTX, Excel, or TXT) <span className="text-red-500">*</span>
+                      File Attachment (PDF, Image, HTML, Word, PPTX, Excel, or TXT) <span className="text-red-500">*</span>
                     </label>
                     
                     {/* Hidden File Input */}
@@ -3284,7 +3284,7 @@ function DashboardContent() {
                       <div className="text-[11px] text-slate-400 font-medium break-words">
                         {selectedFileObj 
                           ? `${(selectedFileObj.size / (1024 * 1024)).toFixed(2)} MB • Ready for Direct Drive Upload (Max 500 MB)` 
-                          : 'Accepts PDF, Image, HTML, PPTX/PPT, Excel (.xlsx, .xls, .csv), or TXT up to 500 MB (uploads directly to Google Drive)'}
+                          : 'Accepts PDF, Image, HTML, Word (.docx, .doc), PPTX/PPT, Excel (.xlsx, .xls, .csv), or TXT up to 500 MB (uploads directly to Google Drive)'}
                       </div>
                     </div>
                   </div>
@@ -3513,6 +3513,8 @@ function DashboardContent() {
                         ? 'bg-orange-50 text-orange-600 border-orange-100 group-hover:bg-orange-600 group-hover:text-white'
                         : fileCat === 'excel'
                         ? 'bg-teal-50 text-teal-600 border-teal-100 group-hover:bg-teal-600 group-hover:text-white'
+                        : fileCat === 'word'
+                        ? 'bg-blue-50 text-blue-600 border-blue-100 group-hover:bg-blue-600 group-hover:text-white'
                         : fileCat === 'text'
                         ? 'bg-sky-50 text-sky-600 border-sky-100 group-hover:bg-sky-600 group-hover:text-white'
                         : 'bg-red-50 text-red-600 border-red-100 group-hover:bg-red-600 group-hover:text-white';

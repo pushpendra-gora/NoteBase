@@ -14,9 +14,15 @@ import {
 import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
+  extractZipEntryNamesFromSlices,
   inspectFileSignatureAndContent,
+  inspectImageSafetyBytes,
+  inspectOle2DirectoryBytes,
+  inspectOoxmlEntries,
+  inspectPdfSafetyBytes,
   MAX_HTML_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
+  parseOle2HeaderDirectoryOffset,
   validateFileMetadataOnly,
 } from '@/lib/fileValidation';
 
@@ -139,7 +145,7 @@ export async function POST(req: NextRequest) {
             success: false,
             error:
               metaCheck.error ||
-              'Only PDF, Image, HTML, PowerPoint, Excel, and TXT files up to 500 MB are allowed.',
+              'Only PDF, Image, HTML, Word, PowerPoint, Excel, and TXT files up to 500 MB are allowed.',
           },
           { status: Number.isFinite(sizeBytes) && sizeBytes > MAX_UPLOAD_BYTES ? 413 : 400 }
         );
@@ -555,9 +561,29 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        // Fetch the header bytes from Google Drive to verify magic bytes & HTML tag safety (up to 64 KB for HTML, 4 KB otherwise)
-        const headRangeEnd = isHtmlUpload ? 65535 : 4095;
-        const headSliceLimit = isHtmlUpload ? 65536 : 4096;
+        // Fetch header & structural directory/tail bytes from Google Drive to verify actual file type & block disguised malware/scripts
+        const headRangeEnd = 65535;
+        const headSliceLimit = 65536;
+        const fetchDriveRange = async (start: number, endInclusive: number): Promise<Uint8Array | null> => {
+          const rangeRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
+            {
+              headers: {
+                Authorization: `Bearer ${metaTokenJson.accessToken}`,
+                Range: `bytes=${start}-${endInclusive}`,
+              },
+              signal: AbortSignal.timeout(10_000),
+            }
+          );
+          if (rangeRes.status >= 500 || rangeRes.status === 429) {
+            throw new Error('RETRYABLE_DRIVE_RANGE');
+          }
+          if (!rangeRes.ok && rangeRes.status !== 206) {
+            return null;
+          }
+          return new Uint8Array(await rangeRes.arrayBuffer());
+        };
+
         try {
           const headRes = await fetch(
             `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
@@ -587,6 +613,86 @@ export async function POST(req: NextRequest) {
                 },
                 { status: 400 }
               );
+            }
+
+            const ext = sigCheck.extension || '';
+            // Deep OOXML structure verification (.docx / .xlsx / .pptx) from Drive ZIP Central Directory
+            if (ext === 'docx' || ext === 'xlsx' || ext === 'pptx') {
+              let tailBytes: Uint8Array | undefined = undefined;
+              if (typeof driveSize === 'number' && driveSize > headBytes.length) {
+                const tailStart = Math.max(0, driveSize - 131072);
+                const fetchedTail = await fetchDriveRange(tailStart, driveSize - 1);
+                if (fetchedTail) tailBytes = fetchedTail;
+              }
+              const entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
+              if (entries) {
+                const ooxmlErr = inspectOoxmlEntries(entries, ext);
+                if (ooxmlErr) {
+                  await deleteOrphanDriveFile();
+                  return NextResponse.json(
+                    {
+                      success: false,
+                      error: ooxmlErr.error || 'Uploaded Office document failed structural verification.',
+                    },
+                    { status: 400 }
+                  );
+                }
+              }
+            }
+
+            // Deep OLE2 directory verification (.doc / .xls / .ppt) to block .msi installers, VBA macros & spoofed Office streams
+            if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
+              const oleInfo = parseOle2HeaderDirectoryOffset(headBytes);
+              if (oleInfo) {
+                let dirSlice: Uint8Array | null = null;
+                if (oleInfo.dirByteOffset + 128 <= headBytes.length) {
+                  dirSlice = headBytes.subarray(oleInfo.dirByteOffset);
+                } else if (typeof driveSize === 'number' && oleInfo.dirByteOffset < driveSize) {
+                  dirSlice = await fetchDriveRange(
+                    oleInfo.dirByteOffset,
+                    Math.min(driveSize - 1, oleInfo.dirByteOffset + 65535)
+                  );
+                }
+                if (dirSlice) {
+                  const oleErr = inspectOle2DirectoryBytes(dirSlice, ext);
+                  if (oleErr) {
+                    await deleteOrphanDriveFile();
+                    return NextResponse.json(
+                      {
+                        success: false,
+                        error: oleErr.error || 'Uploaded legacy Office document failed security verification.',
+                      },
+                      { status: 400 }
+                    );
+                  }
+                }
+              }
+            }
+
+            // Deep tail inspection for PDF / Image trailers (> 64 KB)
+            if (
+              (ext === 'pdf' || sigCheck.category === 'image') &&
+              typeof driveSize === 'number' &&
+              driveSize > headBytes.length
+            ) {
+              const tailStart = Math.max(headBytes.length, driveSize - 65536);
+              const tailBytes = await fetchDriveRange(tailStart, driveSize - 1);
+              if (tailBytes) {
+                const tailErr =
+                  ext === 'pdf'
+                    ? inspectPdfSafetyBytes(tailBytes)
+                    : inspectImageSafetyBytes(headBytes, tailBytes);
+                if (tailErr) {
+                  await deleteOrphanDriveFile();
+                  return NextResponse.json(
+                    {
+                      success: false,
+                      error: tailErr.error || 'Uploaded file failed security inspection and was removed.',
+                    },
+                    { status: 400 }
+                  );
+                }
+              }
             }
           } else if (headRes.status >= 500 || headRes.status === 429) {
             await releaseReservedJti();

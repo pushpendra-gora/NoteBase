@@ -915,6 +915,9 @@ public class PdfCacheManager {
                                 firstRead += nRead;
                             }
                             if (firstRead <= 0) break;
+                            if (hasBlockedExecutableMagic(Arrays.copyOf(headerBuf, firstRead))) {
+                                break;
+                            }
 
                             boolean looksHtml = (contentType != null && contentType.toLowerCase(Locale.US).contains("html"))
                                     || startsWithHtmlTag(Arrays.copyOf(headerBuf, firstRead));
@@ -1312,6 +1315,17 @@ public class PdfCacheManager {
         return "application/pdf";
     }
 
+    private static boolean hasBlockedExecutableMagic(byte[] bytes) {
+        if (bytes == null || bytes.length < 2) return false;
+        if (bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
+        if (bytes.length >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46) return true; // ELF
+        if (bytes.length >= 4 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21) return true; // Rar!
+        if (bytes.length >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == (byte) 0xBC
+                && bytes[3] == (byte) 0xAF && bytes[4] == 0x27 && bytes[5] == 0x1C) return true; // 7z
+        if (bytes.length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
+        return false;
+    }
+
     /**
      * Fetches an image/HTML asset directly from Google Drive (never via Vercel) for in-app rendering & offline cache.
      */
@@ -1407,6 +1421,9 @@ public class PdfCacheManager {
                                 return;
                             }
                             byte[] bytes = out.toByteArray();
+                            if (hasBlockedExecutableMagic(bytes)) {
+                                break;
+                            }
                             final String finalMime = contentType != null ? contentType.split(";")[0].trim() : "application/octet-stream";
                             String lowerMime = finalMime.toLowerCase(Locale.US);
                             String lowerRaw = rawUrl.toLowerCase(Locale.US);

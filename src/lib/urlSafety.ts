@@ -91,6 +91,21 @@ export function sanitizePreviewHtml(rawHtml: string): string {
   return '';
 }
 
+/**
+ * Sanitizes HTML fragments generated client-side from Word (.docx) files before embedding.
+ */
+export function sanitizeWordFragmentHtml(rawHtml: string): string {
+  if (!rawHtml || typeof rawHtml !== 'string') return '';
+  if (typeof window !== 'undefined') {
+    return DOMPurify.sanitize(rawHtml, {
+      FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base', 'meta', 'form', 'style', 'link', 'noscript'],
+      FORBID_ATTR: ['formaction', 'srcdoc', 'style'],
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+    });
+  }
+  return '';
+}
+
 export function openSafeExternalUrl(rawUrl?: string | null): boolean {
   const safe = normalizeSafeExternalUrl(rawUrl);
   if (!safe || typeof window === 'undefined') return false;

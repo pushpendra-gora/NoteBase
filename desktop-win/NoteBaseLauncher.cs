@@ -1105,6 +1105,19 @@ namespace NoteBaseDesktop
             }
         }
 
+        private static bool HasBlockedExecutableMagic(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 2) return false;
+            if (bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
+            if (bytes.Length >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46) return true; // ELF
+            if (bytes.Length >= 4 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21) return true; // Rar!
+            if (bytes.Length >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == 0xBC && bytes[3] == 0xAF && bytes[4] == 0x27 && bytes[5] == 0x1C) return true; // 7z
+            if (bytes.Length >= 4 && ((bytes[0] == 0xFE && bytes[1] == 0xED && bytes[2] == 0xFA && (bytes[3] == 0xCE || bytes[3] == 0xCF))
+                || ((bytes[0] == 0xCE || bytes[0] == 0xCF) && bytes[1] == 0xFA && bytes[2] == 0xED && bytes[3] == 0xFE))) return true; // Mach-O
+            if (bytes.Length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
+            return false;
+        }
+
         private static bool LooksLikePdf(byte[] bytes)
         {
             if (bytes == null || bytes.Length < 5) return false;
@@ -1158,12 +1171,14 @@ namespace NoteBaseDesktop
                 {
                     if (expectedCategory == "excel") return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
                     if (expectedCategory == "pptx") return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+                    if (expectedCategory == "word") return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
                 }
                 if (bytes[0] == 0xD0 && bytes[1] == 0xCF && bytes[2] == 0x11 && bytes[3] == 0xE0 &&
                     bytes[4] == 0xA1 && bytes[5] == 0xB1 && bytes[6] == 0x1A && bytes[7] == 0xE1)
                 {
                     if (expectedCategory == "excel") return "application/vnd.ms-excel";
                     if (expectedCategory == "pptx") return "application/vnd.ms-powerpoint";
+                    if (expectedCategory == "word") return "application/msword";
                 }
             }
 
@@ -1177,6 +1192,7 @@ namespace NoteBaseDesktop
             if (expectedCategory == "text") return "text/plain";
             if (expectedCategory == "excel") return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
             if (expectedCategory == "pptx") return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            if (expectedCategory == "word") return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
             return "application/octet-stream";
         }
 
@@ -1250,12 +1266,13 @@ namespace NoteBaseDesktop
                         fs.Position = 0;
 
                         string storedMime = ReadMimeMeta(metaPath);
+                        bool hasExeHeader = HasBlockedExecutableMagic(head);
                         bool corruptPdf = expectedCategory == "pdf" && !LooksLikePdf(head);
-                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel")
+                        bool corruptNonHtml = (expectedCategory == "image" || expectedCategory == "pptx" || expectedCategory == "excel" || expectedCategory == "word")
                             ? LooksLikeHtml(head, storedMime)
                             : (expectedCategory == "text" && LooksLikeDriveInterstitialHtml(head, storedMime) && LooksLikeHtml(head, storedMime));
 
-                        if (corruptPdf || corruptNonHtml)
+                        if (hasExeHeader || corruptPdf || corruptNonHtml)
                         {
                             fs.Dispose();
                             if (deleteCorrupt)
@@ -1413,6 +1430,10 @@ namespace NoteBaseDesktop
                                 if (isDriveError || (expectedCategory != "html" && expectedCategory != "text")) break;
                             }
 
+                            if (HasBlockedExecutableMagic(headBytes))
+                            {
+                                break;
+                            }
                             if (looksHtml && !string.IsNullOrEmpty(expectedCategory) && expectedCategory != "html" && expectedCategory != "text")
                             {
                                 break;
@@ -1531,6 +1552,15 @@ namespace NoteBaseDesktop
                     : safeCt == "image/jpeg" ? ".jpg"
                     : safeCt == "image/webp" ? ".webp"
                     : safeCt == "image/gif" ? ".gif"
+                    : safeCt == "text/html" ? ".html"
+                    : safeCt == "text/plain" ? ".txt"
+                    : safeCt == "text/csv" ? ".csv"
+                    : safeCt == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ? ".docx"
+                    : safeCt == "application/msword" ? ".doc"
+                    : safeCt == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ? ".xlsx"
+                    : safeCt == "application/vnd.ms-excel" ? ".xls"
+                    : safeCt == "application/vnd.openxmlformats-officedocument.presentationml.presentation" ? ".pptx"
+                    : safeCt == "application/vnd.ms-powerpoint" ? ".ppt"
                     : "";
                 dispositionLine = string.Format(CultureInfo.InvariantCulture, "Content-Disposition: inline; filename=\"document{0}\"\r\n", ext);
             }
@@ -1548,6 +1578,7 @@ namespace NoteBaseDesktop
                 "Content-Length: {3}\r\n" +
                 "{4}" +
                 "X-Content-Type-Options: nosniff\r\n" +
+                "Content-Security-Policy: sandbox; default-src 'none'; script-src 'none'\r\n" +
                 "{5}" +
                 "Cache-Control: no-store\r\n" +
                 "Connection: close\r\n\r\n",

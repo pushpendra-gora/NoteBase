@@ -260,7 +260,35 @@ export async function GET(req: NextRequest) {
           if (looksHtml && expectedCategory && expectedCategory !== 'html' && expectedCategory !== 'text') {
             break;
           }
+          // Reject Windows/Linux/macOS executables or raw RAR/7z archives disguised as documents
+          const hasExeHeader =
+            (merged.byteLength >= 2 && merged[0] === 0x4d && merged[1] === 0x5a) || // MZ
+            (merged.byteLength >= 4 && merged[0] === 0x7f && merged[1] === 0x45 && merged[2] === 0x4c && merged[3] === 0x46) || // ELF
+            (merged.byteLength >= 4 && merged[0] === 0x52 && merged[1] === 0x61 && merged[2] === 0x72 && merged[3] === 0x21) || // Rar!
+            (merged.byteLength >= 6 && merged[0] === 0x37 && merged[1] === 0x7a && merged[2] === 0xbc && merged[3] === 0xaf && merged[4] === 0x27 && merged[5] === 0x1c); // 7z
+          if (hasExeHeader) {
+            break;
+          }
+
           if (expectedCategory === 'pdf' && !headStr.includes('%PDF-')) {
+            break;
+          }
+          const isPng = merged.byteLength >= 8 && merged[0] === 0x89 && merged[1] === 0x50 && merged[2] === 0x4e && merged[3] === 0x47;
+          const isJpg = merged.byteLength >= 3 && merged[0] === 0xff && merged[1] === 0xd8 && merged[2] === 0xff;
+          const isGif = headStr.startsWith('GIF87a') || headStr.startsWith('GIF89a');
+          const isWebp = headStr.startsWith('RIFF') && headStr.slice(8, 12) === 'WEBP';
+          if (expectedCategory === 'image' && !isPng && !isJpg && !isGif && !isWebp) {
+            break;
+          }
+          const isZipPkg = merged.byteLength >= 4 && merged[0] === 0x50 && merged[1] === 0x4b && merged[2] === 0x03 && merged[3] === 0x04;
+          const isOlePkg = merged.byteLength >= 8 && merged[0] === 0xd0 && merged[1] === 0xcf && merged[2] === 0x11 && merged[3] === 0xe0;
+          if (expectedCategory === 'pptx' && !isZipPkg && !isOlePkg) {
+            break;
+          }
+          if (expectedCategory === 'word' && !isZipPkg && !isOlePkg && !headStr.trimStart().startsWith('{\\rtf') && !headStr.trimStart().toLowerCase().startsWith('<?xml')) {
+            break;
+          }
+          if ((expectedCategory === 'text' || expectedCategory === 'html') && (isZipPkg || headStr.includes('%PDF-'))) {
             break;
           }
 
@@ -290,6 +318,16 @@ export async function GET(req: NextRequest) {
               finalCt = hasOle2
                 ? 'application/vnd.ms-powerpoint'
                 : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+            } else if (expectedCategory === 'word') {
+              const hasOle2 =
+                merged.byteLength >= 8 &&
+                merged[0] === 0xd0 &&
+                merged[1] === 0xcf &&
+                merged[2] === 0x11 &&
+                merged[3] === 0xe0;
+              finalCt = hasOle2
+                ? 'application/msword'
+                : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
             }
           }
 

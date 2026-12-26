@@ -20,6 +20,7 @@ import {
   normalizeTrustedEmbedUrl,
   openSafeExternalUrl,
   sanitizePreviewHtml,
+  sanitizeWordFragmentHtml,
   TRUSTED_DOCUMENT_EMBED_HOSTS,
   TRUSTED_LECTURE_EMBED_HOSTS,
 } from '../lib/urlSafety';
@@ -228,7 +229,7 @@ function getPdfEmbedUrl(url?: string, category?: AllowedFileCategory): string {
     return `https://drive.google.com/file/d/${driveId}/preview`;
   }
   const safe = normalizeSafeEmbedUrl(url) || '';
-  if (safe && (category === 'pptx' || category === 'excel')) {
+  if (safe && (category === 'pptx' || category === 'excel' || category === 'word')) {
     return `https://docs.google.com/gview?embedded=true&url=${encodeURIComponent(safe)}`;
   }
   return safe;
@@ -252,6 +253,7 @@ export default function PdfPreviewModal({
   const [textContent, setTextContent] = useState<string | null>(null);
   const [excelSheets, setExcelSheets] = useState<Array<{ name: string; rows: string[][]; truncated?: boolean }> | null>(null);
   const [activeExcelSheetIdx, setActiveExcelSheetIdx] = useState(0);
+  const [wordDocData, setWordDocData] = useState<{ html: string; plainText: string; wordCount: number } | null>(null);
   const [textCopied, setTextCopied] = useState(false);
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -277,6 +279,7 @@ export default function PdfPreviewModal({
     setTextContent(null);
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
+    setWordDocData(null);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
@@ -350,6 +353,34 @@ export default function PdfPreviewModal({
     () => (htmlContent !== null ? sanitizePreviewHtml(htmlContent) : ''),
     [htmlContent]
   );
+  const wordDocSrcDoc = useMemo(() => {
+    if (!wordDocData) return '';
+    const bg = docDarkActive ? '#000000' : '#ffffff';
+    const surface = docDarkActive ? '#0b0b0d' : '#f8fafc';
+    const border = docDarkActive ? '#27272a' : '#e2e8f0';
+    const fg = docDarkActive ? '#f4f4f5' : '#0f172a';
+    const muted = docDarkActive ? '#a1a1aa' : '#475569';
+    const link = docDarkActive ? '#93c5fd' : '#2563eb';
+    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+      *{box-sizing:border-box}
+      html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.65;-webkit-font-smoothing:antialiased}
+      main{max-width:820px;margin:0 auto;padding:24px 20px 48px}
+      @media(min-width:640px){main{padding:36px 40px 56px}}
+      h1,h2,h3,h4,h5,h6{margin:1.35em 0 .5em;line-height:1.28;font-weight:700;color:${fg}}
+      h1{font-size:1.65rem}h2{font-size:1.35rem}h3{font-size:1.12rem}
+      p{margin:.65em 0}
+      ul,ol{margin:.65em 0;padding-left:1.5em}
+      li{margin:.25em 0}
+      a{color:${link};word-break:break-word}
+      blockquote{margin:1em 0;padding:.5em 1em;border-left:3px solid ${link};background:${surface};color:${muted};border-radius:0 8px 8px 0}
+      table{width:100%;border-collapse:collapse;margin:1em 0;font-size:.92rem;display:block;overflow-x:auto}
+      th,td{border:1px solid ${border};padding:8px 10px;text-align:left;vertical-align:top}
+      th{background:${surface};font-weight:700}
+      img{max-width:100%;height:auto;border-radius:8px;margin:.75em 0}
+      pre,code{background:${surface};border:1px solid ${border};border-radius:6px;padding:2px 6px;font-size:.88em;overflow-x:auto}
+      pre{padding:12px}
+    </style></head><body><main>${wordDocData.html || '<p>(Empty document)</p>'}</main></body></html>`;
+  }, [wordDocData, docDarkActive]);
 
   const rawSourceUrl = useMemo(() => (doc ? resolveRawPdfSourceUrl(doc) : ''), [doc]);
   const driveFileId = useMemo(
@@ -550,6 +581,7 @@ export default function PdfPreviewModal({
       setTextContent(null);
       setExcelSheets(null);
       setActiveExcelSheetIdx(0);
+      setWordDocData(null);
       setTextCopied(false);
       setIsHtmlOfflineCached(false);
       setPreviewError(null);
@@ -573,6 +605,7 @@ export default function PdfPreviewModal({
     setTextContent(null);
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
+    setWordDocData(null);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
@@ -728,7 +761,7 @@ export default function PdfPreviewModal({
 
     const fetchViaBrowserDirectDrive = async (
       targetUrl: string,
-      expectedCategory: 'pdf' | 'image' | 'html' | 'text' | 'pptx' | 'excel'
+      expectedCategory: 'pdf' | 'image' | 'html' | 'text' | 'pptx' | 'excel' | 'word'
     ): Promise<{ blob: Blob; mimeType: string } | null> => {
       if (!targetUrl) return null;
       const workspace = getGoogleWorkspaceUrls(targetUrl);
@@ -823,6 +856,40 @@ export default function PdfPreviewModal({
         }
       }
       return null;
+    };
+
+    const parseWordBlob = async (
+      blob: Blob
+    ): Promise<{ html: string; plainText: string; wordCount: number } | null> => {
+      try {
+        const headBuf = await blob.slice(0, 8).arrayBuffer();
+        const headBytes = new Uint8Array(headBuf);
+        const isZipDocx =
+          headBytes.length >= 4 &&
+          headBytes[0] === 0x50 &&
+          headBytes[1] === 0x4b &&
+          headBytes[2] === 0x03 &&
+          headBytes[3] === 0x04;
+        if (!isZipDocx) {
+          return null;
+        }
+        const mammothMod = await import('mammoth');
+        const mammoth = (mammothMod as unknown as { default?: typeof mammothMod }).default || mammothMod;
+        const arrayBuffer = await blob.arrayBuffer();
+        const [htmlRes, textRes] = await Promise.all([
+          mammoth.convertToHtml({ arrayBuffer }),
+          mammoth.extractRawText({ arrayBuffer }).catch(() => ({ value: '' })),
+        ]);
+        const safeFragment = sanitizeWordFragmentHtml(htmlRes?.value || '');
+        const plainText = (textRes?.value || '').trim();
+        if (!safeFragment && !plainText) {
+          return null;
+        }
+        const wordCount = plainText ? plainText.split(/\s+/).filter(Boolean).length : 0;
+        return { html: safeFragment, plainText, wordCount };
+      } catch {
+        return null;
+      }
     };
 
     const parseExcelBlob = async (blob: Blob) => {
@@ -1153,13 +1220,15 @@ export default function PdfPreviewModal({
       return cleanupEffect;
     }
 
-    if (fileCategory === 'pptx' || fileCategory === 'excel') {
+    if (fileCategory === 'pptx' || fileCategory === 'excel' || fileCategory === 'word') {
       setUseWebPdfFallback(true);
       const officeEmbedCheck = normalizeTrustedEmbedUrl(
         getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory),
         TRUSTED_DOCUMENT_EMBED_HOSTS
       );
-      setIsIframeLoading(Boolean(!offlineNow && (officeEmbedCheck || (fileCategory === 'excel' && rawUrl))));
+      setIsIframeLoading(
+        Boolean(!offlineNow && (officeEmbedCheck || ((fileCategory === 'excel' || fileCategory === 'word') && rawUrl)))
+      );
 
       (async () => {
         const expectedOfficeMime =
@@ -1167,19 +1236,34 @@ export default function PdfPreviewModal({
             ? docExtension === 'xls'
               ? 'application/vnd.ms-excel'
               : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : fileCategory === 'word'
+            ? docExtension === 'doc'
+              ? 'application/msword'
+              : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
             : docExtension === 'ppt'
             ? 'application/vnd.ms-powerpoint'
             : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
 
-        const tryRenderExcelOffline = async (sourceBlob: Blob) => {
-          if (fileCategory !== 'excel' || isCsvDoc) return false;
-          const sheets = await parseExcelBlob(sourceBlob);
-          if (sheets && !cancelled) {
-            setExcelSheets(sheets);
-            setActiveExcelSheetIdx(0);
-            setPreviewError(null);
-            setIsIframeLoading(false);
-            return true;
+        const tryRenderOfficeOffline = async (sourceBlob: Blob) => {
+          if (fileCategory === 'excel' && !isCsvDoc) {
+            const sheets = await parseExcelBlob(sourceBlob);
+            if (sheets && !cancelled) {
+              setExcelSheets(sheets);
+              setActiveExcelSheetIdx(0);
+              setPreviewError(null);
+              setIsIframeLoading(false);
+              return true;
+            }
+            return false;
+          }
+          if (fileCategory === 'word') {
+            const parsedWord = await parseWordBlob(sourceBlob);
+            if (parsedWord && !cancelled) {
+              setWordDocData(parsedWord);
+              setPreviewError(null);
+              setIsIframeLoading(false);
+              return true;
+            }
           }
           return false;
         };
@@ -1187,11 +1271,11 @@ export default function PdfPreviewModal({
         const cached = await getOfflineFileBlob(doc.id, expectedOfficeMime);
         if (cancelled) return;
         let hasOfflineCopy = Boolean(cached);
-        let parsedExcelInline = false;
+        let parsedOfficeInline = false;
         if (cached) {
           markDocAsCachedOffline(doc.id);
           onWebLoadedRef.current?.(doc.id, true);
-          parsedExcelInline = await tryRenderExcelOffline(cached.blob);
+          parsedOfficeInline = await tryRenderOfficeOffline(cached.blob);
           if (cancelled) return;
         } else if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
@@ -1210,17 +1294,17 @@ export default function PdfPreviewModal({
             hasOfflineCopy = true;
             markDocAsCachedOffline(doc.id);
             onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
-            parsedExcelInline = await tryRenderExcelOffline(diskCached.blob);
+            parsedOfficeInline = await tryRenderOfficeOffline(diskCached.blob);
             if (cancelled) return;
           }
         }
         if (offlineNow) {
-          if (parsedExcelInline) return;
+          if (parsedOfficeInline) return;
           setIsIframeLoading(false);
           setPreviewError(
             hasOfflineCopy
-              ? 'Saved offline on your device. Tap Download File Instead below to open it with your installed app (Excel, PowerPoint, or WPS).'
-              : 'You are currently offline. Please connect to the internet once to preview and cache this presentation or spreadsheet.'
+              ? 'Saved offline on your device. Tap Download File Instead below to open it with your installed app (Word, Excel, PowerPoint, or WPS).'
+              : 'You are currently offline. Please connect to the internet once to preview and cache this document.'
           );
           return;
         }
@@ -1246,12 +1330,12 @@ export default function PdfPreviewModal({
               markDocAsCachedOffline(doc.id);
               onWebLoadedRef.current?.(doc.id, true);
             }
-            if (!parsedExcelInline) {
-              await tryRenderExcelOffline(direct.blob);
+            if (!parsedOfficeInline) {
+              parsedOfficeInline = await tryRenderOfficeOffline(direct.blob);
             }
           }
         }
-        if (!officeEmbedCheck && rawUrl && !parsedExcelInline) {
+        if (!officeEmbedCheck && rawUrl && !parsedOfficeInline && !cancelled) {
           setIsIframeLoading(false);
           setPreviewError(
             'Inline preview is unavailable for this external URL. Use Download or Open externally.'
@@ -1531,7 +1615,12 @@ export default function PdfPreviewModal({
   const trustedHtmlEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl || rawSourceUrl, trustedIframeAllowlist);
   const trustedFallbackEmbedUrl = normalizeTrustedEmbedUrl(safeEmbedUrl, trustedIframeAllowlist);
   const hasPdfSource = Boolean(
-    safeEmbedUrl || rawSourceUrl || offlineBlobUrl || htmlContent !== null || textContent !== null
+    safeEmbedUrl ||
+      rawSourceUrl ||
+      offlineBlobUrl ||
+      htmlContent !== null ||
+      textContent !== null ||
+      wordDocData !== null
   );
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
   const isLabManual = doc.type === 'Lab Manual';
@@ -1546,6 +1635,10 @@ export default function PdfPreviewModal({
         : docExtension === 'xls'
         ? 'XLS'
         : 'XLSX'
+      : fileCategory === 'word'
+      ? docExtension === 'doc'
+        ? 'DOC'
+        : 'DOCX'
       : fileCategory === 'text'
       ? 'TXT'
       : fileCategory.toUpperCase();
@@ -1554,6 +1647,8 @@ export default function PdfPreviewModal({
       ? 'bg-orange-100 text-orange-800'
       : fileCategory === 'excel'
       ? 'bg-emerald-100 text-emerald-800'
+      : fileCategory === 'word'
+      ? 'bg-blue-100 text-blue-800'
       : fileCategory === 'text'
       ? 'bg-sky-100 text-sky-800'
       : 'bg-indigo-100 text-indigo-700';
@@ -1584,8 +1679,9 @@ export default function PdfPreviewModal({
   };
 
   const buildGeminiContextText = (): string => {
-    const snippet = textContent
-      ? textContent.replace(/\s+/g, ' ').trim().slice(0, 1200)
+    const rawExcerptSource = textContent || wordDocData?.plainText || '';
+    const snippet = rawExcerptSource
+      ? rawExcerptSource.replace(/\s+/g, ' ').trim().slice(0, 1200)
       : '';
     const lines = [
       `Document: ${doc.title}`,
@@ -1670,7 +1766,7 @@ export default function PdfPreviewModal({
   return (
     <div
       className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0 animate-in fade-in duration-200 overflow-hidden ${
-        fileCategory === 'html' || fileCategory === 'text' || isCsvDoc || (isDesktopApp && fileCategory === 'pdf') ? '' : 'select-none'
+        fileCategory === 'html' || fileCategory === 'text' || fileCategory === 'word' || isCsvDoc || (isDesktopApp && fileCategory === 'pdf') ? '' : 'select-none'
       }`}
     >
       {/* Framed Container: Card overlay on mobile/tablet, full-screen edge-to-edge reader on Laptop/PC */}
@@ -1781,7 +1877,7 @@ export default function PdfPreviewModal({
               </div>
             )}
             {rawSourceUrl &&
-              (fileCategory === 'pptx' || fileCategory === 'excel' || fileCategory === 'text') && (
+              (fileCategory === 'pptx' || fileCategory === 'excel' || fileCategory === 'word' || fileCategory === 'text') && (
                 <button
                   type="button"
                   onClick={() => openSafeExternalUrl(rawSourceUrl)}
@@ -2166,7 +2262,59 @@ export default function PdfPreviewModal({
                 </div>
                 );
               })()
-              : fileCategory === 'text' && textContent !== null ? (
+              : fileCategory === 'word' && wordDocData !== null ? (
+                <div
+                  className={`flex-1 w-full h-full flex flex-col min-h-0 ${
+                    docDarkActive ? 'bg-black' : '!bg-white'
+                  }`}
+                >
+                  <div
+                    className={`px-4 py-2 border-b flex items-center justify-between gap-2 text-[11px] font-semibold shrink-0 ${
+                      docDarkActive
+                        ? 'bg-blue-950/30 border-zinc-800 text-blue-300'
+                        : '!bg-blue-50/80 !border-blue-100 !text-blue-800'
+                    }`}
+                  >
+                    <span>
+                      Word Document ({docExtension === 'doc' ? 'DOC' : 'DOCX'})
+                      {wordDocData.wordCount > 0 ? ` • ${wordDocData.wordCount.toLocaleString()} words` : ''}
+                    </span>
+                    {wordDocData.plainText && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void copyToClipboard(wordDocData.plainText).then((ok) => {
+                            if (ok) {
+                              setTextCopied(true);
+                              if (textCopyTimerRef.current) clearTimeout(textCopyTimerRef.current);
+                              textCopyTimerRef.current = setTimeout(() => setTextCopied(false), 1800);
+                            }
+                          });
+                        }}
+                        className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          docDarkActive
+                            ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
+                            : '!bg-white !border-blue-200 !text-blue-700 hover:!bg-blue-100/60'
+                        }`}
+                      >
+                        {textCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{textCopied ? 'Copied' : 'Copy Text'}</span>
+                      </button>
+                    )}
+                  </div>
+                  <iframe
+                    title={doc.title}
+                    srcDoc={wordDocSrcDoc}
+                    sandbox=""
+                    referrerPolicy="no-referrer"
+                    onLoad={() => {
+                      setIsIframeLoading(false);
+                      onWebLoadedRef.current?.(doc.id, true);
+                    }}
+                    className={`w-full h-full flex-1 border-0 ${docDarkActive ? 'bg-black' : 'bg-white'}`}
+                  />
+                </div>
+              ) : fileCategory === 'text' && textContent !== null ? (
                 <div
                   className={`flex-1 w-full h-full flex flex-col min-h-0 ${
                     docDarkActive ? 'bg-black' : '!bg-white'
@@ -2234,7 +2382,12 @@ export default function PdfPreviewModal({
                     <iframe
                       title={doc.title}
                       src={trustedHtmlEmbedUrl}
-                      sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+                      sandbox={
+                        trustedHtmlEmbedUrl.startsWith('https://drive.google.com/') ||
+                        trustedHtmlEmbedUrl.startsWith('https://docs.google.com/')
+                          ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'
+                          : ''
+                      }
                       onLoad={() => {
                         setIsIframeLoading(false);
                         onWebLoadedRef.current?.(doc.id, false);

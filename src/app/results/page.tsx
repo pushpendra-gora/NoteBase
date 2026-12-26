@@ -2346,6 +2346,8 @@ function ResultsContent() {
                       ? 'bg-orange-50 text-orange-600 border-orange-100 group-hover:bg-orange-600 group-hover:text-white'
                       : docCategory === 'excel'
                       ? 'bg-teal-50 text-teal-600 border-teal-100 group-hover:bg-teal-600 group-hover:text-white'
+                      : docCategory === 'word'
+                      ? 'bg-blue-50 text-blue-600 border-blue-100 group-hover:bg-blue-600 group-hover:text-white'
                       : docCategory === 'text'
                       ? 'bg-sky-50 text-sky-600 border-sky-100 group-hover:bg-sky-600 group-hover:text-white'
                       : 'bg-red-50 text-red-600 border-red-100 group-hover:bg-red-600 group-hover:text-white';
@@ -2433,6 +2435,10 @@ function ResultsContent() {
                             ? cachedPdfIds.has(doc.id)
                               ? 'Open Saved Slides'
                               : 'Open Slides'
+                            : docCategory === 'word'
+                            ? cachedPdfIds.has(doc.id)
+                              ? 'Open Saved Word'
+                              : 'Open Word'
                             : docCategory === 'text'
                             ? cachedPdfIds.has(doc.id)
                               ? 'Open Saved Text'
