@@ -508,6 +508,7 @@ namespace NoteBaseDesktop
                     }
 
                     string path = targetUri.AbsolutePath;
+                    var query = ParseQueryString(targetUri.Query);
 
                     if (method == "POST" && path == "/bridge/exchange")
                     {
@@ -520,13 +521,20 @@ namespace NoteBaseDesktop
                         try
                         {
                             string rawJson = Encoding.UTF8.GetString(bodyBytes ?? new byte[0]).Trim();
-                            var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
-                            if (parsed != null && parsed.ContainsKey("code"))
+                            if (!string.IsNullOrEmpty(rawJson))
                             {
-                                code = Convert.ToString(parsed["code"]) ?? "";
+                                var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
+                                if (parsed != null && parsed.ContainsKey("code"))
+                                {
+                                    code = Convert.ToString(parsed["code"]) ?? "";
+                                }
                             }
                         }
                         catch { }
+                        if (string.IsNullOrEmpty(code) && query.ContainsKey("code"))
+                        {
+                            code = (query["code"] ?? "").Trim();
+                        }
 
                         if (!TryConsumeExchangeCode(code))
                         {
@@ -534,12 +542,17 @@ namespace NoteBaseDesktop
                             return;
                         }
 
-                        var json = new JavaScriptSerializer().Serialize(new { ok = true, app = "NoteBaseDesktop", token = _sessionToken });
+                        var json = new JavaScriptSerializer().Serialize(new
+                        {
+                            ok = true,
+                            app = "NoteBaseDesktop",
+                            portal = PortalConfig.PortalKey.ToLowerInvariant(),
+                            token = _sessionToken
+                        });
                         WriteJsonResponse(stream, 200, allowedOrigin, json);
                         return;
                     }
 
-                    var query = ParseQueryString(targetUri.Query);
                     string reqToken = headers.ContainsKey("X-NoteBase-Token") ? headers["X-NoteBase-Token"] : "";
 
                     if (!FixedTimeEquals(reqToken, _sessionToken))

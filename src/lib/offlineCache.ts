@@ -145,9 +145,11 @@ export async function initDesktopBridgeFromHashAsync(): Promise<DesktopCacheBrid
   bridgeInitPromise = (async () => {
     try {
       const res = await fetch(
-        `http://127.0.0.1:${port}/bridge/exchange?code=${encodeURIComponent(code)}`,
+        `http://127.0.0.1:${port}/bridge/exchange`,
         {
           method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code }),
           signal: AbortSignal.timeout(3000),
         }
       );

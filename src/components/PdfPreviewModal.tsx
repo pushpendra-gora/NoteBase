@@ -45,9 +45,9 @@ import {
   fetchViaDesktopCache,
   getDesktopCacheConfig,
   getOfflineFileBlob,
+  initDesktopBridgeFromHashAsync,
   isAndroidBridgeReady,
   isAndroidStudentApp,
-  isDesktopCacheBridgeActive,
   isDeviceOffline,
   markDocAsCachedOffline,
   openGeminiViaDesktopBridge,
@@ -272,10 +272,11 @@ export default function PdfPreviewModal({
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const [isReaderFullscreen, setIsReaderFullscreen] = useState(false);
   const [desktopBridgeTick, setDesktopBridgeTick] = useState(0);
-  const desktopBridgeActive = useMemo(() => {
+  const desktopConfig = useMemo(() => {
     void desktopBridgeTick;
-    return isDesktopCacheBridgeActive();
+    return getDesktopCacheConfig();
   }, [desktopBridgeTick]);
+  const desktopBridgeActive = Boolean(desktopConfig);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
   const docDarkActiveRef = useRef(docDarkActive);
   docDarkActiveRef.current = docDarkActive;
@@ -286,6 +287,11 @@ export default function PdfPreviewModal({
     if (typeof window === 'undefined') return;
     const onDesktopBridgeReady = () => setDesktopBridgeTick((v) => v + 1);
     window.addEventListener('notebase-desktop-bridge-ready', onDesktopBridgeReady);
+    if (!getDesktopCacheConfig()) {
+      void initDesktopBridgeFromHashAsync().then((cfg) => {
+        if (cfg) setDesktopBridgeTick((v) => v + 1);
+      });
+    }
     return () => {
       window.removeEventListener('notebase-desktop-bridge-ready', onDesktopBridgeReady);
     };
@@ -897,7 +903,7 @@ export default function PdfPreviewModal({
       }
 
       // Fallback for Web browsers when Google Drive blocks CORS: verified bounded (<=25 MB) registered-doc relay
-      if (!isApp && !isDesktopCacheBridgeActive() && doc?.id) {
+      if (!isApp && !desktopBridgeActive && doc?.id) {
         try {
           const relayRes = await fetch(
             `/api/preview-file?docId=${encodeURIComponent(doc.id)}&expected=${encodeURIComponent(expectedCategory)}`,
@@ -1002,7 +1008,7 @@ export default function PdfPreviewModal({
           onWebLoadedRef.current?.(doc.id, true);
           return;
         }
-        if (!isApp && isDesktopCacheBridgeActive()) {
+        if (!isApp && desktopBridgeActive) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'image',
@@ -1108,7 +1114,7 @@ export default function PdfPreviewModal({
             return;
           }
         }
-        if (!isApp && isDesktopCacheBridgeActive()) {
+        if (!isApp && desktopBridgeActive) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'html',
@@ -1206,7 +1212,7 @@ export default function PdfPreviewModal({
             return;
           }
         }
-        if (!isApp && isDesktopCacheBridgeActive()) {
+        if (!isApp && desktopBridgeActive) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'text',
@@ -1348,7 +1354,7 @@ export default function PdfPreviewModal({
           onWebLoadedRef.current?.(doc.id, true);
           parsedOfficeInline = await tryRenderOfficeOffline(cached.blob);
           if (cancelled) return;
-        } else if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
+        } else if (!isApp && rawUrl && desktopBridgeActive) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: fileCategory,
@@ -1810,7 +1816,7 @@ export default function PdfPreviewModal({
     const contextText = buildGeminiContextText();
 
     // 1. Inside Windows Desktop .exe: snap NoteBase Left 50% + Gemini Right 50% with user's Google account
-    if (isDesktopCacheBridgeActive()) {
+    if (desktopBridgeActive) {
       const [copied, openedSplit] = await Promise.all([
         copyToClipboard(contextText),
         openGeminiViaDesktopBridge(targetUrl),
@@ -1895,7 +1901,6 @@ export default function PdfPreviewModal({
     } catch {}
   };
 
-  const desktopConfig = getDesktopCacheConfig();
   const isDesktopApp = Boolean(desktopConfig);
   const isMobileBrowser =
     typeof navigator !== 'undefined' &&
