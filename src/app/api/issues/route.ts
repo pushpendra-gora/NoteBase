@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
-  checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   formatRetryDuration,
-  recordPersistentFailedAttempt,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -15,9 +14,10 @@ import { notifyCoordinatorIssueSubmitted } from '@/lib/telegramAlert';
 
 export const dynamic = 'force-dynamic';
 
-function isMissingIssuesTableError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
+function isMissingIssuesTableError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
@@ -92,7 +92,7 @@ export async function GET(req: NextRequest) {
     let issues = data || [];
     if (!adminSession && coordSession) {
       issues = issues.filter(
-        (item: any) =>
+        (item) =>
           (coordSession.id && item.coordinator_id === coordSession.id) ||
           (item.year === coordSession.year &&
             coordSession.branch &&
@@ -104,7 +104,7 @@ export async function GET(req: NextRequest) {
       success: true,
       issues,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/issues GET error:', err);
     return NextResponse.json(
       { success: false, error: 'Error fetching issues.' },
@@ -150,7 +150,7 @@ export async function POST(req: NextRequest) {
     }
 
     const rateKey = `coord-issue:${staff.id}`;
-    const limit = await checkPersistentRateLimit(client, rateKey, 15);
+    const limit = await consumePersistentRateLimitSlot(client, rateKey, 15, 10 * 60 * 1000);
     if (!limit.allowed) {
       return NextResponse.json(
         {
@@ -231,7 +231,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Failed to submit issue.' }, { status: 500 });
     }
 
-    await recordPersistentFailedAttempt(client, rateKey, 15, 10 * 60 * 1000);
     await adjustMaterialCounts(client, { openIssues: 1 });
     await notifyCoordinatorIssueSubmitted(req, {
       id: payload.id,
@@ -247,7 +246,7 @@ export async function POST(req: NextRequest) {
       success: true,
       issue: data || payload,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/issues POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Error submitting issue.' },
@@ -320,7 +319,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     const isStatusTransition = Boolean(status && existingIssue.status !== status);
-    const updatePayload: Record<string, any> = {
+    const updatePayload: Record<string, string | null> = {
       updated_at: new Date().toISOString(),
     };
     if (status) updatePayload.status = status;
@@ -372,7 +371,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, issue: updatedRows[0] });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/issues PATCH error:', err);
     return NextResponse.json(
       { success: false, error: 'Error updating issue.' },
@@ -459,7 +458,7 @@ export async function DELETE(req: NextRequest) {
       deletedId: id || null,
       mode: mode || 'single',
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/issues DELETE error:', err);
     return NextResponse.json(
       { success: false, error: 'Error deleting issue.' },

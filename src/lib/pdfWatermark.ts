@@ -200,8 +200,8 @@ export async function addNoteBaseLogoWatermark(
       ignoreEncryption: false,
       updateMetadata: false,
     });
-  } catch (err: any) {
-    const msg = String(err?.message || '').toLowerCase();
+  } catch (err: unknown) {
+    const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
     if (msg.includes('encrypt') || msg.includes('password')) {
       throw new Error(
         'This PDF is password-protected / encrypted. Please remove the PDF lock (or Print -> Save as PDF) before uploading.'

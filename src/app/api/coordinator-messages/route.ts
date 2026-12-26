@@ -17,9 +17,10 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
-function isMissingMessagesTableError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
+function isMissingMessagesTableError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
@@ -117,20 +118,20 @@ export async function GET(req: NextRequest) {
     let messages = data || [];
     if (!adminSession && coordSession) {
       messages = messages.filter(
-        (m: any) =>
+        (m) =>
           m.year === coordSession.year &&
           coordSession.branch &&
           isBranchMatch(m.branch, coordSession.branch)
       );
     } else if (adminSession && filterBranch) {
-      messages = messages.filter((m: any) => isBranchMatch(m.branch, filterBranch));
+      messages = messages.filter((m) => isBranchMatch(m.branch, filterBranch));
     }
 
     return NextResponse.json({
       success: true,
       messages,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinator-messages GET error:', err);
     return NextResponse.json(
       { success: false, error: 'Failed to load messages.' },
@@ -240,11 +241,11 @@ export async function POST(req: NextRequest) {
             console.warn('Coordinator messages POST coordinator lookup warning:', coordErr.message);
           }
           const matched = (coords || []).filter(
-            (c: any) => c.status !== 'Inactive' && isBranchMatch(c.branch, targetBranch)
+            (c) => c.status !== 'Inactive' && isBranchMatch(c.branch, targetBranch)
           );
           if (matched.length > 0) {
-            coordinatorId = matched.map((c: any) => c.id).join(',');
-            coordinatorName = matched.map((c: any) => c.name).join(', ');
+            coordinatorId = matched.map((c) => c.id).join(',');
+            coordinatorName = matched.map((c) => c.name).join(', ');
           } else {
             coordinatorName = suppliedCoordName || `${targetBranch} Coordinator`;
           }
@@ -318,7 +319,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, message: data || row }, { status: 201 });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinator-messages POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Failed to send message.' },
@@ -380,7 +381,7 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
       }
 
-      const { data: candidates, error: candErr } = await fetchAllRowsPaginated<any>(() => {
+      const { data: candidates, error: candErr } = await fetchAllRowsPaginated<{ id: string; branch: string }>(() => {
         let candidateQuery = client
           .from('coordinator_messages')
           .select('id, branch')
@@ -411,8 +412,8 @@ export async function PATCH(req: NextRequest) {
       }
 
       const pendingIds = (candidates || [])
-        .filter((m: any) => staff.branch && isBranchMatch(m.branch, staff.branch))
-        .map((m: any) => m.id);
+        .filter((m) => staff.branch && isBranchMatch(m.branch, staff.branch))
+        .map((m) => m.id);
 
       if (pendingIds.length === 0) {
         return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
@@ -425,7 +426,7 @@ export async function PATCH(req: NextRequest) {
         seen_by_coordinator_name: staff.name || 'Coordinator',
       };
 
-      const updatedRows: any[] = [];
+      const updatedRows: Array<Record<string, unknown>> = [];
       for (let i = 0; i < pendingIds.length; i += 150) {
         const chunk = pendingIds.slice(i, i + 150);
         const { data: chunkRows, error: batchUpdateErr } = await client
@@ -559,7 +560,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, message: updated });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinator-messages PATCH error:', err);
     return NextResponse.json(
       { success: false, error: 'Failed to update message status.' },
@@ -677,7 +678,7 @@ export async function DELETE(req: NextRequest) {
       { success: false, error: 'Missing message ID or valid delete scope.' },
       { status: 400 }
     );
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinator-messages DELETE error:', err);
     return NextResponse.json(
       { success: false, error: 'Failed to delete message(s).' },

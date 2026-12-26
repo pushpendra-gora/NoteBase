@@ -157,7 +157,7 @@ async function queryAdminDriveRow(
   client: SupabaseClient,
   columns: string,
   preferredId: string
-): Promise<{ data: any; error: any }> {
+): Promise<{ data: Record<string, unknown> | null; error: { message?: string; code?: string } | null }> {
   const { data, error } = await client
     .from('admin_credentials')
     .select(columns)
@@ -166,11 +166,15 @@ async function queryAdminDriveRow(
     .maybeSingle();
 
   if (error || data) {
-    return { data, error };
+    return { data: (data as unknown as Record<string, unknown> | null) ?? null, error };
   }
 
   // Fallback when admin_credentials row uses a custom ID
-  return client.from('admin_credentials').select(columns).order('id', { ascending: true }).limit(1).maybeSingle();
+  const fallback = await client.from('admin_credentials').select(columns).order('id', { ascending: true }).limit(1).maybeSingle();
+  return {
+    data: (fallback.data as unknown as Record<string, unknown> | null) ?? null,
+    error: fallback.error,
+  };
 }
 
 /**
@@ -209,13 +213,18 @@ export async function loadMultiDriveState(
         if (legacy.data?.id) {
           resolvedAdminRowId = String(legacy.data.id);
         }
-        const legacyUrl = normalizeValidWebhook(legacy.data?.gdrive_webhook);
+        const legacyUrl = normalizeValidWebhook(
+          typeof legacy.data?.gdrive_webhook === 'string' ? legacy.data.gdrive_webhook : null
+        );
         if (legacyUrl && !drives.some((d) => d.id === 'drive_1' || d.webhookUrl === legacyUrl)) {
           drives.unshift({
             id: 'drive_1',
             name: 'Drive 1 (Primary)',
             webhookUrl: legacyUrl,
-            folderId: legacy.data?.gdrive_folder_id || undefined,
+            folderId:
+              typeof legacy.data?.gdrive_folder_id === 'string' && legacy.data.gdrive_folder_id
+                ? legacy.data.gdrive_folder_id
+                : undefined,
             source: 'database',
           });
         }
@@ -226,13 +235,18 @@ export async function loadMultiDriveState(
         if (typeof data.active_drive_id === 'string' && data.active_drive_id.trim()) {
           activeDriveId = data.active_drive_id.trim();
         }
-        const legacyUrl = normalizeValidWebhook(data.gdrive_webhook);
+        const legacyUrl = normalizeValidWebhook(
+          typeof data.gdrive_webhook === 'string' ? data.gdrive_webhook : null
+        );
         if (legacyUrl && !drives.some((d) => d.id === 'drive_1' || d.webhookUrl === legacyUrl)) {
           drives.unshift({
             id: 'drive_1',
             name: 'Drive 1 (Primary)',
             webhookUrl: legacyUrl,
-            folderId: data.gdrive_folder_id || undefined,
+            folderId:
+              typeof data.gdrive_folder_id === 'string' && data.gdrive_folder_id
+                ? data.gdrive_folder_id
+                : undefined,
             source: 'database',
           });
         }
@@ -299,14 +313,6 @@ export async function resolveGoogleDriveWebhookCandidates(
   return candidates;
 }
 
-export async function resolveGoogleDriveWebhookUrl(
-  client?: SupabaseClient | null,
-  fallbackScriptUrl?: string | null
-): Promise<string | null> {
-  const list = await resolveGoogleDriveWebhookCandidates(client, fallbackScriptUrl);
-  return list[0] || null;
-}
-
 export async function deleteFileFromGoogleDriveServer(
   fileUrlOrPath?: string | null,
   client?: SupabaseClient | null,
@@ -349,9 +355,9 @@ export async function deleteFileFromGoogleDriveServer(
         signal: AbortSignal.timeout(10_000),
       });
       const text = await res.text();
-      let parsed: any = null;
+      let parsed: { success?: boolean; deleted?: boolean; deletedFileId?: string; error?: unknown } | null = null;
       try {
-        parsed = JSON.parse(text);
+        parsed = JSON.parse(text) as { success?: boolean; deleted?: boolean; deletedFileId?: string; error?: unknown };
       } catch {}
 
       if (parsed?.success && (parsed.deleted || parsed.deletedFileId)) {

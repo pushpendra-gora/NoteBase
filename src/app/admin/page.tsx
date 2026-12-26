@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import Image from 'next/image';
 import { 
   BookOpen, 
   Home, 
@@ -73,6 +74,7 @@ import {
   updateLectureInSupabase,
   deleteLectureFromSupabase,
   CoordinatorRecord,
+  LectureRecord,
   fetchAllDocumentsFromSupabase,
   fetchAllLecturesFromSupabase,
   fetchAllSubjectsFromSupabase,
@@ -114,7 +116,7 @@ import {
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
 import { addNoteBaseLogoWatermark } from '../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
-import { isAndroidBridgeReady, removeOfflineFileBlob, unmarkDocCachedOffline } from '../../lib/offlineCache';
+import { NoteBaseWindow, isAndroidBridgeReady, removeOfflineFileBlob, unmarkDocCachedOffline } from '../../lib/offlineCache';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
@@ -364,7 +366,7 @@ export default function AdminPage() {
     setIsLoadingMaterials(true);
     try {
       let cloudDocs: NoteDocument[] | null = null;
-      let cloudLecs: any[] | null = null;
+      let cloudLecs: LectureRecord[] | null = null;
 
       if (isSupabaseConfigured()) {
         try {
@@ -404,13 +406,13 @@ export default function AdminPage() {
 
       if (cloudDocs !== null && typeof window !== 'undefined') {
         try {
-          const normalizedDocs: NoteDocument[] = cloudDocs.map((d: any) => ({
+          const normalizedDocs: NoteDocument[] = cloudDocs.map((d) => ({
             id: d.id,
             title: d.title,
             subject: d.subject,
             code:
               d.code ||
-              (d.type === 'PYQ' || d.type === 'PYQs'
+              (d.type === 'PYQ' || (d.type as string) === 'PYQs'
                 ? 'PYQ101'
                 : d.type === 'Lab Manual'
                 ? 'LAB101'
@@ -418,7 +420,7 @@ export default function AdminPage() {
             year: d.year,
             branch: d.branch,
             semester: d.semester,
-            type: (d.type === 'PYQ' || d.type === 'PYQs'
+            type: (d.type === 'PYQ' || (d.type as string) === 'PYQs'
               ? 'PYQ'
               : d.type === 'Lab Manual'
               ? 'Lab Manual'
@@ -443,14 +445,14 @@ export default function AdminPage() {
 
       const newDocs: AdminMaterial[] | null =
         cloudDocs !== null
-          ? cloudDocs.map((d: any) => ({
+          ? cloudDocs.map((d) => ({
               id: d.id,
               fileName: resolveDocumentFilename(d.title || 'document', d.file_url || d.file_path),
               year: d.year,
               branch: d.branch,
               semester: d.semester,
               subject: d.subject,
-              type: (d.type === 'PYQ' || d.type === 'PYQs'
+              type: (d.type === 'PYQ' || (d.type as string) === 'PYQs'
                 ? 'PYQs'
                 : d.type === 'Lab Manual'
                 ? 'Lab Manual'
@@ -463,7 +465,7 @@ export default function AdminPage() {
 
       const newLecs: AdminMaterial[] | null =
         cloudLecs !== null
-          ? cloudLecs.map((l: any) => ({
+          ? cloudLecs.map((l) => ({
               id: l.id,
               fileName: l.title,
               year: l.year || '2nd Year',
@@ -1384,6 +1386,9 @@ export default function AdminPage() {
     }
   };
 
+  const handleTestSupabaseConnectionRef = useRef(handleTestSupabaseConnection);
+  handleTestSupabaseConnectionRef.current = handleTestSupabaseConnection;
+
   // STRICT ON-CLICK DATA LOADER: Fetches ONLY the clicked Admin section's data once (saves DB load!)
   useEffect(() => {
     if (!isLoggedIn) return;
@@ -1418,7 +1423,7 @@ export default function AdminPage() {
       syncAllMaterials();
       syncCoordinators();
       if (!loadedResourcesRef.current.status) {
-        handleTestSupabaseConnection(true);
+        handleTestSupabaseConnectionRef.current(true);
       }
     }
   }, [
@@ -1508,10 +1513,10 @@ export default function AdminPage() {
         });
         showToast('Google Drive connection failed.', 'error');
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setGdriveTestResult({
         success: false,
-        message: err?.message || 'Error communicating with Google Drive Web App'
+        message: err instanceof Error && err.message ? err.message : 'Error communicating with Google Drive Web App'
       });
       showToast('Error testing Google Drive connection.', 'error');
     } finally {
@@ -1559,6 +1564,7 @@ export default function AdminPage() {
 
   // 3. Available subjects dynamically computed based on Year + Branch + Semester
   const availableSubjects = useMemo(() => {
+    void adminSubjectsVersion;
     if (semesterFilter === 'All') return [];
     
     const subjectSet = new Set<string>();
@@ -1567,9 +1573,9 @@ export default function AdminPage() {
     if (yearFilter !== 'All' && branchFilter !== 'All') {
       try {
         const subs = getSubjectsFor(
-          yearFilter as any,
-          branchFilter as any,
-          semesterFilter as any
+          yearFilter as YearOption,
+          branchFilter as BranchOption,
+          semesterFilter as SemesterOption
         );
         if (subs && subs.length > 0) {
           subs.forEach(s => subjectSet.add(s.title));
@@ -1648,7 +1654,7 @@ export default function AdminPage() {
 
       try {
         if (typeFilter === 'Lectures') {
-          let lecRows: any[] | null = null;
+          let lecRows: LectureRecord[] | null = null;
           if (isSupabaseConfigured()) {
             try {
               const directRows = await fetchLecturesFromSupabase(
@@ -1693,7 +1699,7 @@ export default function AdminPage() {
           const resolvedLecs = lecRows ?? [];
           const qStr = searchQuery.trim().toLowerCase();
           const allMatched: AdminMaterial[] = resolvedLecs
-            .filter((l: any) => {
+            .filter((l) => {
               if (!qStr) return true;
               return (
                 String(l.title || '').toLowerCase().includes(qStr) ||
@@ -1701,7 +1707,7 @@ export default function AdminPage() {
                 String(l.faculty || '').toLowerCase().includes(qStr)
               );
             })
-            .map((l: any) => ({
+            .map((l) => ({
               id: l.id,
               fileName: l.title,
               year: l.year || '2nd Year',
@@ -1767,14 +1773,14 @@ export default function AdminPage() {
         if (requestSeq !== recentMaterialsSeqRef.current) return;
 
         if (res.ok && data?.success && Array.isArray(data.documents)) {
-          const mappedDocs: AdminMaterial[] = data.documents.map((d: any) => ({
+          const mappedDocs: AdminMaterial[] = (data.documents as NoteDocument[]).map((d) => ({
             id: d.id,
             fileName: resolveDocumentFilename(d.title || 'document', d.file_url || d.file_path),
             year: d.year,
             branch: d.branch,
             semester: d.semester,
             subject: d.subject,
-            type: (d.type === 'PYQ' || d.type === 'PYQs'
+            type: (d.type === 'PYQ' || (d.type as string) === 'PYQs'
               ? 'PYQs'
               : d.type === 'Lab Manual'
               ? 'Lab Manual'
@@ -1787,8 +1793,8 @@ export default function AdminPage() {
           let mappedLectures: AdminMaterial[] = [];
           if (typeFilter === 'All' && reset && lecRes?.ok && lecData?.success && Array.isArray(lecData.lectures)) {
             const qStr = searchQuery.trim().toLowerCase();
-            const filteredLectures = lecData.lectures
-              .filter((l: any) => {
+            const filteredLectures = (lecData.lectures as LectureRecord[])
+              .filter((l) => {
                 if (!qStr) return true;
                 return (
                   String(l.title || '').toLowerCase().includes(qStr) ||
@@ -1796,7 +1802,7 @@ export default function AdminPage() {
                   String(l.faculty || '').toLowerCase().includes(qStr)
                 );
               })
-              .map((l: any) => ({
+              .map((l) => ({
                 id: l.id,
                 fileName: l.title,
                 year: l.year || '2nd Year',
@@ -1828,8 +1834,8 @@ export default function AdminPage() {
           setHasMoreRecent(false);
           showToast(data?.error || 'Failed to load materials.', 'error');
         }
-      } catch (err: any) {
-        if (err?.name === 'AbortError') return;
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') return;
         if (reset) setRecentMaterials([]);
         setHasMoreRecent(false);
         showToast('Network error while loading materials.', 'error');
@@ -1914,10 +1920,10 @@ export default function AdminPage() {
           try {
             const raw = localStorage.getItem('notehub_custom_lectures');
             if (raw) {
-              const lecs = JSON.parse(raw);
+              const lecs = JSON.parse(raw) as Array<{ id?: string; [key: string]: unknown }>;
               localStorage.setItem(
                 'notehub_custom_lectures',
-                JSON.stringify(lecs.map((l: any) => (l.id === targetId ? { ...l, title: rawNewName } : l)))
+                JSON.stringify(lecs.map((l) => (l.id === targetId ? { ...l, title: rawNewName } : l)))
               );
             }
           } catch {}
@@ -2005,6 +2011,7 @@ export default function AdminPage() {
   }, [subjYear]);
 
   const currentAdminSubjects = useMemo<SubjectMeta[]>(() => {
+    void adminSubjectsVersion;
     if (!subjYear || !subjBranch || !subjSemester) return [];
     return getSubjectsFor(subjYear, subjBranch, subjSemester);
   }, [subjYear, subjBranch, subjSemester, adminSubjectsVersion]);
@@ -2215,6 +2222,7 @@ export default function AdminPage() {
 
   // Available Subjects for Admin Upload (strictly coordinator-added or real custom subjects)
   const uploadSubjects = useMemo<string[]>(() => {
+    void adminSubjectsVersion;
     if (!uploadYear || !uploadBranch || !uploadSemester) return [];
     try {
       const subs = getSubjectsFor(uploadYear, uploadBranch, uploadSemester);
@@ -2598,9 +2606,9 @@ export default function AdminPage() {
       if (uploadFileInputRef.current) {
         uploadFileInputRef.current.value = '';
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
-      showToast(err?.message || 'Error uploading document. Please try again.', 'error');
+      showToast(err instanceof Error && err.message ? err.message : 'Error uploading document. Please try again.', 'error');
     } finally {
       isUploadingMaterialRef.current = false;
       setIsUploadingMaterial(false);
@@ -2691,8 +2699,8 @@ export default function AdminPage() {
             try {
               const raw = localStorage.getItem('notehub_custom_lectures');
               if (raw) {
-                const lecs = JSON.parse(raw);
-                localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecs.filter((l: any) => l.id !== id)));
+                const lecs = JSON.parse(raw) as Array<{ id: string }>;
+                localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecs.filter((l) => l.id !== id)));
               }
             } catch {}
           }
@@ -2847,8 +2855,8 @@ export default function AdminPage() {
             try {
               const raw = localStorage.getItem('notehub_custom_lectures');
               if (raw) {
-                const lecs = JSON.parse(raw);
-                localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecs.filter((l: any) => !deletedIds.has(l.id))));
+                const lecs = JSON.parse(raw) as Array<{ id: string }>;
+                localStorage.setItem('notehub_custom_lectures', JSON.stringify(lecs.filter((l) => !deletedIds.has(l.id))));
               }
             } catch {}
           }
@@ -2945,7 +2953,7 @@ export default function AdminPage() {
           initials
         };
 
-        const putPayload: Record<string, any> = {
+        const putPayload: Record<string, unknown> = {
           id: editingCoord.id,
           name: cleanName,
           branch: coordForm.branch,
@@ -2975,8 +2983,8 @@ export default function AdminPage() {
           } else {
             lastError = data.error || 'Failed to update coordinator on server.';
           }
-        } catch (err: any) {
-          lastError = err?.message || 'Server request failed.';
+        } catch (err: unknown) {
+          lastError = err instanceof Error && err.message ? err.message : 'Server request failed.';
         }
 
         if (!saved) {
@@ -3019,8 +3027,8 @@ export default function AdminPage() {
           } else {
             lastError = data.error || 'Failed to save coordinator on server.';
           }
-        } catch (err: any) {
-          lastError = err?.message || 'Server request failed.';
+        } catch (err: unknown) {
+          lastError = err instanceof Error && err.message ? err.message : 'Server request failed.';
         }
 
         if (!saved) {
@@ -3031,8 +3039,9 @@ export default function AdminPage() {
           return;
         }
 
-        const { password: _omitNewCoordPass, ...safeNewCoord } = newCoord;
-        const updatedList = [safeNewCoord as CoordinatorItem, ...coordinators];
+        const safeNewCoord: CoordinatorItem = { ...newCoord };
+        delete safeNewCoord.password;
+        const updatedList = [safeNewCoord, ...coordinators];
         setCoordinators(updatedList);
         saveStoredCoordinators(updatedList);
 
@@ -3051,8 +3060,8 @@ export default function AdminPage() {
         password: '',
         status: 'Active'
       });
-    } catch (err: any) {
-      setCoordModalError(err?.message || 'An unexpected error occurred.');
+    } catch (err: unknown) {
+      setCoordModalError(err instanceof Error && err.message ? err.message : 'An unexpected error occurred.');
       showToast('⚠️ Error saving coordinator.', 'error');
     } finally {
       isSavingCoordRef.current = false;
@@ -3130,9 +3139,9 @@ export default function AdminPage() {
           localStorage.setItem('notehub_admin_id', data.adminId);
         }
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsSubmitting(false);
-      setLoginError(err?.message || 'Failed to connect to authentication service.');
+      setLoginError(err instanceof Error && err.message ? err.message : 'Failed to connect to authentication service.');
     }
   };
 
@@ -3235,11 +3244,12 @@ export default function AdminPage() {
   // Support Android hardware back press & browser back navigation to close Admin modals or mobile sidebar
   useEffect(() => {
     if (typeof window === 'undefined' || !isLoggedIn) return;
-    (window as any).__closeNoteBaseModalIfOpen = () => {
+    const nbWin = window as NoteBaseWindow;
+    nbWin.__closeNoteBaseModalIfOpen = () => {
       if (previewMaterial) {
         try {
           if (isAndroidBridgeReady()) {
-            (window as any).NoteBaseAndroid?.closeNativePdf?.();
+            nbWin.NoteBaseAndroid?.closeNativePdf?.();
           }
         } catch {}
         setPreviewMaterial(null);
@@ -3304,7 +3314,7 @@ export default function AdminPage() {
     };
     window.addEventListener('popstate', handlePopState);
     return () => {
-      delete (window as any).__closeNoteBaseModalIfOpen;
+      delete nbWin.__closeNoteBaseModalIfOpen;
       window.removeEventListener('popstate', handlePopState);
     };
   }, [
@@ -3471,9 +3481,9 @@ export default function AdminPage() {
         confirmPassword: '',
       });
       showToast(`🔐 ${data.message || 'Admin credentials updated in cloud database!'}`, 'success');
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Error updating admin credentials:', err);
-      setPasswordChangeError(err?.message || 'Failed to update credentials in database.');
+      setPasswordChangeError(err instanceof Error && err.message ? err.message : 'Failed to update credentials in database.');
     } finally {
       isUpdatingPasswordRef.current = false;
       setIsUpdatingPassword(false);
@@ -3504,9 +3514,11 @@ export default function AdminPage() {
           <div className="text-center space-y-2">
             <NoteBaseLogoToggle className="inline-flex flex-col items-center group px-3 py-1">
               <div className="w-16 h-16 flex items-center justify-center mx-auto transition-transform group-hover:scale-105">
-                <img 
-                  src="/logo.png?v=4" 
-                  alt="NoteBase Logo" 
+                <Image
+                  src="/logo.png?v=4"
+                  alt="NoteBase Logo"
+                  width={64}
+                  height={64}
                   className="w-full h-full object-contain"
                 />
               </div>
@@ -3609,7 +3621,7 @@ export default function AdminPage() {
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <NoteBaseLogoToggle className="flex items-center space-x-2.5 group px-1 py-0.5">
-          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
+          <Image src="/logo.png?v=4" alt="NoteBase Logo" width={32} height={32} className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
           <span className="text-lg font-black text-[#111827] tracking-tight">
             Note<span className="text-[#111827]">Base</span>
           </span>
@@ -3649,10 +3661,12 @@ export default function AdminPage() {
           <div className="flex items-center justify-between px-2">
             <NoteBaseLogoToggle className="flex items-center space-x-3 group px-1 py-0.5">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
-                <img 
-                  src="/logo.png?v=4" 
-                  alt="NoteBase Logo" 
-                  className="w-10 h-10 object-contain" 
+                <Image
+                  src="/logo.png?v=4"
+                  alt="NoteBase Logo"
+                  width={40}
+                  height={40}
+                  className="w-10 h-10 object-contain"
                 />
               </div>
               <span className="text-xl font-black text-[#111827] tracking-tight">
@@ -6606,7 +6620,7 @@ export default function AdminPage() {
            ================================================================= */}
         {activeNav === 'Manage by Branch' && (() => {
           const allManageBranches: BranchOption[] = [...STANDARD_BRANCHES, ...FIRST_YEAR_GROUPS];
-          const isFirstYearGroup = FIRST_YEAR_GROUPS.includes(selectedManageBranch as any);
+          const isFirstYearGroup = (FIRST_YEAR_GROUPS as readonly string[]).includes(selectedManageBranch);
           const relevantYears: YearOption[] = isFirstYearGroup
             ? ['1st Year']
             : ['2nd Year', '3rd Year', '4th Year'];
@@ -6622,7 +6636,7 @@ export default function AdminPage() {
               {/* Branch Selector Grid (0 file table scans) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {allManageBranches.map((br) => {
-                  const brYears: YearOption[] = FIRST_YEAR_GROUPS.includes(br as any)
+                  const brYears: YearOption[] = (FIRST_YEAR_GROUPS as readonly string[]).includes(br)
                     ? ['1st Year']
                     : ['2nd Year', '3rd Year', '4th Year'];
                   const brEntries = brYears.flatMap((yr) =>
@@ -7210,7 +7224,7 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                           setTalkTargetYear(nextYear);
                           const nextBranches =
                             nextYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
-                          if (!nextBranches.includes(talkTargetBranch as any)) {
+                          if (!(nextBranches as readonly string[]).includes(talkTargetBranch)) {
                             setTalkTargetBranch(nextBranches[0] as BranchOption);
                           }
                         }}
@@ -8386,8 +8400,8 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                   setIsDeletingConfirm(true);
                   try {
                     await deleteConfirm.onConfirm();
-                  } catch (err: any) {
-                    showToast(err?.message || 'Action failed. Please check your connection and try again.', 'error');
+                  } catch (err: unknown) {
+                    showToast(err instanceof Error && err.message ? err.message : 'Action failed. Please check your connection and try again.', 'error');
                   } finally {
                     setIsDeletingConfirm(false);
                     setDeleteConfirm(null);

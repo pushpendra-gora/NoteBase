@@ -5,16 +5,9 @@
  * NOTE: Files are stored ONLY in Google Drive; Supabase stores only table metadata & public URLs.
  */
 
-import { MAX_UPLOAD_BYTES, validateUploadFileClient } from './fileValidation';
+import { validateUploadFileClient } from './fileValidation';
 
-export const MAX_PDF_UPLOAD_BYTES = MAX_UPLOAD_BYTES; // 500 MB
 const RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB (32 * 256 KB, required multiple of 256 KB)
-
-export interface GoogleDriveConfig {
-  webhookUrl: string;
-  folderId: string;
-  enabled: boolean;
-}
 
 export type UploadProgressStage =
   | 'validating'
@@ -186,30 +179,6 @@ function doGet(e) {
 }
 `;
 
-export function getGoogleDriveConfig(): GoogleDriveConfig {
-  if (typeof window === 'undefined') {
-    return {
-      webhookUrl:
-        process.env.GOOGLE_DRIVE_WEBHOOK_URL ||
-        process.env.GDRIVE_WEBHOOK_URL ||
-        '',
-      folderId:
-        process.env.GOOGLE_DRIVE_FOLDER_ID ||
-        '',
-      enabled: true,
-    };
-  }
-  return {
-    webhookUrl: '',
-    folderId: '',
-    enabled: true,
-  };
-}
-
-export function saveGoogleDriveConfig(_config: Partial<GoogleDriveConfig>) {
-  // No-op in browser: Drive credentials live strictly on the server
-}
-
 export function isGoogleDriveConfigured(): boolean {
   if (typeof window === 'undefined') {
     return Boolean(
@@ -292,6 +261,7 @@ export async function uploadPdfToGoogleDrive(
   driveUsedId?: string | null;
   driveUsedName?: string;
   rollbackToken?: string;
+  docProofToken?: string;
   error?: string;
 }> {
   lastGoogleDriveError = '';
@@ -404,9 +374,9 @@ export async function uploadPdfToGoogleDrive(
         }
 
         if (status === 200 || status === 201) {
-          let parsed: any = null;
+          let parsed: { id?: string } | null = null;
           try {
-            parsed = JSON.parse(responseText);
+            parsed = JSON.parse(responseText) as { id?: string };
           } catch {}
           uploadedDriveFileId = String(parsed?.id || '');
           break;
@@ -434,7 +404,18 @@ export async function uploadPdfToGoogleDrive(
 
       // Step 3: Finalize file permissions (Anyone with link -> View) via Apps Script (with 1 automatic retry on transient errors)
       let finRes: Response | null = null;
-      let finData: any = {};
+      let finData: {
+        success?: boolean;
+        retryable?: boolean;
+        error?: string;
+        fileUrl?: string;
+        downloadUrl?: string;
+        fileId?: string;
+        driveUsedId?: string | null;
+        driveUsedName?: string;
+        rollbackToken?: string;
+        docProofToken?: string;
+      } = {};
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           finRes = await fetch('/api/upload-drive', {
@@ -447,7 +428,7 @@ export async function uploadPdfToGoogleDrive(
               uploadInitToken: initData.uploadInitToken || undefined,
             }),
           });
-          finData = await finRes.json().catch(() => ({}));
+          finData = (await finRes.json().catch(() => ({}))) as typeof finData;
           if (finRes.ok && finData?.success) {
             break;
           }
@@ -457,13 +438,18 @@ export async function uploadPdfToGoogleDrive(
             continue;
           }
           break;
-        } catch (finNetErr: any) {
+        } catch (finNetErr: unknown) {
           if (attempt === 0) {
             await new Promise((r) => setTimeout(r, 1500));
             continue;
           }
           finRes = null;
-          finData = { error: finNetErr?.message || 'Network error while finalizing Google Drive permissions.' };
+          finData = {
+            error:
+              finNetErr instanceof Error && finNetErr.message
+                ? finNetErr.message
+                : 'Network error while finalizing Google Drive permissions.',
+          };
         }
       }
 
@@ -486,6 +472,7 @@ export async function uploadPdfToGoogleDrive(
         driveUsedId: finData.driveUsedId || initData.driveUsedId || null,
         driveUsedName: finData.driveUsedName || initData.driveUsedName || 'Active Drive',
         rollbackToken: finData.rollbackToken,
+        docProofToken: finData.docProofToken,
       };
     }
 
@@ -496,8 +483,8 @@ export async function uploadPdfToGoogleDrive(
     }
 
     throw new Error(initData?.error || `Failed to initialize Google Drive upload (Status ${initRes.status}).`);
-  } catch (error: any) {
-    const msg = error?.message || 'Failed to upload to Google Drive';
+  } catch (error: unknown) {
+    const msg = error instanceof Error && error.message ? error.message : 'Failed to upload to Google Drive';
     lastGoogleDriveError = msg;
     console.error('Google Drive Upload Error:', msg);
     return {
@@ -529,6 +516,7 @@ export async function uploadUnifiedPdf(
   filePath: string;
   storageType: 'gdrive';
   rollbackToken?: string;
+  docProofToken?: string;
   error?: string;
 } | null> {
   try {
@@ -545,12 +533,14 @@ export async function uploadUnifiedPdf(
         filePath: `gdrive://${gdriveResult.fileId}`,
         storageType: 'gdrive',
         rollbackToken: gdriveResult.rollbackToken,
+        docProofToken: gdriveResult.docProofToken,
       };
     }
     lastGoogleDriveError = gdriveResult.error || 'Failed to upload to Google Drive';
     console.error('Google Drive upload error:', lastGoogleDriveError);
-  } catch (gdriveErr: any) {
-    lastGoogleDriveError = gdriveErr?.message || 'Google Drive upload exception';
+  } catch (gdriveErr: unknown) {
+    lastGoogleDriveError =
+      gdriveErr instanceof Error && gdriveErr.message ? gdriveErr.message : 'Google Drive upload exception';
     console.error('Google Drive upload exception:', lastGoogleDriveError);
   }
 
@@ -572,15 +562,6 @@ export async function rollbackOrphanDriveUpload(
   } catch {
     // Best-effort cleanup
   }
-}
-
-export async function deletePdfFromGoogleDrive(_fileUrlOrPath?: string): Promise<{
-  deleted: boolean;
-  needsScriptUpdate?: boolean;
-  error?: string;
-}> {
-  // Handled strictly server-side via DELETE /api/documents or DELETE /api/upload-drive
-  return { deleted: false, error: 'Direct browser Drive deletion disabled for security.' };
 }
 
 export async function deleteDocumentEverywhere(params: {
@@ -626,12 +607,12 @@ export async function deleteDocumentEverywhere(params: {
       driveAttempted: false,
       error: data?.error || `Server delete failed (${res.status})`,
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     return {
       success: false,
       driveDeleted: false,
       driveAttempted: false,
-      error: err?.message || 'Network error while deleting document.',
+      error: err instanceof Error && err.message ? err.message : 'Network error while deleting document.',
     };
   }
 }

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import Image from 'next/image';
 import { useRouter } from 'next/navigation';
 import { 
   Home, 
@@ -93,6 +94,7 @@ import { extractPdfPageCount, formatFileSize } from '../../../lib/pdfMetadata';
 import { addNoteBaseLogoWatermark } from '../../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl } from '../../../lib/urlSafety';
 import {
+  NoteBaseWindow,
   getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
   getDesktopCachedDocIds,
@@ -423,7 +425,7 @@ function DashboardContent() {
         setIsLoadingIssues(false);
       }
     }
-  }, []);
+  }, [performCoordinatorLogout]);
 
   const handleSubmitIssue = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -517,7 +519,7 @@ function DashboardContent() {
         setIsLoadingAdminMessages(false);
       }
     }
-  }, []);
+  }, [performCoordinatorLogout]);
 
   const autoMarkAdminMessagesSeen = useCallback(async (idsToMark: string[]) => {
     const freshIds = idsToMark.filter((id) => id && !autoMarkingSeenRef.current.has(id));
@@ -558,7 +560,7 @@ function DashboardContent() {
     } finally {
       setIsSyncingSeenStatus(false);
     }
-  }, []);
+  }, [performCoordinatorLogout]);
 
   const handleSendReplyToAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -703,7 +705,7 @@ function DashboardContent() {
       const fileCat = detectPreviewFileCategory(file.name, file.file_url, file.file_path);
       const nativeBridge =
         typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
-          ? (window as any).NoteBaseAndroid
+          ? (window as NoteBaseWindow).NoteBaseAndroid || null
           : null;
       const usesNativePdfCache = Boolean(
         nativeBridge && fileCat === 'pdf' && typeof nativeBridge.openNativePdf === 'function'
@@ -759,7 +761,7 @@ function DashboardContent() {
           const idbSet = new Set(idbIds);
           const bridge =
             typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
-              ? (window as any).NoteBaseAndroid
+              ? (window as NoteBaseWindow).NoteBaseAndroid || null
               : null;
           setCachedPdfIds((prev) => {
             const next = new Set(prev);
@@ -847,11 +849,13 @@ function DashboardContent() {
 
   // Current list of subjects for activeSubjectSemester
   const currentSemesterSubjects = useMemo<SubjectMeta[]>(() => {
+    void subjectsVersion;
     return getSubjectsFor(yearParam, branchParam, activeSubjectSemester);
   }, [yearParam, branchParam, activeSubjectSemester, subjectsVersion]);
 
   // Dynamic available subjects (or Labs for Lab Manual uploads) for the selected semester
   const availableSubjects = useMemo(() => {
+    void subjectsVersion;
     if (!uploadSemester) return [];
     const subjs = getSubjectsFor(yearParam, branchParam, uploadSemester as SemesterOption);
     return subjs
@@ -1067,7 +1071,7 @@ function DashboardContent() {
   }, [authChecked, verifiedSession, yearParam, branchParam, performCoordinatorLogout]);
 
   // 2. Sync subjects when Upload, Lectures, or Add Subject tab is active or refreshed
-  const syncCoordinatorSubjects = useCallback(async (force = false, _silent = false) => {
+  const syncCoordinatorSubjects = useCallback(async (force = false) => {
     if (!authChecked || !verifiedSession) return;
     if (!force && loadedSectionsRef.current.subjects) return;
     if (inFlightSectionsRef.current.has('subjects')) return;
@@ -1154,8 +1158,8 @@ function DashboardContent() {
           if (res.ok) {
             const data = await res.json();
             if (data?.success && Array.isArray(data.documents)) {
-              supaDocs = data.documents.filter(
-                (d: any) => d.semester === sem1 || d.semester === sem2
+              supaDocs = (data.documents as NoteDocument[]).filter(
+                (d) => d.semester === sem1 || d.semester === sem2
               );
             }
           }
@@ -1179,7 +1183,7 @@ function DashboardContent() {
                   (d.type === 'PYQ' ? 'PYQ' : d.type === 'Lab Manual' ? 'Lab Manual' : 'Notes') === docType
                 )
             );
-            const normalizedSupa: NoteDocument[] = supaDocs.map((d: any) => ({
+            const normalizedSupa: NoteDocument[] = supaDocs.map((d) => ({
               id: d.id,
               title: d.title,
               subject: d.subject,
@@ -1204,7 +1208,7 @@ function DashboardContent() {
           } catch {}
         }
 
-        const mappedFiles: CoordinatorFile[] = supaDocs.map((d: any) => ({
+        const mappedFiles: CoordinatorFile[] = supaDocs.map((d) => ({
           id: d.id,
           name: d.title,
           subject: d.subject,
@@ -1226,7 +1230,7 @@ function DashboardContent() {
         try {
           const bridge = isAndroidStudentApp()
             ? isAndroidBridgeReady()
-              ? (window as any).NoteBaseAndroid
+              ? (window as NoteBaseWindow).NoteBaseAndroid || null
               : await waitForAndroidBridgeReady(1500)
             : null;
           for (const delId of deletedIdsForType) {
@@ -1255,7 +1259,7 @@ function DashboardContent() {
             }
             for (const f of mappedFiles) {
               const onDisk = hasDiskChecker
-                ? Boolean(bridge.isPdfCachedOnDisk(f.id))
+                ? Boolean(bridge?.isPdfCachedOnDisk?.(f.id))
                 : canCheckDesktop
                 ? desktopSet.has(f.id)
                 : false;
@@ -1324,7 +1328,7 @@ function DashboardContent() {
     if (typeof window === 'undefined') return;
     try {
       const raw = localStorage.getItem('notehub_custom_lectures');
-      const existing: any[] = raw ? JSON.parse(raw) : [];
+      const existing: Array<LectureItem & { year?: string; branch?: string }> = raw ? JSON.parse(raw) : [];
       const otherBranch = Array.isArray(existing)
         ? existing.filter((item) => !(item.year === yearParam && isBranchMatch(item.branch || '', branchParam)))
         : [];
@@ -1372,7 +1376,7 @@ function DashboardContent() {
         if (typeof window !== 'undefined') {
           try {
             const raw = localStorage.getItem('notehub_custom_lectures');
-            const existing: any[] = raw ? JSON.parse(raw) : [];
+            const existing: Array<LectureItem & { year?: string; branch?: string }> = raw ? JSON.parse(raw) : [];
             const otherBranch = existing.filter(
               (item) => !(item.year === yearParam && isBranchMatch(item.branch || '', branchParam))
             );
@@ -1382,7 +1386,7 @@ function DashboardContent() {
       } else if (!loadedSectionsRef.current.lectures && typeof window !== 'undefined') {
         try {
           const raw = localStorage.getItem('notehub_custom_lectures');
-          const parsed: any[] = raw ? JSON.parse(raw) : [];
+          const parsed: Array<LectureItem & { year?: string; branch?: string }> = raw ? JSON.parse(raw) : [];
           if (Array.isArray(parsed)) {
             const cachedLecs: LectureItem[] = parsed
               .filter((item) => item && item.year === yearParam && isBranchMatch(item.branch || '', branchParam))
@@ -1403,7 +1407,7 @@ function DashboardContent() {
       if (!loadedSectionsRef.current.lectures && typeof window !== 'undefined') {
         try {
           const raw = localStorage.getItem('notehub_custom_lectures');
-          const parsed: any[] = raw ? JSON.parse(raw) : [];
+          const parsed: Array<LectureItem & { year?: string; branch?: string }> = raw ? JSON.parse(raw) : [];
           if (Array.isArray(parsed)) {
             const cachedLecs: LectureItem[] = parsed
               .filter((item) => item && item.year === yearParam && isBranchMatch(item.branch || '', branchParam))
@@ -1433,7 +1437,7 @@ function DashboardContent() {
       if (activeNav === 'Dashboard') {
         syncDashboardCounts(force, silent && loadedSectionsRef.current.counts);
       } else if (activeNav === 'Upload') {
-        syncCoordinatorSubjects(force, silent && loadedSectionsRef.current.subjects);
+        syncCoordinatorSubjects(force);
         syncUploadStatus();
       } else if (activeNav === 'Notes') {
         syncDocumentsByType('Notes', force, silent && loadedSectionsRef.current.notes);
@@ -1443,9 +1447,9 @@ function DashboardContent() {
         syncDocumentsByType('Lab Manual', force, silent && loadedSectionsRef.current.labManuals);
       } else if (activeNav === 'Lectures') {
         syncCoordinatorLectures(force, silent && loadedSectionsRef.current.lectures);
-        syncCoordinatorSubjects(force, silent && loadedSectionsRef.current.subjects);
+        syncCoordinatorSubjects(force);
       } else if (activeNav === 'Add Subject') {
-        syncCoordinatorSubjects(force, silent && loadedSectionsRef.current.subjects);
+        syncCoordinatorSubjects(force);
       } else if (activeNav === 'Issues') {
         fetchMyIssues(force, silent && loadedSectionsRef.current.issues);
       } else if (activeNav === 'Talking Admin') {
@@ -1537,7 +1541,7 @@ function DashboardContent() {
       branchParam,
       (scope: CombinationSyncScope) => {
         if (scope === 'subjects' || scope === 'all') {
-          syncCoordinatorSubjects(true, true);
+          syncCoordinatorSubjects(true);
         }
         if (scope === 'documents' || scope === 'all') {
           syncDashboardCounts(true, true);
@@ -1812,6 +1816,7 @@ function DashboardContent() {
     let uploadedFileUrl: string | undefined = undefined;
     let uploadedFilePath: string | undefined = undefined;
     let uploadedRollbackToken: string | undefined = undefined;
+    let uploadedDocProofToken: string | undefined = undefined;
 
     try {
       let fileToUpload = selectedFileObj;
@@ -1856,6 +1861,7 @@ function DashboardContent() {
           uploadedFileUrl = uploadResult.publicUrl;
           uploadedFilePath = uploadResult.filePath;
           uploadedRollbackToken = uploadResult.rollbackToken;
+          uploadedDocProofToken = uploadResult.docProofToken;
           showToast('✅ Saved to Google Drive! Public link saved to database.');
         } else {
           isUploadingRef.current = false;
@@ -1917,7 +1923,9 @@ function DashboardContent() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...noteDoc,
-            ...(uploadedRollbackToken ? { driveProofToken: uploadedRollbackToken } : {}),
+            ...((uploadedDocProofToken || uploadedRollbackToken)
+              ? { driveProofToken: uploadedDocProofToken || uploadedRollbackToken }
+              : {}),
           }),
         });
         const docData = await docRes.json();
@@ -1985,12 +1993,12 @@ function DashboardContent() {
       setActiveNav(
         finalType === 'PYQ' ? 'PYQs' : finalType === 'Lab Manual' ? 'Lab Manual' : 'Notes'
       );
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Upload error:', err);
       isUploadingRef.current = false;
       setIsUploading(false);
       setUploadProgress(null);
-      showToast(`⚠️ ${err?.message || 'Error uploading document.'}`);
+      showToast(`⚠️ ${err instanceof Error && err.message ? err.message : 'Error uploading document.'}`);
     }
   };
 
@@ -2036,7 +2044,7 @@ function DashboardContent() {
         unmarkDocCachedOffline(id);
         void removeOfflineFileBlob(id).catch(() => {});
         try {
-          const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
+          const bridge = isAndroidStudentApp() && isAndroidBridgeReady() ? (window as NoteBaseWindow).NoteBaseAndroid || null : null;
           bridge?.removeCachedPdf?.(id);
         } catch {}
         setCachedPdfIds((prev) => {
@@ -2225,7 +2233,7 @@ function DashboardContent() {
       if (localCached) {
         const bridge =
           typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
-            ? (window as any).NoteBaseAndroid
+            ? (window as NoteBaseWindow).NoteBaseAndroid || null
             : null;
         if (isAndroidStudentApp()) {
           if (bridge?.saveBase64ToDownloads && localCached.blob.size <= 15 * 1024 * 1024) {
@@ -2245,7 +2253,7 @@ function DashboardContent() {
               showToast(`📥 Saved "${filename}" from cache!`);
               return;
             }
-            if ((bridge as any).needsStoragePermission?.()) {
+            if (bridge.needsStoragePermission?.()) {
               return;
             }
           }
@@ -2305,7 +2313,7 @@ function DashboardContent() {
       }
 
       const bridge =
-        typeof window !== 'undefined' && isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null;
+        typeof window !== 'undefined' && isAndroidBridgeReady() ? (window as NoteBaseWindow).NoteBaseAndroid || null : null;
       if (bridge?.downloadPdf) {
         try {
           bridge.downloadPdf(file.id, verifiedDownloadUrl, filename);
@@ -2554,11 +2562,12 @@ function DashboardContent() {
   // Allow Android hardware back press to dismiss open modals or mobile drawer gracefully
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    (window as any).__closeNoteBaseModalIfOpen = () => {
+    const nbWin = window as NoteBaseWindow;
+    nbWin.__closeNoteBaseModalIfOpen = () => {
       if (previewFile) {
         try {
           if (isAndroidBridgeReady()) {
-            (window as any).NoteBaseAndroid?.closeNativePdf?.();
+            nbWin.NoteBaseAndroid?.closeNativePdf?.();
           }
         } catch {}
         setPreviewFile(null);
@@ -2599,7 +2608,7 @@ function DashboardContent() {
       return false;
     };
     return () => {
-      delete (window as any).__closeNoteBaseModalIfOpen;
+      delete nbWin.__closeNoteBaseModalIfOpen;
     };
   }, [
     previewFile,
@@ -2628,7 +2637,7 @@ function DashboardContent() {
       {/* MOBILE COMPACT TOP BAR (Minimized Sidebar Header on Mobile) */}
       <div className="md:hidden bg-white border-b border-slate-100 px-4 pt-[max(env(safe-area-inset-top),0.75rem)] pb-3 flex items-center justify-between shrink-0 z-30 shadow-xs">
         <NoteBaseLogoToggle className="flex items-center space-x-2.5 group px-1 py-0.5">
-          <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
+          <Image src="/logo.png?v=4" alt="NoteBase Logo" width={32} height={32} className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
           <span className="text-lg font-extrabold tracking-tight text-[#111827]">
             Note<span className="text-[#111827]">Base</span>
           </span>
@@ -2666,9 +2675,11 @@ function DashboardContent() {
           <div className="flex items-center justify-between">
             <NoteBaseLogoToggle className="flex items-center space-x-3 group px-1 py-0.5">
               <div className="w-10 h-10 flex items-center justify-center transition-transform group-hover:scale-105">
-                <img 
-                  src="/logo.png?v=4" 
-                  alt="NoteBase Logo" 
+                <Image
+                  src="/logo.png?v=4"
+                  alt="NoteBase Logo"
+                  width={40}
+                  height={40}
                   className="w-10 h-10 object-contain"
                 />
               </div>
@@ -4989,8 +5000,8 @@ function DashboardContent() {
                   setIsDeletingConfirm(true);
                   try {
                     await deleteConfirm.onConfirm();
-                  } catch (err: any) {
-                    showToast(`⚠️ ${err?.message || 'Action failed. Please try again.'}`);
+                  } catch (err: unknown) {
+                    showToast(`⚠️ ${err instanceof Error && err.message ? err.message : 'Action failed. Please try again.'}`);
                   } finally {
                     setIsDeletingConfirm(false);
                     setDeleteConfirm(null);

@@ -6,9 +6,10 @@ export const dynamic = 'force-dynamic';
 
 const MAX_VISIBLE_LOGS = 10;
 
-function isMissingLogsTableError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
+function isMissingLogsTableError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
@@ -77,7 +78,7 @@ export async function GET(req: NextRequest) {
       logs: (data || []).slice(0, MAX_VISIBLE_LOGS),
       totalInDatabase: typeof count === 'number' ? count : (data || []).length,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinator-logs GET error:', err);
     return NextResponse.json(
       { success: false, error: 'Error fetching coordinator login logs.' },
@@ -146,7 +147,7 @@ export async function DELETE(req: NextRequest) {
       success: true,
       deletedCount: typeof count === 'number' ? count : 0,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinator-logs DELETE error:', err);
     return NextResponse.json(
       { success: false, error: 'Error deleting coordinator login logs.' },

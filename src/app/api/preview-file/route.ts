@@ -6,6 +6,7 @@ import {
   recordPersistentFailedAttempt,
 } from '@/lib/serverAuth';
 import { extractGoogleDriveFileId } from '@/lib/serverDrive';
+import { detectPreviewFileCategory, getFileExtension } from '@/lib/fileValidation';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -15,20 +16,30 @@ const MAX_REDIRECTS = 6;
 const RELAY_RATE_WINDOW_MS = 5 * 60 * 1000;
 const RELAY_MAX_REQUESTS = 80;
 
+function getConfiguredSupabaseHost(): string | null {
+  try {
+    const raw = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+    if (!raw) return null;
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedUpstreamUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
     const h = parsed.hostname.toLowerCase();
+    const configuredSupabaseHost = getConfiguredSupabaseHost();
     return (
       h === 'drive.google.com' ||
       h === 'drive.usercontent.google.com' ||
       h === 'docs.google.com' ||
       h === 'docs.googleusercontent.com' ||
       /^lh\d+\.googleusercontent\.com$/.test(h) ||
-      (h.startsWith('doc-') && h.endsWith('.googleusercontent.com')) ||
-      h.endsWith('.supabase.co') ||
-      h.endsWith('.supabase.in')
+      /^doc-[a-z0-9-]+\.googleusercontent\.com$/.test(h) ||
+      Boolean(configuredSupabaseHost && h === configuredSupabaseHost)
     );
   } catch {
     return false;
@@ -92,7 +103,7 @@ export async function GET(req: NextRequest) {
 
     const { searchParams } = new URL(req.url);
     const docId = (searchParams.get('docId') || '').trim();
-    const expectedCategory = (searchParams.get('expected') || '').trim().toLowerCase();
+    const queryExpected = (searchParams.get('expected') || '').trim().toLowerCase();
 
     if (!docId || !/^[a-zA-Z0-9._-]{1,120}$/.test(docId)) {
       return NextResponse.json({ success: false, error: 'Valid docId is required.' }, { status: 400 });
@@ -104,6 +115,7 @@ export async function GET(req: NextRequest) {
 
     let sourceUrl = '';
     let docTitle = '';
+    let docPath = '';
     for (const table of ['notes', 'pyqs', 'lab_manuals'] as const) {
       const { data, error } = await client
         .from(table)
@@ -113,6 +125,7 @@ export async function GET(req: NextRequest) {
         .maybeSingle();
       if (!error && data) {
         sourceUrl = String(data.file_url || data.file_path || '').trim();
+        docPath = String(data.file_path || '').trim();
         docTitle = String(data.title || '').trim();
         break;
       }
@@ -121,6 +134,15 @@ export async function GET(req: NextRequest) {
     if (!sourceUrl) {
       return NextResponse.json({ success: false, error: 'Document not found.' }, { status: 404 });
     }
+
+    const dbCategory = detectPreviewFileCategory(docTitle, sourceUrl, docPath);
+    const dbExt = getFileExtension(docTitle) || getFileExtension(sourceUrl) || getFileExtension(docPath);
+    const expectedCategory =
+      dbCategory === 'excel' && dbExt === 'csv'
+        ? 'csv'
+        : dbExt || queryExpected === 'pdf'
+        ? dbCategory
+        : queryExpected || dbCategory;
 
     const workspaceExportUrl = (() => {
       try {
@@ -272,14 +294,26 @@ export async function GET(req: NextRequest) {
             ((merged[0] === 0xff && merged[1] === 0xfe) || (merged[0] === 0xfe && merged[1] === 0xff));
           const isCsvRequest =
             expectedCategory === 'csv' ||
-            rawCt === 'text/csv' ||
+            dbExt === 'csv' ||
             docTitle.toLowerCase().endsWith('.csv') ||
             sourceUrl.split(/[?#]/)[0].toLowerCase().endsWith('.csv');
-          // Reject Windows/Linux/macOS executables or raw RAR/7z archives disguised as documents (except UTF-8/16 plain text/CSV)
+          const hasPeHeader = (() => {
+            if (merged.byteLength < 64 || merged[0] !== 0x4d || merged[1] !== 0x5a) return false;
+            const peOffset =
+              merged[60] | (merged[61] << 8) | (merged[62] << 16) | ((merged[63] << 24) >>> 0);
+            return (
+              peOffset >= 0 &&
+              peOffset + 4 <= merged.byteLength &&
+              merged[peOffset] === 0x50 &&
+              merged[peOffset + 1] === 0x45 &&
+              merged[peOffset + 2] === 0x00 &&
+              merged[peOffset + 3] === 0x00
+            );
+          })();
+          // Reject Windows/Linux/macOS executables or raw RAR/7z archives disguised as documents
           const hasExeHeader =
-            (!isUtf16Bom &&
-              expectedCategory !== 'text' &&
-              !isCsvRequest &&
+            hasPeHeader ||
+            ((expectedCategory !== 'text' && !isCsvRequest) &&
               merged.byteLength >= 2 &&
               merged[0] === 0x4d &&
               merged[1] === 0x5a) || // MZ

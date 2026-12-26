@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useRef, useEffect, useMemo } from 'react';
+import Image from 'next/image';
 import { useRouter } from 'next/navigation';
 import { 
   Calendar, 
@@ -318,9 +319,11 @@ export default function NoteBaseHome() {
             <NoteBaseLogoToggle className="flex flex-col items-center group px-2 py-1">
               {/* NoteBase 3D App Icon */}
               <div className="w-20 h-20 sm:w-24 sm:h-24 lg:w-20 lg:h-20 flex items-center justify-center mb-2 transition-transform group-hover:scale-105 duration-200">
-                <img 
-                  src="/logo.png?v=4" 
-                  alt="NoteBase Logo" 
+                <Image
+                  src="/logo.png?v=4"
+                  alt="NoteBase Logo"
+                  width={96}
+                  height={96}
                   className="w-full h-full object-contain"
                 />
               </div>

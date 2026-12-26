@@ -91,7 +91,7 @@ function extractBalancedJsonObject(source: string, startBraceIdx: number): strin
   return null;
 }
 
-function parseYtInitialDataFromHtml(html: string): any | null {
+function parseYtInitialDataFromHtml(html: string): Record<string, unknown> | null {
   const markers = ['var ytInitialData = ', 'window["ytInitialData"] = ', 'ytInitialData = '];
   for (const marker of markers) {
     const idx = html.indexOf(marker);
@@ -101,7 +101,10 @@ function parseYtInitialDataFromHtml(html: string): any | null {
     const jsonSlice = extractBalancedJsonObject(html, braceIdx);
     if (!jsonSlice) continue;
     try {
-      return JSON.parse(jsonSlice);
+      const parsed: unknown = JSON.parse(jsonSlice);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
     } catch {
       // Try next marker
     }
@@ -109,17 +112,20 @@ function parseYtInitialDataFromHtml(html: string): any | null {
   return null;
 }
 
-function readYtText(obj: any): string {
+function readYtText(obj: unknown): string {
   if (!obj) return '';
   if (typeof obj === 'string') return obj;
-  if (typeof obj.simpleText === 'string') return obj.simpleText;
-  if (Array.isArray(obj.runs)) {
-    return obj.runs.map((r: any) => String(r?.text || '')).join('');
+  if (typeof obj === 'object') {
+    const rec = obj as { simpleText?: unknown; runs?: unknown };
+    if (typeof rec.simpleText === 'string') return rec.simpleText;
+    if (Array.isArray(rec.runs)) {
+      return rec.runs.map((r) => String((r as { text?: unknown } | null)?.text || '')).join('');
+    }
   }
   return '';
 }
 
-function findNestedByKey(node: any, targetKey: string, results: any[] = [], depth = 0): any[] {
+function findNestedByKey(node: unknown, targetKey: string, results: unknown[] = [], depth = 0): unknown[] {
   if (!node || typeof node !== 'object' || depth > 25) return results;
   if (Array.isArray(node)) {
     for (const item of node) {
@@ -127,10 +133,11 @@ function findNestedByKey(node: any, targetKey: string, results: any[] = [], dept
     }
     return results;
   }
-  if (Object.prototype.hasOwnProperty.call(node, targetKey)) {
-    results.push(node[targetKey]);
+  const rec = node as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(rec, targetKey)) {
+    results.push(rec[targetKey]);
   }
-  for (const val of Object.values(node)) {
+  for (const val of Object.values(rec)) {
     if (val && typeof val === 'object') {
       findNestedByKey(val, targetKey, results, depth + 1);
     }
@@ -139,14 +146,30 @@ function findNestedByKey(node: any, targetKey: string, results: any[] = [], dept
 }
 
 function collectVideosFromRendererList(
-  items: any[],
+  items: unknown[],
   seenIds: Set<string>,
   out: YouTubePlaylistVideo[]
 ): string | null {
   let continuationToken: string | null = null;
 
-  for (const item of items) {
-    if (!item || typeof item !== 'object') continue;
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as {
+      playlistVideoRenderer?: {
+        videoId?: unknown;
+        title?: unknown;
+        index?: unknown;
+        lengthText?: unknown;
+        shortBylineText?: unknown;
+      };
+      continuationItemRenderer?: {
+        continuationEndpoint?: {
+          continuationCommand?: {
+            token?: unknown;
+          };
+        };
+      };
+    };
     const renderer = item.playlistVideoRenderer;
     if (renderer && typeof renderer.videoId === 'string') {
       const vid = renderer.videoId.trim();
@@ -268,13 +291,16 @@ export async function GET(req: NextRequest) {
         const html = await readBoundedText(pageRes);
         const ytData = parseYtInitialDataFromHtml(html);
         if (ytData) {
+          const metadataObj = ytData.metadata as { playlistMetadataRenderer?: { title?: unknown } } | undefined;
+          const headerObj = ytData.header as { playlistHeaderRenderer?: { title?: unknown } } | undefined;
           playlistTitle =
-            String(ytData?.metadata?.playlistMetadataRenderer?.title || '').trim() ||
-            readYtText(ytData?.header?.playlistHeaderRenderer?.title).trim();
+            String(metadataObj?.playlistMetadataRenderer?.title || '').trim() ||
+            readYtText(headerObj?.playlistHeaderRenderer?.title).trim();
 
           const listRenderers = findNestedByKey(ytData, 'playlistVideoListRenderer');
           let nextToken: string | null = null;
-          for (const lr of listRenderers) {
+          for (const rawLr of listRenderers) {
+            const lr = rawLr as { contents?: unknown } | null;
             if (Array.isArray(lr?.contents)) {
               const token = collectVideosFromRendererList(lr.contents, seenIds, videos);
               if (token) nextToken = token;

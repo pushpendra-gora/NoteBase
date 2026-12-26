@@ -71,31 +71,11 @@ export interface DesktopCacheBridgeConfig {
   portal?: string;
 }
 
-export function captureDesktopBridgeFromHash(): DesktopCacheBridgeConfig | null {
+let bridgeInitPromise: Promise<DesktopCacheBridgeConfig | null> | null = null;
+
+function readSavedDesktopBridgeConfig(): DesktopCacheBridgeConfig | null {
   if (typeof window === 'undefined') return null;
   try {
-    const rawHash = window.location.hash || '';
-    if (rawHash.includes('nbDesktopPort=') && rawHash.includes('nbDesktopToken=')) {
-      const hashBody = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
-      const params = new URLSearchParams(hashBody);
-      const port = Number(params.get('nbDesktopPort'));
-      const token = (params.get('nbDesktopToken') || '').trim();
-      const rawPortal = (params.get('nbDesktopPortal') || '').trim().toLowerCase();
-      const portal = rawPortal === 'student' || rawPortal === 'coordinator' || rawPortal === 'admin'
-        ? rawPortal
-        : undefined;
-      if (Number.isInteger(port) && port > 0 && port <= 65535 && token.length >= 16) {
-        const cfg: DesktopCacheBridgeConfig = portal ? { port, token, portal } : { port, token };
-        sessionStorage.setItem(DESKTOP_BRIDGE_STORAGE_KEY, JSON.stringify(cfg));
-        params.delete('nbDesktopPort');
-        params.delete('nbDesktopToken');
-        params.delete('nbDesktopPortal');
-        const nextHash = params.toString();
-        const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ''}`;
-        window.history.replaceState(window.history.state, '', cleanUrl);
-        return cfg;
-      }
-    }
     const saved = sessionStorage.getItem(DESKTOP_BRIDGE_STORAGE_KEY);
     if (!saved) return null;
     const parsed = JSON.parse(saved);
@@ -116,8 +96,97 @@ export function captureDesktopBridgeFromHash(): DesktopCacheBridgeConfig | null 
   return null;
 }
 
+export async function initDesktopBridgeFromHashAsync(): Promise<DesktopCacheBridgeConfig | null> {
+  if (typeof window === 'undefined') return null;
+  const existing = readSavedDesktopBridgeConfig();
+  if (existing) return existing;
+  if (bridgeInitPromise) return bridgeInitPromise;
+
+  const rawHash = window.location.hash || '';
+  if (!rawHash.includes('nbDesktopPort=') || !rawHash.includes('nbDesktopCode=')) {
+    return null;
+  }
+
+  const origin = window.location.origin;
+  const isOfficialHost =
+    origin === 'https://notebase-sigma.vercel.app' ||
+    window.location.hostname === 'localhost' ||
+    window.location.hostname === '127.0.0.1';
+  if (!isOfficialHost) return null;
+
+  let port = 0;
+  let code = '';
+  let portal: string | undefined;
+  try {
+    const hashBody = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+    const params = new URLSearchParams(hashBody);
+    port = Number(params.get('nbDesktopPort'));
+    code = (params.get('nbDesktopCode') || '').trim();
+    const rawPortal = (params.get('nbDesktopPortal') || '').trim().toLowerCase();
+    portal =
+      rawPortal === 'student' || rawPortal === 'coordinator' || rawPortal === 'admin'
+        ? rawPortal
+        : undefined;
+    params.delete('nbDesktopPort');
+    params.delete('nbDesktopCode');
+    params.delete('nbDesktopToken');
+    params.delete('nbDesktopPortal');
+    const nextHash = params.toString();
+    const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ''}`;
+    window.history.replaceState(window.history.state, '', cleanUrl);
+  } catch {
+    return null;
+  }
+
+  if (!Number.isInteger(port) || port <= 0 || port > 65535 || !/^[a-fA-F0-9]{16,128}$/.test(code)) {
+    return null;
+  }
+
+  bridgeInitPromise = (async () => {
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${port}/bridge/exchange?code=${encodeURIComponent(code)}`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (
+        !data ||
+        data.ok !== true ||
+        data.app !== 'NoteBaseDesktop' ||
+        typeof data.token !== 'string' ||
+        data.token.length < 16
+      ) {
+        return null;
+      }
+      const verifiedPortal =
+        typeof data.portal === 'string' &&
+        (data.portal === 'student' || data.portal === 'coordinator' || data.portal === 'admin')
+          ? data.portal
+          : portal;
+      const cfg: DesktopCacheBridgeConfig = verifiedPortal
+        ? { port, token: data.token, portal: verifiedPortal }
+        : { port, token: data.token };
+      sessionStorage.setItem(DESKTOP_BRIDGE_STORAGE_KEY, JSON.stringify(cfg));
+      try {
+        window.dispatchEvent(new Event('notebase-desktop-bridge-ready'));
+      } catch {}
+      return cfg;
+    } catch {
+      return null;
+    } finally {
+      bridgeInitPromise = null;
+    }
+  })();
+
+  return bridgeInitPromise;
+}
+
 export function getDesktopCacheConfig(): DesktopCacheBridgeConfig | null {
-  return captureDesktopBridgeFromHash();
+  return readSavedDesktopBridgeConfig();
 }
 
 export function isDesktopCacheBridgeActive(): boolean {
@@ -129,7 +198,7 @@ export async function fetchViaDesktopCache(
   sourceUrl: string,
   options?: { cacheOnly?: boolean; expectedCategory?: string; signal?: AbortSignal }
 ): Promise<{ blob: Blob; mimeType: string } | null> {
-  const cfg = getDesktopCacheConfig();
+  const cfg = getDesktopCacheConfig() || (await initDesktopBridgeFromHashAsync());
   if (!cfg || !docId) return null;
   try {
     const qs = new URLSearchParams({
@@ -186,26 +255,6 @@ export async function getDesktopCachedDocIds(): Promise<string[]> {
   }
 }
 
-export async function isDocCachedOnDesktopDisk(docId: string): Promise<boolean> {
-  const cfg = getDesktopCacheConfig();
-  if (!cfg || !docId) return false;
-  try {
-    const res = await fetch(
-      `http://127.0.0.1:${cfg.port}/cache/check?docId=${encodeURIComponent(docId)}`,
-      {
-        method: 'GET',
-        headers: { 'X-NoteBase-Token': cfg.token },
-        signal: AbortSignal.timeout(2000),
-      }
-    );
-    if (!res.ok) return false;
-    const data = await res.json().catch(() => null);
-    return Boolean(data?.cached);
-  } catch {
-    return false;
-  }
-}
-
 export async function removeDesktopCachedFile(docId: string): Promise<void> {
   const cfg = getDesktopCacheConfig();
   if (!cfg || !docId) return;
@@ -251,13 +300,53 @@ interface StoredOfflineFileRecord {
   cachedAt: number;
 }
 
+export interface NoteBaseAndroidBridge {
+  requiresBridgeTokenWrapper?: () => boolean;
+  __nbWrapped?: boolean;
+  needsStoragePermission?: () => boolean;
+  isNetworkConnected?: () => boolean;
+  isPdfCachedOnDisk?: (docId: string) => boolean;
+  getCachedPdfMeta?: (docId: string) => string | null;
+  removeCachedPdf?: (docId: string) => void;
+  closeNativePdf?: () => void;
+  openNativePdf?: (docId: string, url: string, left: number, top: number, width: number, height: number) => void;
+  updatePdfBounds?: (left: number, top: number, width: number, height: number) => void;
+  setPdfDarkMode?: (dark: boolean) => void;
+  openYouTubeVideo?: (url: string) => void;
+  saveBase64ToDownloads?: (base64: string, filename: string, mimeType: string) => boolean;
+  downloadPdf?: (docId: string, url: string, filename: string) => void;
+  fetchDirectDriveBase64?: (url: string, requestId: string) => void;
+}
+
+export interface NoteBaseWindow extends Window {
+  NoteBaseAndroid?: NoteBaseAndroidBridge;
+  __closeNoteBaseModalIfOpen?: () => boolean;
+  __closeNoteBasePdfIfOpen?: () => boolean;
+  onNativePinchZoom?: (scaleFactor: number) => void;
+  __directDriveChunks?: Record<string, (b64Chunk: string, idx: number, total: number, mime: string) => void>;
+  __directDriveReady?: Record<string, (b64: string, mime: string) => void>;
+  __directDriveError?: Record<string, () => void>;
+  __onDirectDriveHookInstalled?: boolean;
+  onDirectDriveFileChunk?: (id: string, b64Chunk: string, idx: number, total: number, mime: string) => void;
+  onDirectDriveFileReady?: (id: string, b64: string, mime: string) => void;
+  onDirectDriveFileError?: (id: string) => void;
+  onNativePdfProgress?: (docId: string, pct: number) => void;
+  onNativePdfReady?: (docId: string, fromCache?: boolean, pageCount?: number, fileSizeBytes?: number) => void;
+  onNativePdfFallback?: (docId: string) => void;
+}
+
+function getRawAndroidBridge(): NoteBaseAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  return (window as NoteBaseWindow).NoteBaseAndroid || null;
+}
+
 /**
  * Returns true ONLY when running inside the NoteBase Student Android App WebView
  * (where `window.NoteBaseAndroid` interface is injected). Normal desktop/mobile
  * web browsers return false so local offline file caching stays app-only.
  */
 export function isAndroidStudentApp(): boolean {
-  return typeof window !== 'undefined' && Boolean((window as any).NoteBaseAndroid);
+  return Boolean(getRawAndroidBridge());
 }
 
 /**
@@ -266,8 +355,7 @@ export function isAndroidStudentApp(): boolean {
  * wait briefly until `installBridgeWrapper` sets `__nbWrapped = true`.
  */
 export function isAndroidBridgeReady(): boolean {
-  if (typeof window === 'undefined') return false;
-  const bridge = (window as any).NoteBaseAndroid;
+  const bridge = getRawAndroidBridge();
   if (!bridge) return false;
   if (typeof bridge.requiresBridgeTokenWrapper === 'function') {
     try {
@@ -279,9 +367,9 @@ export function isAndroidBridgeReady(): boolean {
   return true;
 }
 
-export function waitForAndroidBridgeReady(timeoutMs = 1500): Promise<any> {
+export function waitForAndroidBridgeReady(timeoutMs = 1500): Promise<NoteBaseAndroidBridge | null> {
   if (typeof window === 'undefined') return Promise.resolve(null);
-  const current = (window as any).NoteBaseAndroid;
+  const current = getRawAndroidBridge();
   if (!current) return Promise.resolve(null);
   if (isAndroidBridgeReady()) return Promise.resolve(current);
 
@@ -296,7 +384,7 @@ export function waitForAndroidBridgeReady(timeoutMs = 1500): Promise<any> {
       window.removeEventListener('notebase-bridge-ready', onReady);
       if (pollId) clearInterval(pollId);
       if (timeoutId) clearTimeout(timeoutId);
-      resolve(isAndroidBridgeReady() ? (window as any).NoteBaseAndroid : null);
+      resolve(isAndroidBridgeReady() ? getRawAndroidBridge() : null);
     };
 
     const onReady = () => finish();
@@ -366,9 +454,16 @@ async function sanitizeAndNormalizeBlob(
       return null;
     }
 
+    if (currentBlobType === 'image/svg+xml') {
+      return null;
+    }
+    const hasPdfBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+    const startsPdf =
+      asciiHead.startsWith('%PDF-') || (hasPdfBom && asciiHead.slice(3).startsWith('%PDF-'));
     if (
-      asciiHead.includes('%PDF-') &&
+      startsPdf &&
       normalizedExpected !== 'text/plain' &&
+      normalizedExpected !== 'text/csv' &&
       normalizedExpected !== 'text/html' &&
       normalizedExpected !== 'application/xhtml+xml'
     ) {
@@ -391,6 +486,8 @@ async function sanitizeAndNormalizeBlob(
       asciiHead.slice(8, 12) === 'WEBP'
     ) {
       sniffedMime = 'image/webp';
+    } else if (normalizedExpected.startsWith('image/')) {
+      return null;
     } else if (
       bytes.length >= 4 &&
       bytes[0] === 0x50 &&
@@ -765,7 +862,7 @@ export function unmarkDocCachedOffline(docId: string) {
 export function isDeviceOffline(): boolean {
   if (typeof window === 'undefined') return false;
   if (!navigator.onLine) return true;
-  const bridge = (window as any).NoteBaseAndroid;
+  const bridge = getRawAndroidBridge();
   if (bridge && typeof bridge.isNetworkConnected === 'function' && isAndroidBridgeReady()) {
     try {
       if (!bridge.isNetworkConnected()) return true;
@@ -1042,16 +1139,4 @@ export async function saveLocalPdfWorkspace(
     } catch {}
   }
   return diskSaved || idbSaved;
-}
-
-export async function loadLocalPdfAnnotations(docId: string): Promise<PdfInkStroke[]> {
-  const ws = await loadLocalPdfWorkspace(docId);
-  return ws.strokes;
-}
-
-export async function saveLocalPdfAnnotations(
-  docId: string,
-  strokes: PdfInkStroke[]
-): Promise<boolean> {
-  return saveLocalPdfWorkspace(docId, strokes);
 }

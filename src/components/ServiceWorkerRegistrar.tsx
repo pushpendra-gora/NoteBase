@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
-import { captureDesktopBridgeFromHash } from '../lib/offlineCache';
+import { initDesktopBridgeFromHashAsync } from '../lib/offlineCache';
 
 /**
  * Registers the NoteBase Service Worker cleanly so pages and static JS chunks
@@ -9,7 +9,7 @@ import { captureDesktopBridgeFromHash } from '../lib/offlineCache';
  */
 export default function ServiceWorkerRegistrar() {
   useEffect(() => {
-    captureDesktopBridgeFromHash();
+    void initDesktopBridgeFromHashAsync();
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }

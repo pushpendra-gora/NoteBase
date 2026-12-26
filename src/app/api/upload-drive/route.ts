@@ -1,3 +1,4 @@
+import { inflateRawSync } from 'zlib';
 import { NextRequest, NextResponse } from 'next/server';
 import { escapeIlikePattern, fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
@@ -15,7 +16,7 @@ import { isBranchMatch } from '@/lib/coordinatorService';
 import { deleteFileFromGoogleDriveServer, extractGoogleDriveFileId, loadMultiDriveState } from '@/lib/serverDrive';
 import {
   collectOle2DirectoryBytes,
-  extractZipEntryNamesFromSlices,
+  extractZipCentralDirectoryEntries,
   inspectFileSignatureAndContent,
   inspectImageSafetyBytes,
   inspectOle2DirectoryBytes,
@@ -24,6 +25,8 @@ import {
   MAX_HTML_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
   parseOle2HeaderInfo,
+  parseZipEocdMeta,
+  resolveDocumentFilename,
   validateFileMetadataOnly,
 } from '@/lib/fileValidation';
 
@@ -153,6 +156,10 @@ export async function POST(req: NextRequest) {
       }
 
       const cleanMime = metaCheck.canonicalMime || 'application/pdf';
+      const canonicalFileName =
+        metaCheck.extension && !cleanName.toLowerCase().endsWith(`.${metaCheck.extension}`)
+          ? resolveDocumentFilename(cleanName, undefined, cleanMime)
+          : cleanName;
 
       // Ask Apps Script (server-to-server) for short-lived OAuth token + destination folder ID
       const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
@@ -180,9 +187,9 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      let tokenJson: any = null;
+      let tokenJson: { success?: boolean; accessToken?: string; error?: string; needsScriptUpdate?: boolean; folderId?: string | null } | null = null;
       try {
-        tokenJson = JSON.parse(tokenText);
+        tokenJson = JSON.parse(tokenText) as { success?: boolean; accessToken?: string; error?: string; needsScriptUpdate?: boolean; folderId?: string | null };
       } catch {}
 
       if (!tokenJson?.success || !tokenJson?.accessToken) {
@@ -265,7 +272,7 @@ export async function POST(req: NextRequest) {
             Origin: reqOrigin,
           },
           body: JSON.stringify({
-            name: cleanName,
+            name: canonicalFileName,
             mimeType: cleanMime,
             ...(resolvedFolderId ? { parents: [resolvedFolderId] } : {}),
           }),
@@ -459,9 +466,9 @@ export async function POST(req: NextRequest) {
           { status: 502 }
         );
       }
-      let metaTokenJson: any = null;
+      let metaTokenJson: { success?: boolean; accessToken?: string; error?: string } | null = null;
       try {
-        metaTokenJson = JSON.parse(metaTokenText);
+        metaTokenJson = JSON.parse(metaTokenText) as { success?: boolean; accessToken?: string; error?: string };
       } catch {}
 
       if (!metaTokenJson?.success || !metaTokenJson?.accessToken) {
@@ -595,9 +602,13 @@ export async function POST(req: NextRequest) {
           return out;
         };
 
-        const fetchDriveRange = async (start: number, endInclusive: number): Promise<Uint8Array | null> => {
+        const fetchDriveRange = async (
+          start: number,
+          endInclusive: number,
+          maxCap = 262144
+        ): Promise<Uint8Array | null> => {
           if (start < 0 || endInclusive < start) return null;
-          const maxBytes = Math.min(262144, endInclusive - start + 1);
+          const maxBytes = Math.min(maxCap, endInclusive - start + 1);
           const rangeRes = await fetch(
             `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?alt=media`,
             {
@@ -670,7 +681,7 @@ export async function POST(req: NextRequest) {
             }
 
             const ext = sigCheck.extension || '';
-            // Deep OOXML structure verification (.docx / .xlsx / .pptx) from Drive ZIP Central Directory
+            // Deep OOXML structure & [Content_Types].xml verification (.docx / .xlsx / .pptx)
             if (ext === 'docx' || ext === 'xlsx' || ext === 'pptx') {
               let tailBytes: Uint8Array | undefined = undefined;
               if (typeof driveSize === 'number' && driveSize > headBytes.length) {
@@ -678,8 +689,33 @@ export async function POST(req: NextRequest) {
                 const fetchedTail = await fetchDriveRange(tailStart, driveSize - 1);
                 if (fetchedTail) tailBytes = fetchedTail;
               }
-              const entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
-              if (!entries) {
+              const tailOrHead = tailBytes && tailBytes.length > 0 ? tailBytes : headBytes;
+              const eocd = parseZipEocdMeta(tailOrHead);
+              if (!eocd || eocd.cdSize > 2 * 1024 * 1024) {
+                await deleteOrphanDriveFile();
+                return NextResponse.json(
+                  {
+                    success: false,
+                    error: `Corrupted or oversized .${ext.toUpperCase()} ZIP directory rejected.`,
+                  },
+                  { status: 400 }
+                );
+              }
+              let cdBytes: Uint8Array | null = null;
+              if (eocd.cdSize <= eocd.eocdOffsetInTail) {
+                cdBytes = tailOrHead.subarray(eocd.eocdOffsetInTail - eocd.cdSize, eocd.eocdOffsetInTail);
+              } else if (
+                typeof driveSize === 'number' &&
+                eocd.cdOffset + eocd.cdSize <= driveSize
+              ) {
+                cdBytes = await fetchDriveRange(
+                  eocd.cdOffset,
+                  eocd.cdOffset + eocd.cdSize - 1,
+                  2 * 1024 * 1024
+                );
+              }
+              const cdEntries = cdBytes ? extractZipCentralDirectoryEntries(cdBytes, eocd.totalEntries) : null;
+              if (!cdEntries) {
                 await deleteOrphanDriveFile();
                 return NextResponse.json(
                   {
@@ -689,7 +725,69 @@ export async function POST(req: NextRequest) {
                   { status: 400 }
                 );
               }
-              const ooxmlErr = inspectOoxmlEntries(entries, ext);
+
+              let contentTypesXml: string | undefined = undefined;
+              const ctEntry = cdEntries.find(
+                (entry) =>
+                  entry.name.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === '[content_types].xml'
+              );
+              if (ctEntry && ctEntry.compressedSize <= 131072 && ctEntry.uncompressedSize <= 524288) {
+                const lfhEnd = ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize - 1;
+                const ctSlice =
+                  typeof driveSize === 'number' && lfhEnd < driveSize
+                    ? ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize <= headBytes.length
+                      ? headBytes.subarray(
+                          ctEntry.localHeaderOffset,
+                          ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize
+                        )
+                      : await fetchDriveRange(ctEntry.localHeaderOffset, lfhEnd)
+                    : null;
+                if (
+                  ctSlice &&
+                  ctSlice.length >= 30 &&
+                  ctSlice[0] === 0x50 &&
+                  ctSlice[1] === 0x4b &&
+                  ctSlice[2] === 0x03 &&
+                  ctSlice[3] === 0x04
+                ) {
+                  const localFnLen = ctSlice[26] | (ctSlice[27] << 8);
+                  const localExLen = ctSlice[28] | (ctSlice[29] << 8);
+                  const payloadStart = 30 + localFnLen + localExLen;
+                  const payloadEnd = payloadStart + ctEntry.compressedSize;
+                  if (payloadEnd <= ctSlice.length) {
+                    const compressedPayload = ctSlice.subarray(payloadStart, payloadEnd);
+                    try {
+                      const rawXmlBytes =
+                        ctEntry.method === 0
+                          ? compressedPayload
+                          : ctEntry.method === 8
+                          ? inflateRawSync(compressedPayload, { maxOutputLength: 524288 })
+                          : null;
+                      if (rawXmlBytes) {
+                        contentTypesXml = new TextDecoder('utf-8', { fatal: false }).decode(rawXmlBytes);
+                      }
+                    } catch {
+                      contentTypesXml = undefined;
+                    }
+                  }
+                }
+              }
+
+              if (!contentTypesXml) {
+                await deleteOrphanDriveFile();
+                return NextResponse.json(
+                  {
+                    success: false,
+                    error: `Corrupted .${ext.toUpperCase()} rejected: unreadable [Content_Types].xml.`,
+                  },
+                  { status: 400 }
+                );
+              }
+              const ooxmlErr = inspectOoxmlEntries(
+                cdEntries.map((entry) => entry.name),
+                ext,
+                contentTypesXml
+              );
               if (ooxmlErr) {
                 await deleteOrphanDriveFile();
                 return NextResponse.json(
@@ -704,8 +802,28 @@ export async function POST(req: NextRequest) {
 
             // Deep OLE2 directory verification (.doc / .xls / .ppt) following FAT sector chain
             if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
-              const oleInfo = parseOle2HeaderInfo(headBytes);
-              if (oleInfo) {
+              const hasOle2Magic =
+                headBytes.length >= 8 &&
+                headBytes[0] === 0xd0 &&
+                headBytes[1] === 0xcf &&
+                headBytes[2] === 0x11 &&
+                headBytes[3] === 0xe0 &&
+                headBytes[4] === 0xa1 &&
+                headBytes[5] === 0xb1 &&
+                headBytes[6] === 0x1a &&
+                headBytes[7] === 0xe1;
+              if (hasOle2Magic) {
+                const oleInfo = parseOle2HeaderInfo(headBytes);
+                if (!oleInfo) {
+                  await deleteOrphanDriveFile();
+                  return NextResponse.json(
+                    {
+                      success: false,
+                      error: `Corrupted .${ext.toUpperCase()} OLE2 header rejected.`,
+                    },
+                    { status: 400 }
+                  );
+                }
                 const dirSlice = await collectOle2DirectoryBytes(
                   headBytes,
                   fetchDriveRange,
@@ -735,28 +853,66 @@ export async function POST(req: NextRequest) {
               }
             }
 
-            // Deep tail inspection for PDF / Image trailers (> 64 KB)
+            // Deep middle & tail inspection for PDF / Image / HTML / TXT / CSV (> 64 KB)
             if (
-              (ext === 'pdf' || sigCheck.category === 'image') &&
+              (ext === 'pdf' ||
+                sigCheck.category === 'image' ||
+                ext === 'html' ||
+                ext === 'htm' ||
+                ext === 'txt' ||
+                ext === 'csv') &&
               typeof driveSize === 'number' &&
               driveSize > headBytes.length
             ) {
-              const tailStart = Math.max(headBytes.length, driveSize - 65536);
-              const tailBytes = await fetchDriveRange(tailStart, driveSize - 1);
-              if (tailBytes) {
-                const tailErr =
-                  ext === 'pdf'
-                    ? inspectPdfSafetyBytes(tailBytes)
-                    : inspectImageSafetyBytes(headBytes, tailBytes);
-                if (tailErr) {
-                  await deleteOrphanDriveFile();
-                  return NextResponse.json(
-                    {
-                      success: false,
-                      error: tailErr.error || 'Uploaded file failed security inspection and was removed.',
-                    },
-                    { status: 400 }
-                  );
+              if (ext === 'html' || ext === 'htm') {
+                const chunkSize = 262144;
+                for (let offset = headBytes.length; offset < driveSize && offset < MAX_HTML_UPLOAD_BYTES; offset += chunkSize) {
+                  const chunk = await fetchDriveRange(offset, Math.min(driveSize - 1, offset + chunkSize - 1), chunkSize);
+                  if (!chunk || chunk.some((b) => b === 0x00)) {
+                    await deleteOrphanDriveFile();
+                    return NextResponse.json(
+                      {
+                        success: false,
+                        error: 'Uploaded HTML file failed full-stream integrity verification.',
+                      },
+                      { status: 400 }
+                    );
+                  }
+                }
+              } else {
+                const sampleRanges: Array<[number, number]> = [
+                  [Math.max(headBytes.length, driveSize - 65536), driveSize - 1],
+                ];
+                if (driveSize > headBytes.length * 3) {
+                  const midStart = Math.max(headBytes.length, Math.floor(driveSize / 2) - 32768);
+                  sampleRanges.push([midStart, Math.min(driveSize - 1, midStart + 65535)]);
+                }
+                const isUtf16Text =
+                  (ext === 'txt' || ext === 'csv') &&
+                  headBytes.length >= 2 &&
+                  ((headBytes[0] === 0xff && headBytes[1] === 0xfe) ||
+                    (headBytes[0] === 0xfe && headBytes[1] === 0xff));
+                for (const [sStart, sEnd] of sampleRanges) {
+                  const sampleBytes = await fetchDriveRange(sStart, sEnd);
+                  if (!sampleBytes) continue;
+                  const sampleErr =
+                    ext === 'pdf'
+                      ? inspectPdfSafetyBytes(sampleBytes)
+                      : sigCheck.category === 'image'
+                      ? inspectImageSafetyBytes(headBytes, sampleBytes)
+                      : !isUtf16Text && sampleBytes.some((b) => b === 0x00)
+                      ? { valid: false, error: `Invalid .${ext.toUpperCase()} file rejected: binary NUL bytes detected.` }
+                      : null;
+                  if (sampleErr && !sampleErr.valid) {
+                    await deleteOrphanDriveFile();
+                    return NextResponse.json(
+                      {
+                        success: false,
+                        error: sampleErr.error || 'Uploaded file failed security inspection and was removed.',
+                      },
+                      { status: 400 }
+                    );
+                  }
                 }
               }
             }
@@ -827,9 +983,9 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        let finJson: any = null;
+        let finJson: { success?: boolean; error?: string; retryable?: boolean; fileUrl?: string; downloadUrl?: string; fileId?: string; fileName?: string } | null = null;
         try {
-          finJson = JSON.parse(finText);
+          finJson = JSON.parse(finText) as { success?: boolean; error?: string; retryable?: boolean; fileUrl?: string; downloadUrl?: string; fileId?: string; fileName?: string };
         } catch {}
 
         if (!finRes.ok || !finJson || finJson.success !== true) {
@@ -875,6 +1031,14 @@ export async function POST(req: NextRequest) {
                 600
               )
             : undefined;
+        const docProofToken =
+          !adminSession && coordSession
+            ? createSignedSessionToken(
+                'coordinator',
+                { id: `docproof:${coordSession.id}:${cleanFileId}` },
+                600
+              )
+            : undefined;
 
         return NextResponse.json({
           success: true,
@@ -885,6 +1049,7 @@ export async function POST(req: NextRequest) {
           driveUsedId: selectedDrive?.id || null,
           driveUsedName: selectedDrive?.name || 'Active Drive',
           ...(rollbackToken ? { rollbackToken } : {}),
+          ...(docProofToken ? { docProofToken } : {}),
         });
       } catch (finalizeErr) {
         await deleteOrphanDriveFile();
@@ -899,7 +1064,7 @@ export async function POST(req: NextRequest) {
       },
       { status: 400 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('API /upload-drive error:', error);
     return NextResponse.json(
       {
@@ -961,10 +1126,10 @@ export async function DELETE(req: NextRequest) {
             ? `gdrive://${fileId.trim()}`
             : '';
     const client = getSupabaseClient();
-    let preferredWebhook = adminSession ? scriptUrl : undefined;
+    let preferredWebhook: string | null = adminSession && typeof scriptUrl === 'string' ? scriptUrl : null;
     if (adminSession && !preferredWebhook && typeof driveId === 'string' && driveId.trim()) {
       const multiState = await loadMultiDriveState(client, adminSession.id);
-      preferredWebhook = multiState.drives.find((d) => d.id === driveId.trim())?.webhookUrl;
+      preferredWebhook = multiState.drives.find((d) => d.id === driveId.trim())?.webhookUrl ?? null;
     }
 
     if (!adminSession && coordSession) {
@@ -976,6 +1141,7 @@ export async function DELETE(req: NextRequest) {
       const hasValidRollback = Boolean(
         rollbackPayload && targetId && rollbackPayload.id === `rollback:${coordSession.id}:${targetId}`
       );
+      let bypassDbOwnershipWithRollback = false;
       if (hasValidRollback && rollbackPayload?.jti) {
         const freshRollback = await consumeSingleUseTokenPersistent(
           client,
@@ -988,9 +1154,22 @@ export async function DELETE(req: NextRequest) {
             { status: 403 }
           );
         }
+        if (targetId && client) {
+          const escId = escapeIlikePattern(targetId);
+          const [nExist, pExist, lmExist] = await Promise.all([
+            client.from('notes').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
+            client.from('pyqs').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
+            client.from('lab_manuals').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
+          ]);
+          const alreadyCommitted =
+            (nExist.data?.length || 0) > 0 ||
+            (pExist.data?.length || 0) > 0 ||
+            (!lmExist.error && (lmExist.data?.length || 0) > 0);
+          bypassDbOwnershipWithRollback = !alreadyCommitted;
+        }
       }
 
-      if (!hasValidRollback) {
+      if (!bypassDbOwnershipWithRollback) {
         if (!targetId || !client) {
           return NextResponse.json(
             { success: false, error: 'Forbidden. Cannot verify document ownership for Drive deletion.' },
@@ -1051,26 +1230,26 @@ export async function DELETE(req: NextRequest) {
           ...(notesAll.data || []),
           ...(pyqsAll.data || []),
           ...(labManualsAll.error ? [] : labManualsAll.data || []),
-          ...(lecturesAll.data || []).map((l: any) => ({
-            year: l.year,
-            branch: l.branch,
-            file_url: l.link,
-            file_path: null,
+          ...(lecturesAll.data || []).map((l) => ({
+            year: l.year as string | undefined,
+            branch: l.branch as string | undefined,
+            file_url: l.link as string | null | undefined,
+            file_path: null as string | null,
           })),
         ].filter(
-          (r: any) =>
+          (r) =>
             extractGoogleDriveFileId(r.file_url) === targetId ||
             extractGoogleDriveFileId(r.file_path) === targetId
         );
 
         const ownsFile = matchingRows.some(
-          (r: any) =>
+          (r) =>
             r.year === coordSession.year &&
             coordSession.branch &&
             isBranchMatch(r.branch || '', coordSession.branch)
         );
         const sharedElsewhere = matchingRows.some(
-          (r: any) =>
+          (r) =>
             r.year !== coordSession.year ||
             !coordSession.branch ||
             !isBranchMatch(r.branch || '', coordSession.branch)

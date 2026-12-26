@@ -41,7 +41,7 @@ export async function GET(req: NextRequest) {
       error: result.error ? 'Failed to load summary metrics.' : null,
       counts: result.snapshot,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Admin summary GET error:', err);
     return NextResponse.json(
       {
@@ -90,7 +90,7 @@ export async function POST(req: NextRequest) {
       error: result.error ? 'Failed to recompute summary metrics.' : null,
       counts: result.snapshot,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Admin summary POST error:', err);
     return NextResponse.json(
       {

@@ -347,7 +347,7 @@ export async function POST(req: NextRequest) {
     setCoordinatorCookie(response, signedCoordinatorToken);
 
     return response;
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Coordinator Auth Error:', error);
     return NextResponse.json(
       { success: false, error: 'Internal server error.' },
@@ -461,7 +461,7 @@ export async function PATCH(req: NextRequest) {
           .slice(0, 2) || 'CO'
       : data.initials || 'CO';
 
-    const updatePayload: Record<string, any> = {};
+    const updatePayload: Record<string, string> = {};
     if (isNameChanging) {
       updatePayload.name = finalName;
       updatePayload.initials = finalInitials;
@@ -480,7 +480,7 @@ export async function PATCH(req: NextRequest) {
           );
         }
         const sameComboPeers = (sameYearCoords || []).filter(
-          (c: any) => c.id !== session.id && isBranchMatch(c.branch || '', session.branch || '')
+          (c) => c.id !== session.id && isBranchMatch(c.branch || '', session.branch || '')
         );
         for (const peer of sameComboPeers) {
           const storedPeerPass = (peer.password || '').trim();
@@ -565,7 +565,7 @@ export async function PATCH(req: NextRequest) {
     });
     setCoordinatorCookie(response, signedRotatedToken);
     return response;
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Coordinator profile PATCH error:', error);
     return NextResponse.json(
       { success: false, error: 'Internal server error.' },

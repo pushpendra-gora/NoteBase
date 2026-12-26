@@ -1,5 +1,15 @@
 const isDev = process.env.NODE_ENV !== 'production';
 
+const configuredSupabaseOrigin = (() => {
+  try {
+    const raw = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+    if (!raw) return 'https://*.supabase.co https://*.supabase.in';
+    return new URL(raw).origin;
+  } catch {
+    return 'https://*.supabase.co https://*.supabase.in';
+  }
+})();
+
 const CSP_HEADER = [
   "default-src 'self'",
   "base-uri 'self'",
@@ -11,7 +21,7 @@ const CSP_HEADER = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data: https:",
-  "connect-src 'self' blob: http://127.0.0.1:* https://*.supabase.co https://*.supabase.in https://www.googleapis.com https://drive.google.com https://docs.google.com https://drive.usercontent.google.com https://lh3.googleusercontent.com https://*.googleusercontent.com",
+  `connect-src 'self' blob: http://127.0.0.1:* ${configuredSupabaseOrigin} https://www.googleapis.com https://drive.google.com https://docs.google.com https://drive.usercontent.google.com https://lh3.googleusercontent.com https://*.googleusercontent.com`,
   "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://youtube.com https://www.youtube.com https://www.youtube-nocookie.com",
 ].join('; ');
 

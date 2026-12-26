@@ -178,7 +178,13 @@ export function updateSubjectFor(
     try {
       const rawLecs = localStorage.getItem('notehub_custom_lectures');
       if (rawLecs) {
-        const customLecs: any[] = JSON.parse(rawLecs);
+        const customLecs: Array<{
+          year?: string;
+          branch?: string;
+          semester?: string;
+          subject?: string;
+          [key: string]: unknown;
+        }> = JSON.parse(rawLecs);
         const lecsUpdated = customLecs.map((l) =>
           l &&
           l.year === year &&

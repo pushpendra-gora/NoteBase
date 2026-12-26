@@ -3,6 +3,7 @@ import './globals.css';
 import ServiceWorkerRegistrar from '../components/ServiceWorkerRegistrar';
 
 export const metadata: Metadata = {
+  metadataBase: new URL('https://notebase-sigma.vercel.app'),
   title: 'NoteBase | Student Resource & Notes Portal',
   description: 'Instant access to verified handwritten notes, PYQs, and lectures on NoteBase.',
   manifest: '/manifest.json',

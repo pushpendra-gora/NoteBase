@@ -3,6 +3,7 @@
 import React, { Suspense, useState, useMemo, useEffect, useRef } from 'react';
 import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
+import Image from 'next/image';
 import { 
   ArrowLeft, 
   Eye, 
@@ -34,6 +35,8 @@ import { isBranchMatch } from '../../lib/coordinatorService';
 import { fetchDocumentsFromSupabase, fetchLecturesFromSupabase, fetchSubjectsFromSupabase } from '../../lib/supabaseService';
 import { detectPreviewFileCategory, getDocumentBadgeLabel, resolveDocumentFilename } from '../../lib/fileValidation';
 import {
+  NoteBaseAndroidBridge,
+  NoteBaseWindow,
   fetchViaDesktopCache,
   getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
@@ -64,6 +67,28 @@ import {
 } from '../../lib/youtube';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+interface WebkitFullscreenDocument extends Document {
+  webkitFullscreenElement?: Element;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitFullscreenElement extends HTMLDivElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+type UnlockableScreenOrientation = ScreenOrientation & {
+  lock?: (orientation: string) => Promise<void>;
+  unlock?: () => void;
+};
+
+type DocumentWithFonts = Document & {
+  fonts?: { ready?: Promise<unknown> };
+};
 
 function ResultsContent() {
   const searchParams = useSearchParams();
@@ -133,7 +158,7 @@ function ResultsContent() {
       }
       modalHistoryPushedRef.current = false;
       try {
-        const docFs = document as any;
+        const docFs = document as WebkitFullscreenDocument;
         if (document.fullscreenElement && document.exitFullscreen) {
           document.exitFullscreen().catch(() => {});
         } else if (docFs.webkitFullscreenElement && docFs.webkitExitFullscreen) {
@@ -155,9 +180,9 @@ function ResultsContent() {
     };
   }, []);
 
-  const getAndroidBridge = () => {
-    if (typeof window !== 'undefined' && (window as any).NoteBaseAndroid) {
-      return (window as any).NoteBaseAndroid;
+  const getAndroidBridge = (): NoteBaseAndroidBridge | null => {
+    if (typeof window !== 'undefined') {
+      return (window as NoteBaseWindow).NoteBaseAndroid || null;
     }
     return null;
   };
@@ -204,16 +229,20 @@ function ResultsContent() {
     }
   };
 
+  const closeDocModalRef = useRef(closeDocModal);
+  closeDocModalRef.current = closeDocModal;
+
   // Expose synchronous close helper for Android hardware back button (closes PDF or Video modal)
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    (window as any).__closeNoteBaseModalIfOpen = () => {
+    const nbWin = window as NoteBaseWindow;
+    nbWin.__closeNoteBaseModalIfOpen = () => {
       if (activeDocRef.current) {
-        closeDocModal();
+        closeDocModalRef.current();
         return true;
       }
       if (activeLectureRef.current) {
-        const docFs = document as any;
+        const docFs = document as WebkitFullscreenDocument;
         if (isPseudoFullscreenRef.current || document.fullscreenElement || docFs.webkitFullscreenElement) {
           toggleVideoFullscreen();
           return true;
@@ -223,16 +252,16 @@ function ResultsContent() {
       }
       return false;
     };
-    (window as any).__closeNoteBasePdfIfOpen = () => {
+    nbWin.__closeNoteBasePdfIfOpen = () => {
       if (activeDocRef.current) {
-        closeDocModal();
+        closeDocModalRef.current();
         return true;
       }
       return false;
     };
     return () => {
-      delete (window as any).__closeNoteBaseModalIfOpen;
-      delete (window as any).__closeNoteBasePdfIfOpen;
+      delete nbWin.__closeNoteBaseModalIfOpen;
+      delete nbWin.__closeNoteBasePdfIfOpen;
     };
   }, [activeDoc, activeLecture]);
 
@@ -253,7 +282,7 @@ function ResultsContent() {
     if (!activeLectureRef.current) return;
     activeLectureRef.current = null;
     try {
-      const docFs = document as any;
+      const docFs = document as WebkitFullscreenDocument;
       if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => {});
       } else if (docFs.webkitFullscreenElement && docFs.webkitExitFullscreen) {
@@ -265,7 +294,7 @@ function ResultsContent() {
     setIsVideoFullscreen(false);
     try {
       if (screen.orientation && 'unlock' in screen.orientation) {
-        (screen.orientation as any).unlock();
+        (screen.orientation as UnlockableScreenOrientation).unlock?.();
       }
     } catch {}
     setActiveLecture(null);
@@ -282,7 +311,7 @@ function ResultsContent() {
     if (!activeLecture) {
       try {
         if (screen.orientation && 'unlock' in screen.orientation) {
-          (screen.orientation as any).unlock();
+          (screen.orientation as UnlockableScreenOrientation).unlock?.();
         }
       } catch {}
       setPlaylistVideos([]);
@@ -396,12 +425,14 @@ function ResultsContent() {
 
   useEffect(() => {
     const handleFsChange = () => {
-      const fsActive = Boolean(document.fullscreenElement || (document as any).webkitFullscreenElement);
+      const fsActive = Boolean(
+        document.fullscreenElement || (document as WebkitFullscreenDocument).webkitFullscreenElement
+      );
       setIsVideoFullscreen(fsActive);
       if (!fsActive) {
         try {
           if (screen.orientation && 'unlock' in screen.orientation) {
-            (screen.orientation as any).unlock();
+            (screen.orientation as UnlockableScreenOrientation).unlock?.();
           }
         } catch {}
       }
@@ -427,12 +458,12 @@ function ResultsContent() {
   }, [isPseudoFullscreen]);
 
   const toggleVideoFullscreen = () => {
-    const el = videoPlayerContainerRef.current as any;
-    const doc = document as any;
+    const el = videoPlayerContainerRef.current as WebkitFullscreenElement | null;
+    const doc = document as WebkitFullscreenDocument;
     const hasNativeFs = Boolean(el && (el.requestFullscreen || el.webkitRequestFullscreen));
 
     if (!document.fullscreenElement && !doc.webkitFullscreenElement && !isPseudoFullscreenRef.current) {
-      if (hasNativeFs) {
+      if (hasNativeFs && el) {
         if (el.requestFullscreen) {
           el.requestFullscreen()
             .then(() => setIsVideoFullscreen(true))
@@ -456,7 +487,7 @@ function ResultsContent() {
       }
       try {
         if (screen.orientation && 'lock' in screen.orientation) {
-          (screen.orientation as any).lock('landscape').catch(() => {});
+          (screen.orientation as UnlockableScreenOrientation).lock?.('landscape')?.catch(() => {});
         }
       } catch {}
     } else {
@@ -471,7 +502,7 @@ function ResultsContent() {
       }
       try {
         if (screen.orientation && 'unlock' in screen.orientation) {
-          (screen.orientation as any).unlock();
+          (screen.orientation as UnlockableScreenOrientation).unlock?.();
         }
       } catch {}
     }
@@ -554,7 +585,7 @@ function ResultsContent() {
             for (const existingId of Array.from(next)) {
               if (!idbSet.has(existingId)) {
                 try {
-                  if (!bridge.isPdfCachedOnDisk(existingId)) {
+                  if (!bridge.isPdfCachedOnDisk?.(existingId)) {
                     next.delete(existingId);
                     unmarkDocCachedOffline(existingId);
                     changed = true;
@@ -602,7 +633,7 @@ function ResultsContent() {
           for (const existingId of Array.from(next)) {
             if (!idbSet.has(existingId)) {
               try {
-                if (!bridge.isPdfCachedOnDisk(existingId)) {
+                if (!bridge.isPdfCachedOnDisk?.(existingId)) {
                   next.delete(existingId);
                   unmarkDocCachedOffline(existingId);
                   changed = true;
@@ -627,6 +658,8 @@ function ResultsContent() {
 
   // Locally saved & previously opened document metadata
   const allSavedOfflineDocs = useMemo<NoteDocument[]>(() => {
+    void activeDoc;
+    void bridgeReadyTick;
     if (!hasMounted) return [];
     const map = getSavedOfflineDocsMap();
     const bridge = isAndroidApp && isAndroidBridgeReady() ? getAndroidBridge() : null;
@@ -713,7 +746,7 @@ function ResultsContent() {
         } else {
           const rawLecs = localStorage.getItem('notehub_custom_lectures');
           if (rawLecs) {
-            const parsedLecs: any[] = JSON.parse(rawLecs);
+            const parsedLecs: Array<LectureItem & { year?: string; branch?: string }> = JSON.parse(rawLecs);
             if (Array.isArray(parsedLecs)) {
               for (const item of parsedLecs) {
                 if (
@@ -973,7 +1006,12 @@ function ResultsContent() {
 
             const rawCustomLecs = localStorage.getItem('notehub_custom_lectures');
             if (rawCustomLecs) {
-              const parsedCustomLecs: any[] = JSON.parse(rawCustomLecs);
+              const parsedCustomLecs: Array<{
+                year?: string;
+                branch?: string;
+                semester?: string;
+                subject?: string;
+              }> = JSON.parse(rawCustomLecs);
               if (Array.isArray(parsedCustomLecs)) {
                 const prunedLecs = parsedCustomLecs.filter(
                   (l) =>
@@ -1003,10 +1041,11 @@ function ResultsContent() {
     return () => {
       isMounted = false;
     };
-  }, [year, branch, semester, type, isLabManual, isOffline]);
+  }, [year, branch, semester, type, isLabManual, isOffline, isAndroidApp, isValidType]);
 
   // Retrieve subjects (or Labs when type === 'Lab Manual') belonging strictly to last synced/cached snapshot for this Year, Branch, and Semester
   const subjectsList = useMemo(() => {
+    void subjectsVersion;
     if (!hasMounted || !year || !branch || !semester || !type) return [];
     const mergedMap = new Map<string, SubjectMeta>();
     if (cloudSubjectsLoaded) {
@@ -1059,7 +1098,7 @@ function ResultsContent() {
       ro.observe(el);
     }
     let cancelled = false;
-    (document as any).fonts?.ready?.then(() => {
+    (document as DocumentWithFonts).fonts?.ready?.then(() => {
       if (!cancelled) updateSubjectScrollBar();
     }).catch(() => {});
     return () => {
@@ -1300,7 +1339,7 @@ function ResultsContent() {
 
       for (const doc of fetchedDocs) {
         try {
-          const onDisk = hasNativeDiskChecker ? Boolean(diskBridge.isPdfCachedOnDisk(doc.id)) : false;
+          const onDisk = hasNativeDiskChecker ? Boolean(diskBridge?.isPdfCachedOnDisk?.(doc.id)) : false;
           const onDesktopDisk = desktopIdSet.has(doc.id);
           const inIdb = idbBlobSet.has(doc.id);
           if (onDisk || onDesktopDisk || inIdb) {
@@ -1363,6 +1402,9 @@ function ResultsContent() {
       }
     } catch {}
   };
+
+  const reconcileServerDocsWithLocalRef = useRef(reconcileServerDocsWithLocal);
+  reconcileServerDocsWithLocalRef.current = reconcileServerDocsWithLocal;
 
   // Sync subject documents & lectures snapshots to localStorage when state belongs to the active scope
   useEffect(() => {
@@ -1456,7 +1498,12 @@ function ResultsContent() {
           }));
           try {
             const raw = localStorage.getItem('notehub_custom_lectures');
-            const existing: any[] = raw ? JSON.parse(raw) : [];
+            const existing: Array<{
+              year?: string;
+              branch?: string;
+              semester?: string;
+              subject?: string;
+            }> = raw ? JSON.parse(raw) : [];
             const others = existing.filter(
               (item) =>
                 !(
@@ -1471,9 +1518,9 @@ function ResultsContent() {
         } else if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
           setLecturesFetchError('Unable to load video lectures right now.');
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (!unmountedRef.current && scopeSeqRef.current === capturedSeq && activeSubjectRef.current === subjToFetch) {
-          setLecturesFetchError(err?.message || 'Unable to load video lectures right now.');
+          setLecturesFetchError(getErrorMessage(err, 'Unable to load video lectures right now.'));
         }
       } finally {
         if (scopeSeqRef.current === capturedSeq) {
@@ -1533,8 +1580,8 @@ function ResultsContent() {
             fetchedDocs = await fetchDocumentsFromSupabase(year, branch, semester, docTargetType, subjToFetch);
             fetchSucceeded = true;
             errMsg = null;
-          } catch (supaErr: any) {
-            errMsg = supaErr?.message || 'Unable to connect to database.';
+          } catch (supaErr: unknown) {
+            errMsg = getErrorMessage(supaErr, 'Unable to connect to database.');
           }
         }
         if (!fetchSucceeded) {
@@ -1550,8 +1597,8 @@ function ResultsContent() {
             errMsg = data?.error || errMsg || `Server error (${res.status})`;
           }
         }
-      } catch (netErr: any) {
-        errMsg = netErr?.message || errMsg || 'Unable to connect to server.';
+      } catch (netErr: unknown) {
+        errMsg = getErrorMessage(netErr, errMsg || 'Unable to connect to server.');
       } finally {
         if (scopeSeqRef.current === capturedSeq) {
           inFlightSubjectsRef.current.delete(fetchKey);
@@ -1567,7 +1614,7 @@ function ResultsContent() {
         if (activeSubjectRef.current === subjToFetch) {
           setDocsFetchError(null);
         }
-        await reconcileServerDocsWithLocal(
+        await reconcileServerDocsWithLocalRef.current(
           fetchedDocs,
           subjToFetch,
           () => unmountedRef.current || scopeSeqRef.current !== capturedSeq
@@ -1739,7 +1786,7 @@ function ResultsContent() {
               triggerDownloadSuccessToast();
               return;
             }
-            if ((bridge as any).needsStoragePermission?.()) {
+            if (bridge.needsStoragePermission?.()) {
               return;
             }
           } catch {}
@@ -1894,7 +1941,7 @@ function ResultsContent() {
         <div className="p-5 pb-4 border-b border-slate-100 space-y-4 shrink-0">
           <div className="flex items-center justify-between">
             <NoteBaseLogoToggle className="inline-flex items-center space-x-2.5 group px-1 py-0.5">
-              <img src="/logo.png?v=4" alt="NoteBase" className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
+              <Image src="/logo.png?v=4" alt="NoteBase" width={32} height={32} className="w-8 h-8 object-contain transition-transform group-hover:scale-105" />
               <span className="text-xl font-black text-[#111827] tracking-tight">
                 Note<span className="text-[#111827]">Base</span>
               </span>
@@ -2013,7 +2060,7 @@ function ResultsContent() {
         <div className="space-y-2.5 pt-1 px-0.5 lg:pt-0 lg:px-0">
           <div className="flex items-center justify-between lg:hidden">
             <NoteBaseLogoToggle className="inline-flex items-center space-x-2 group px-1 py-0.5">
-              <img src="/logo.png?v=4" alt="NoteBase" className="w-7 h-7 sm:w-8 sm:h-8 object-contain transition-transform group-hover:scale-105" />
+              <Image src="/logo.png?v=4" alt="NoteBase" width={32} height={32} className="w-7 h-7 sm:w-8 sm:h-8 object-contain transition-transform group-hover:scale-105" />
               <span className="text-xl sm:text-2xl font-black text-[#111827] tracking-tight">
                 Note<span className="text-[#111827]">Base</span>
               </span>
@@ -2645,7 +2692,7 @@ function ResultsContent() {
                 <button
                   type="button"
                   onClick={() => {
-                    const docFs = document as any;
+                    const docFs = document as WebkitFullscreenDocument;
                     if (document.fullscreenElement || docFs.webkitFullscreenElement || isPseudoFullscreen) {
                       toggleVideoFullscreen();
                     } else {
@@ -2736,10 +2783,12 @@ function ResultsContent() {
                             </span>
 
                             <div className="relative w-24 h-14 rounded-xl overflow-hidden bg-slate-800 shrink-0">
-                              <img
+                              <Image
                                 src={vid.thumbnail}
                                 alt={vid.title}
-                                loading="lazy"
+                                width={96}
+                                height={56}
+                                unoptimized
                                 className="w-full h-full object-cover"
                               />
                               {vid.duration && (

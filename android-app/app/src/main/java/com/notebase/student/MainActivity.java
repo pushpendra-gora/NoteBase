@@ -196,7 +196,7 @@ public class MainActivity extends AppCompatActivity {
                             List<Uri> validUris = new ArrayList<>(count);
                             for (int i = 0; i < count; i++) {
                                 Uri itemUri = result.getData().getClipData().getItemAt(i).getUri();
-                                if (itemUri != null) {
+                                if (itemUri != null && "content".equalsIgnoreCase(itemUri.getScheme())) {
                                     validUris.add(itemUri);
                                 }
                             }
@@ -204,7 +204,10 @@ public class MainActivity extends AppCompatActivity {
                                 results = validUris.toArray(new Uri[0]);
                             }
                         } else if (result.getData().getData() != null) {
-                            results = new Uri[]{result.getData().getData()};
+                            Uri singleUri = result.getData().getData();
+                            if ("content".equalsIgnoreCase(singleUri.getScheme())) {
+                                results = new Uri[]{singleUri};
+                            }
                         }
                     }
                     fileUploadCallback.onReceiveValue(results);
@@ -332,7 +335,7 @@ public class MainActivity extends AppCompatActivity {
 
             private boolean handleUrlNavigation(String url, boolean isMainFrame, boolean hasGesture) {
                 if (url.startsWith("mailto:") || url.startsWith("tel:") || url.startsWith("whatsapp:")) {
-                    if (!isMainFrame) return true;
+                    if (!isMainFrame || !hasGesture) return true;
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                     } catch (Exception ignored) {}
@@ -365,6 +368,7 @@ public class MainActivity extends AppCompatActivity {
                             boolean safeScheme = data != null && "https".equalsIgnoreCase(data.getScheme());
                             if (safeAction && safeScheme) {
                                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                                intent.setPackage(null);
                                 intent.setComponent(null);
                                 intent.setSelector(null);
                                 intent.removeFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -398,12 +402,14 @@ public class MainActivity extends AppCompatActivity {
                     }
                     return true;
                 }
-                if (!isMainFrame && (url.startsWith("https://") || url.startsWith("http://"))) {
-                    return !isAllowedWebViewHost(url);
+                if (!isMainFrame) {
+                    return !("about:blank".equals(url)
+                            || "about:srcdoc".equals(url)
+                            || isAllowedWebViewHost(url));
                 }
 
                 if (isMainFrame && (url.startsWith("https://") || url.startsWith("http://")) && !isAllowedWebViewHost(url)) {
-                    if (url.startsWith("https://")) {
+                    if (hasGesture && url.startsWith("https://")) {
                         try {
                             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                         } catch (Exception ignored) {}
@@ -600,18 +606,38 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
-                if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                if (!isUserGesture || resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
                     return false;
                 }
                 final WebView tempWebView = new WebView(view.getContext());
+                WebSettings tempSettings = tempWebView.getSettings();
+                tempSettings.setJavaScriptEnabled(false);
+                tempSettings.setAllowFileAccess(false);
+                tempSettings.setAllowContentAccess(false);
+                final Runnable cleanupTemp = () -> {
+                    try {
+                        tempWebView.stopLoading();
+                        tempWebView.destroy();
+                    } catch (Exception ignored) {}
+                };
+                mainHandler.postDelayed(cleanupTemp, 5000L);
                 tempWebView.setWebViewClient(new WebViewClient() {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                        mainHandler.removeCallbacks(cleanupTemp);
                         if (req != null && req.getUrl() != null) {
                             String targetUrl = req.getUrl().toString();
                             String targetPath = req.getUrl().getPath();
                             String lowerTargetPath = targetPath != null ? targetPath.toLowerCase(Locale.US) : "";
-                            if (targetUrl.startsWith("vnd.youtube:") || isYouTubeHostUrl(targetUrl)) {
+                            if (lowerTargetPath.endsWith(".apk")) {
+                                if (isDownloadPageUrl(lastMainFrameUrl) && isTrustedOfficialReleaseApkUrl(targetUrl)) {
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)));
+                                    } catch (Exception ignored) {}
+                                } else {
+                                    Toast.makeText(MainActivity.this, "APK downloads are blocked for security.", Toast.LENGTH_SHORT).show();
+                                }
+                            } else if (targetUrl.startsWith("vnd.youtube:") || isYouTubeHostUrl(targetUrl)) {
                                 launchYouTubeApp(targetUrl);
                             } else if (isTrustedAppUrl(targetUrl) && !targetUrl.contains("export=download")) {
                                 if (webView != null) webView.loadUrl(targetUrl);
@@ -828,8 +854,7 @@ public class MainActivity extends AppCompatActivity {
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Coordinator.apk".equals(path)
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Admin.apk".equals(path);
             }
-            return ("objects.githubusercontent.com".equals(host) || "release-assets.githubusercontent.com".equals(host))
-                    && path.toLowerCase(Locale.US).contains("notebase");
+            return false;
         } catch (Exception e) {
             return false;
         }
@@ -867,7 +892,7 @@ public class MainActivity extends AppCompatActivity {
                     || "docs.googleusercontent.com".equals(lower)
                     || "drive.usercontent.google.com".equals(lower)
                     || lower.matches("^lh\\d+\\.googleusercontent\\.com$")
-                    || (lower.startsWith("doc-") && lower.endsWith(".googleusercontent.com"))
+                    || lower.matches("^doc-[a-z0-9-]+\\.googleusercontent\\.com$")
                     || lower.endsWith(".supabase.co")
                     || lower.endsWith(".supabase.in");
         } catch (Exception ignored) {
@@ -1832,6 +1857,23 @@ public class MainActivity extends AppCompatActivity {
             if (base64Data.length() > 22 * 1024 * 1024) return false;
             String normalizedMime = mimeType != null ? mimeType.split(";")[0].trim().toLowerCase(Locale.US) : "";
             if ("application/vnd.android.package-archive".equals(normalizedMime)) return false;
+            if (!normalizedMime.isEmpty() && !"application/pdf".equals(normalizedMime)
+                    && !"text/plain".equals(normalizedMime)
+                    && !"text/csv".equals(normalizedMime)
+                    && !"text/html".equals(normalizedMime)
+                    && !normalizedMime.startsWith("image/")
+                    && !normalizedMime.startsWith("application/vnd.")
+                    && !"application/msword".equals(normalizedMime)
+                    && !"application/rtf".equals(normalizedMime)) {
+                return false;
+            }
+            final boolean isPlainTextMime = "text/plain".equals(normalizedMime) || "text/csv".equals(normalizedMime);
+            final String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
+            final String lowerSafeName = safeName.toLowerCase(Locale.US);
+            if (lowerSafeName.endsWith(".apk") || lowerSafeName.endsWith(".exe") || lowerSafeName.endsWith(".dll")
+                    || lowerSafeName.endsWith(".svg") || lowerSafeName.endsWith(".jar") || lowerSafeName.endsWith(".js")) {
+                return false;
+            }
             if (!hasLegacyWritePermission()) {
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
@@ -1842,12 +1884,13 @@ public class MainActivity extends AppCompatActivity {
                 });
                 return false;
             }
-            final String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
             runIoSafe(() -> {
                 boolean ok = false;
                 try {
                     byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
-                    ok = pdfCacheManager.saveBytesToDownloads(decoded, filename, mimeType);
+                    if (PdfCacheManager.isSafeBytesForDownload(decoded, isPlainTextMime)) {
+                        ok = pdfCacheManager.saveBytesToDownloads(decoded, safeName, mimeType);
+                    }
                 } catch (Throwable ignored) {}
                 final boolean saved = ok;
                 runOnUiThread(() -> {

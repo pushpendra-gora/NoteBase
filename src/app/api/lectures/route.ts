@@ -92,7 +92,7 @@ export async function GET(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, lectures: data || [] }, { headers: cacheHeaders });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Lectures GET exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error fetching lectures.' },
@@ -208,7 +208,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const { error } = await client.from('lectures').upsert({
+    const lecturePayload = {
       id,
       title,
       subject,
@@ -219,7 +219,29 @@ export async function POST(req: NextRequest) {
       date,
       ...(faculty ? { faculty } : {}),
       created_at: existingLec?.created_at || new Date().toISOString(),
-    });
+    };
+
+    let error: { code?: string; message?: string } | null = null;
+    if (!existingLec) {
+      const insertRes = await client.from('lectures').insert(lecturePayload);
+      error = insertRes.error;
+      if (error && error.code === '23505') {
+        return NextResponse.json({ success: false, error: 'Lecture ID already exists.' }, { status: 409 });
+      }
+    } else {
+      let updateQuery = client.from('lectures').update(lecturePayload).eq('id', id);
+      if (!adminSession && coordSession) {
+        updateQuery = updateQuery.eq('year', coordSession.year);
+      }
+      const updateRes = await updateQuery.select('id');
+      error = updateRes.error;
+      if (!error && (!updateRes.data || updateRes.data.length === 0)) {
+        return NextResponse.json(
+          { success: false, error: 'Lecture could not be updated in your assigned scope.' },
+          { status: 403 }
+        );
+      }
+    }
 
     if (error) {
       console.error('Lectures POST error:', error);
@@ -238,7 +260,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, id });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Lectures POST exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error saving lecture.' },
@@ -319,7 +341,7 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    const updatePayload: Record<string, any> = { title };
+    const updatePayload: Record<string, string | null> = { title };
     if (rawLink !== undefined) updatePayload.link = safeLink;
 
     let updateQuery = client.from('lectures').update(updatePayload).eq('id', id);
@@ -343,7 +365,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Lectures PATCH exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error updating lecture.' },
@@ -421,7 +443,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, deletedId: id });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Lectures DELETE exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error deleting lecture.' },

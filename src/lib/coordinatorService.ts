@@ -1,31 +1,19 @@
 import { CoordinatorRecord } from './supabaseService';
 
-export const INITIAL_COORDINATORS: CoordinatorRecord[] = [];
-
 const LOCAL_STORAGE_KEY = 'notehub_coordinators';
-
-export function getStoredCoordinators(): CoordinatorRecord[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (!raw) {
-      return [];
-    }
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed;
-    }
-    return [];
-  } catch {
-    return [];
-  }
-}
 
 export function saveStoredCoordinators(list: CoordinatorRecord[]) {
   if (typeof window === 'undefined') return;
   try {
     // Never persist coordinator passwords or private admin-only mobile numbers into browser localStorage
-    const sanitized = list.map(({ password: _ignored, mobile_number: _ignoredMobile, ...safe }) => safe);
+    const sanitized = list.map((coord) => ({
+      id: coord.id,
+      name: coord.name,
+      branch: coord.branch,
+      year: coord.year,
+      initials: coord.initials,
+      status: coord.status,
+    }));
     localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(sanitized));
   } catch (err) {
     console.error('Failed to save coordinators to localStorage', err);

@@ -11,9 +11,10 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-function isMissingMultiDriveColumnError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
+function isMissingMultiDriveColumnError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     (msg.includes('active_drive_id') || msg.includes('gdrive_drives')) &&
     (code === '42703' || code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache'))
@@ -147,7 +148,7 @@ export async function POST(req: NextRequest) {
     // 2. Add a new Google Drive directly into server database (hidden from browser inspect)
     if (action === 'add-drive') {
       const name = String(body?.name || '').trim().slice(0, 60);
-      const validUrl = normalizeValidWebhook(body?.webhookUrl);
+      const validUrl = normalizeValidWebhook(typeof body?.webhookUrl === 'string' ? body.webhookUrl : null);
       const rawFolderInput = String(body?.folderId || '').trim();
       const folderId = rawFolderInput ? normalizeDriveFolderId(rawFolderInput) || '' : '';
       const setActive = body?.setActive !== false;
@@ -212,7 +213,7 @@ export async function POST(req: NextRequest) {
         },
       ];
 
-      const updatePayload: Record<string, any> = {
+      const updatePayload: Record<string, unknown> = {
         gdrive_drives: nextDbDrives,
         updated_at: new Date().toISOString(),
       };
@@ -284,7 +285,7 @@ export async function POST(req: NextRequest) {
       const nextActiveId =
         state.activeDriveId === driveId ? remainingAll[0]?.id || null : state.activeDriveId;
 
-      const updatePayload: Record<string, any> = {
+      const updatePayload: Record<string, unknown> = {
         gdrive_drives: remainingDbDrives,
         active_drive_id: nextActiveId,
         updated_at: new Date().toISOString(),
@@ -328,7 +329,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: false, error: 'Unknown config action.' }, { status: 400 });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Admin config POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Failed to update admin config.' },

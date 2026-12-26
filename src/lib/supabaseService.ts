@@ -2,6 +2,34 @@ import { fetchAllRowsPaginated, getSupabaseClient } from './supabase';
 import { NoteDocument, SubjectMeta, YearOption, BranchOption, SemesterOption } from '../types';
 import { getBranchFilterAliases } from './coordinatorService';
 
+interface SupabaseDocRow {
+  id: string;
+  title: string;
+  subject: string;
+  code?: string | null;
+  year: YearOption;
+  branch: BranchOption;
+  semester: SemesterOption;
+  pages?: number | null;
+  size?: string | null;
+  owner?: string | null;
+  file_url?: string | null;
+  file_path?: string | null;
+  created_at?: string | null;
+  preview?: string[] | null;
+}
+
+interface SupabaseSubjectRow {
+  year?: string;
+  branch?: string;
+  semester?: string;
+  title: string;
+  code: string;
+  category?: string | null;
+  unit_snippets?: string[] | null;
+  pyq_snippets?: string[] | null;
+}
+
 function getClientApiHeaders(includeJson = false): Record<string, string> {
   const headers: Record<string, string> = {};
   if (includeJson) headers['Content-Type'] = 'application/json';
@@ -65,7 +93,7 @@ async function fetchFromDedicatedTable(
     throw new Error(error.message || `Failed to fetch ${tableName}`);
   }
 
-  return ((data || []) as any[]).map((row) => ({
+  return ((data || []) as unknown as SupabaseDocRow[]).map((row) => ({
     id: row.id,
     title: row.title,
     subject: row.subject,
@@ -164,101 +192,6 @@ export async function fetchDocumentsFromSupabase(
  */
 export async function fetchAllDocumentsFromSupabase(): Promise<NoteDocument[]> {
   return fetchDocumentsFromSupabase();
-}
-
-/**
- * Inserts or updates a document in its dedicated Supabase table (`notes` or `pyqs`).
- */
-export async function insertDocumentToSupabase(doc: NoteDocument): Promise<boolean> {
-  if (typeof window !== 'undefined') {
-    try {
-      const res = await fetch('/api/documents', {
-        method: 'POST',
-        headers: getClientApiHeaders(true),
-        body: JSON.stringify(doc),
-      });
-      const json = await res.json();
-      return Boolean(res.ok && json?.success);
-    } catch {
-      return false;
-    }
-  }
-
-  const client = getSupabaseClient();
-  if (!client) return false;
-
-  const isPyq = doc.type === 'PYQ' || (doc.type as string) === 'PYQs';
-  const isLabManual = doc.type === 'Lab Manual';
-  const targetTable = isPyq ? 'pyqs' : isLabManual ? 'lab_manuals' : 'notes';
-
-  try {
-    const otherTables = (['notes', 'pyqs', 'lab_manuals'] as const).filter((t) => t !== targetTable);
-    const [existingRes, ...otherChecks] = await Promise.all([
-      client.from(targetTable).select('id, year, created_at').eq('id', doc.id).limit(1).maybeSingle(),
-      ...otherTables.map((t) =>
-        client
-          .from(t)
-          .select('id')
-          .eq('id', doc.id)
-          .limit(1)
-          .maybeSingle()
-          .then((res) => ({ table: t, ...res }))
-      ),
-    ]);
-    if (existingRes.error) {
-      console.error(`Error checking ${targetTable}:`, existingRes.error.message);
-      return false;
-    }
-    const crossTableCollision = otherChecks.some((res) => !res.error && Boolean(res.data));
-    if (crossTableCollision) {
-      console.error(`Document ID "${doc.id}" already exists in another table.`);
-      return false;
-    }
-    const existingDoc = existingRes.data;
-
-    const { error } = await client.from(targetTable).upsert({
-      id: doc.id,
-      title: doc.title,
-      year: doc.year,
-      branch: doc.branch,
-      semester: doc.semester,
-      subject: doc.subject,
-      code: doc.code || (isPyq ? 'PYQ101' : isLabManual ? 'LAB101' : 'DOC101'),
-      pages: typeof doc.pages === 'number' && doc.pages > 0 ? doc.pages : 0,
-      size: typeof doc.size === 'string' ? doc.size : '',
-      owner: doc.owner || 'Department Faculty',
-      file_url: doc.file_url,
-      file_path: doc.file_path,
-      created_at: existingDoc?.created_at || doc.created_at || new Date().toISOString(),
-    });
-
-    if (error) {
-      console.error(`Error inserting into ${targetTable}:`, error.message);
-      return false;
-    }
-
-    const { adjustMaterialCounts } = await import('./serverCounters');
-    if (!existingDoc) {
-      await adjustMaterialCounts(client, {
-        notes: targetTable === 'notes' ? 1 : 0,
-        pyqs: targetTable === 'pyqs' ? 1 : 0,
-        labManuals: targetTable === 'lab_manuals' ? 1 : 0,
-        year: doc.year,
-        yearDelta: 1,
-      });
-    } else if (existingDoc.year !== doc.year) {
-      await adjustMaterialCounts(client, {
-        prevYear: existingDoc.year,
-        prevYearDelta: -1,
-        year: doc.year,
-        yearDelta: 1,
-      });
-    }
-    return true;
-  } catch (err) {
-    console.error(`Failed to insert into ${targetTable}:`, err);
-    return false;
-  }
 }
 
 /**
@@ -381,7 +314,7 @@ export async function fetchSubjectsFromSupabase(
       }
 
       if (!error && Array.isArray(data)) {
-        return (data as any[]).map((row) => ({
+        return (data as unknown as SupabaseSubjectRow[]).map((row) => ({
           title: row.title,
           code: row.code,
           category: row.category === 'Lab' ? 'Lab' : 'Subject',
@@ -407,7 +340,7 @@ export async function fetchSubjectsFromSupabase(
       if (!res.ok) return null;
       const json = await res.json();
       if (!json?.success || !Array.isArray(json.subjects)) return null;
-      return json.subjects.map((row: any) => ({
+      return (json.subjects as SupabaseSubjectRow[]).map((row) => ({
         title: row.title,
         code: row.code,
         category: row.category === 'Lab' ? 'Lab' : 'Subject',
@@ -453,7 +386,7 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
       }
 
       if (!error && Array.isArray(data)) {
-        return (data as any[]).map((row) => ({
+        return (data as unknown as SupabaseSubjectRow[]).map((row) => ({
           year: row.year as YearOption,
           branch: row.branch as BranchOption,
           semester: row.semester as SemesterOption,
@@ -476,7 +409,7 @@ export async function fetchAllSubjectsFromSupabase(): Promise<{ year: YearOption
       if (!res.ok) return null;
       const json = await res.json();
       if (!json?.success || !Array.isArray(json.subjects)) return null;
-      return json.subjects.map((row: any) => ({
+      return (json.subjects as SupabaseSubjectRow[]).map((row) => ({
         year: row.year as YearOption,
         branch: row.branch as BranchOption,
         semester: row.semester as SemesterOption,
@@ -533,8 +466,9 @@ export async function insertSubjectToSupabase(
       return false;
     }
     return true;
-  } catch (err: any) {
-    lastSubjectServiceError = err?.message || 'Network error while saving subject.';
+  } catch (err: unknown) {
+    lastSubjectServiceError =
+      err instanceof Error && err.message ? err.message : 'Network error while saving subject.';
     return false;
   }
 }
@@ -576,9 +510,10 @@ export async function updateSubjectInSupabase(
       return false;
     }
     return true;
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Failed to update subject:', err);
-    lastSubjectServiceError = err?.message || 'Network error while updating subject.';
+    lastSubjectServiceError =
+      err instanceof Error && err.message ? err.message : 'Network error while updating subject.';
     return false;
   }
 }
@@ -609,8 +544,9 @@ export async function deleteSubjectFromSupabase(
       return false;
     }
     return true;
-  } catch (err: any) {
-    lastSubjectServiceError = err?.message || 'Network error while deleting subject.';
+  } catch (err: unknown) {
+    lastSubjectServiceError =
+      err instanceof Error && err.message ? err.message : 'Network error while deleting subject.';
     return false;
   }
 }
@@ -740,179 +676,4 @@ export interface CoordinatorRecord {
   initials?: string;
   mobile_number?: string;
   status: 'Active' | 'Inactive';
-}
-
-/**
- * Fetches all coordinators via authenticated Admin API or server Supabase client.
- */
-export async function fetchCoordinatorsFromSupabase(): Promise<CoordinatorRecord[]> {
-  if (typeof window !== 'undefined') {
-    try {
-      const res = await fetch('/api/coordinators', {
-        cache: 'no-store',
-        headers: getClientApiHeaders(),
-      });
-      if (!res.ok) return [];
-      const json = await res.json();
-      return Array.isArray(json?.coordinators) ? (json.coordinators as CoordinatorRecord[]) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  const client = getSupabaseClient();
-  if (!client) return [];
-
-  try {
-    const { data, error } = await fetchAllRowsPaginated(() =>
-      client
-        .from('coordinators')
-        .select('id, name, branch, year, initials, mobile_number, status')
-        .order('name', { ascending: true })
-        .order('id', { ascending: true })
-    );
-
-    if (error || !data) return [];
-    return data as CoordinatorRecord[];
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Inserts or upserts a coordinator via authenticated Admin API (password hashed server-side).
- */
-export async function insertCoordinatorToSupabase(coord: CoordinatorRecord): Promise<boolean> {
-  if (typeof window !== 'undefined') {
-    try {
-      const res = await fetch('/api/coordinators', {
-        method: 'POST',
-        headers: getClientApiHeaders(true),
-        body: JSON.stringify(coord),
-      });
-      const json = await res.json();
-      return Boolean(res.ok && json?.success);
-    } catch {
-      return false;
-    }
-  }
-
-  const client = getSupabaseClient();
-  if (!client) return false;
-
-  try {
-    const rawPass = typeof coord.password === 'string' && coord.password.trim() ? coord.password : '';
-    const { hashPasswordAsync } = await import('./serverAuth');
-    const hashedPassword = rawPass
-      ? rawPass.startsWith('$scrypt$') || rawPass.startsWith('scrypt$')
-        ? rawPass
-        : await hashPasswordAsync(rawPass)
-      : '';
-    const { error } = await client.from('coordinators').upsert({
-      id: coord.id,
-      name: coord.name,
-      branch: coord.branch,
-      year: coord.year,
-      password: hashedPassword,
-      initials: coord.initials || '',
-      mobile_number: coord.mobile_number || '',
-      status: coord.status || 'Active',
-    });
-    return !error;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Updates a coordinator via authenticated Admin API (password hashed server-side).
- */
-export async function updateCoordinatorInSupabase(coord: CoordinatorRecord): Promise<boolean> {
-  if (typeof window !== 'undefined') {
-    try {
-      const res = await fetch('/api/coordinators', {
-        method: 'PUT',
-        headers: getClientApiHeaders(true),
-        body: JSON.stringify(coord),
-      });
-      const json = await res.json();
-      return Boolean(res.ok && json?.success);
-    } catch {
-      return false;
-    }
-  }
-
-  const client = getSupabaseClient();
-  if (!client) return false;
-
-  try {
-    const updateData: Record<string, any> = {
-      name: coord.name,
-      branch: coord.branch,
-      year: coord.year,
-      initials: coord.initials || '',
-      status: coord.status || 'Active',
-    };
-    if (typeof coord.mobile_number === 'string' && coord.mobile_number.trim()) {
-      updateData.mobile_number = coord.mobile_number.trim();
-    }
-    const shouldRevoke = Boolean(
-      (coord.password && coord.password.trim()) ||
-        updateData.status === 'Inactive' ||
-        updateData.year ||
-        updateData.branch
-    );
-    if (shouldRevoke) {
-      updateData.active_session_id = null;
-      updateData.session_expires_at = null;
-    }
-    if (coord.password && coord.password.trim()) {
-      const cleanPass = coord.password;
-      const { hashPasswordAsync } = await import('./serverAuth');
-      updateData.password =
-        cleanPass.startsWith('$scrypt$') || cleanPass.startsWith('scrypt$')
-          ? cleanPass
-          : await hashPasswordAsync(cleanPass);
-    }
-    const { error } = await client
-      .from('coordinators')
-      .update(updateData)
-      .eq('id', coord.id);
-    return !error;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Deletes a coordinator via authenticated Admin API.
- */
-export async function deleteCoordinatorFromSupabase(id: string): Promise<boolean> {
-  if (typeof window !== 'undefined') {
-    try {
-      const res = await fetch(`/api/coordinators?id=${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: getClientApiHeaders(),
-      });
-      const json = await res.json();
-      return Boolean(res.ok && json?.success);
-    } catch {
-      return false;
-    }
-  }
-
-  const client = getSupabaseClient();
-  if (!client) return false;
-
-  try {
-    const { error } = await client.from('coordinators').delete().eq('id', id);
-    return !error;
-  } catch {
-    return false;
-  }
-}
-
-export interface AdminCredentials {
-  id: string;
-  password: string;
 }

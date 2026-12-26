@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import Image from 'next/image';
 import { ArrowLeft, Calendar, Download, FileArchive, ShieldCheck, Tag } from 'lucide-react';
 import { getLatestApkRelease } from '../../lib/githubRelease';
 import ShareDownloadLinkButton from '../../components/ShareDownloadLinkButton';
@@ -48,9 +49,11 @@ export default async function DownloadApkPage() {
           {/* App Icon + Name */}
           <div className="flex flex-col items-center text-center">
             <NoteBaseLogoToggle className="w-20 h-20 sm:w-24 sm:h-24 rounded-[22px] bg-slate-50 border border-slate-100 shadow-[0_8px_24px_rgba(15,23,42,0.06)] p-2.5 flex items-center justify-center mb-4 hover:scale-105">
-              <img
+              <Image
                 src="/logo.png?v=4"
                 alt={`${release.appName} App Icon`}
+                width={96}
+                height={96}
                 className="w-full h-full object-contain"
               />
             </NoteBaseLogoToggle>

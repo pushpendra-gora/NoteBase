@@ -30,7 +30,7 @@ function resolveAdminRowId(adminId?: string): string {
 async function resolveTargetAdminRow(
   client: SupabaseClient,
   adminId?: string
-): Promise<{ id: string; material_counts: any; error: any }> {
+): Promise<{ id: string; material_counts: unknown; error: unknown }> {
   const preferredId = resolveAdminRowId(adminId);
   const { data, error } = await client
     .from('admin_credentials')
@@ -68,21 +68,22 @@ export function normalizeYearBucket(year?: string | null): keyof MaterialCountsS
   return null;
 }
 
-function isValidSnapshot(raw: any): raw is MaterialCountsSnapshot {
+function isValidSnapshot(raw: unknown): raw is MaterialCountsSnapshot {
+  const candidate = raw as Partial<MaterialCountsSnapshot> | null;
   return Boolean(
-    raw &&
-      typeof raw === 'object' &&
-      typeof raw.notes === 'number' &&
-      typeof raw.pyqs === 'number' &&
-      typeof raw.labManuals === 'number' &&
-      typeof raw.lectures === 'number' &&
-      typeof raw.totalFiles === 'number' &&
-      typeof raw.coordinators === 'number' &&
-      typeof raw.openIssues === 'number' &&
-      typeof raw.openStudentIssues === 'number' &&
-      typeof raw.updatedAt === 'string' &&
-      raw.years &&
-      typeof raw.years === 'object'
+    candidate &&
+      typeof candidate === 'object' &&
+      typeof candidate.notes === 'number' &&
+      typeof candidate.pyqs === 'number' &&
+      typeof candidate.labManuals === 'number' &&
+      typeof candidate.lectures === 'number' &&
+      typeof candidate.totalFiles === 'number' &&
+      typeof candidate.coordinators === 'number' &&
+      typeof candidate.openIssues === 'number' &&
+      typeof candidate.openStudentIssues === 'number' &&
+      typeof candidate.updatedAt === 'string' &&
+      candidate.years &&
+      typeof candidate.years === 'object'
   );
 }
 

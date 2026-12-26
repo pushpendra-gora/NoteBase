@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { escapeIlikePattern, fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
 import {
+  consumeSingleUseTokenPersistent,
+  releaseSingleUseTokenPersistent,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -25,10 +27,11 @@ type DocTableName = 'notes' | 'pyqs' | 'lab_manuals';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
-function isMissingOptionalTable(err: any): boolean {
-  if (!err) return false;
-  const code = String(err.code || '').toUpperCase();
-  const msg = String(err.message || err.details || '').toLowerCase();
+function isMissingOptionalTable(err: unknown): boolean {
+  const errObj = err as { code?: unknown; message?: unknown; details?: unknown } | null;
+  if (!errObj) return false;
+  const code = String(errObj.code || '').toUpperCase();
+  const msg = String(errObj.message || errObj.details || '').toLowerCase();
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
@@ -102,13 +105,19 @@ export async function GET(req: NextRequest) {
     }
 
     const branchAliases = branch && branch !== 'All' ? getBranchFilterAliases(branch) : null;
-    const applyFilters = (q: any) => {
-      if (year && year !== 'All') q = q.eq('year', year);
+    interface SupabaseFilterOps {
+      eq: (col: string, val: string) => unknown;
+      in: (col: string, vals: string[]) => unknown;
+      or: (expr: string) => unknown;
+    }
+    const applyFilters = <T,>(q: T): T => {
+      let cur = q as unknown as SupabaseFilterOps;
+      if (year && year !== 'All') cur = cur.eq('year', year) as SupabaseFilterOps;
       if (branchAliases && branchAliases.length > 0) {
-        q = branchAliases.length === 1 ? q.eq('branch', branchAliases[0]) : q.in('branch', branchAliases);
+        cur = (branchAliases.length === 1 ? cur.eq('branch', branchAliases[0]) : cur.in('branch', branchAliases)) as SupabaseFilterOps;
       }
-      if (semester && semester !== 'All') q = q.eq('semester', semester);
-      if (subject && subject !== 'All') q = q.eq('subject', subject);
+      if (semester && semester !== 'All') cur = cur.eq('semester', semester) as SupabaseFilterOps;
+      if (subject && subject !== 'All') cur = cur.eq('subject', subject) as SupabaseFilterOps;
       if (search) {
         const clean = search
           .replace(/["\\\x00-\x1f]/g, ' ')
@@ -118,10 +127,10 @@ export async function GET(req: NextRequest) {
           .slice(0, 120);
         if (clean) {
           const quotedPattern = `"%${clean}%"`;
-          q = q.or(`title.ilike.${quotedPattern},subject.ilike.${quotedPattern},owner.ilike.${quotedPattern}`);
+          cur = cur.or(`title.ilike.${quotedPattern},subject.ilike.${quotedPattern},owner.ilike.${quotedPattern}`) as SupabaseFilterOps;
         }
       }
-      return q;
+      return cur as unknown as T;
     };
 
     if (countsOnly) {
@@ -152,7 +161,7 @@ export async function GET(req: NextRequest) {
     }
 
     const METADATA_COLUMNS = 'id, title, year, branch, semester, subject, code, pages, size, owner, file_url, file_path, created_at';
-    const allDocs: any[] = [];
+    const allDocs: Array<Record<string, unknown> & { created_at?: string; id?: string }> = [];
     const perTableFetchEnd = limit !== null ? offset + limit : null;
     const includeNotes = !type || type === 'All' || type === 'Notes';
     const includePyqs = !type || type === 'All' || type === 'PYQ' || type === 'PYQs';
@@ -180,7 +189,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Failed to load documents.' }, { status: 500 });
       }
       if (data) {
-        allDocs.push(...data.map((d: any) => ({ ...d, type: 'Notes' })));
+        allDocs.push(...data.map((d) => ({ ...d, type: 'Notes' })));
       }
     }
 
@@ -207,7 +216,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Failed to load documents.' }, { status: 500 });
       }
       if (data) {
-        allDocs.push(...data.map((d: any) => ({ ...d, type: 'PYQ' })));
+        allDocs.push(...data.map((d) => ({ ...d, type: 'PYQ' })));
       }
     }
 
@@ -246,7 +255,7 @@ export async function GET(req: NextRequest) {
           return NextResponse.json({ success: false, error: 'Failed to load documents.' }, { status: 500 });
         }
       } else if (data) {
-        allDocs.push(...data.map((d: any) => ({ ...d, type: 'Lab Manual' })));
+        allDocs.push(...data.map((d) => ({ ...d, type: 'Lab Manual' })));
       }
     }
 
@@ -294,7 +303,7 @@ export async function GET(req: NextRequest) {
       },
       { headers: publicCacheHeaders }
     );
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/documents GET error:', err);
     return NextResponse.json(
       { success: false, error: 'Error fetching documents.' },
@@ -497,14 +506,38 @@ export async function POST(req: NextRequest) {
         typeof driveProofToken === 'string' && driveProofToken.trim()
           ? verifySignedSessionToken(driveProofToken.trim(), 'coordinator')
           : null;
+      const consumedProofJtis: string[] = [];
+      const releaseConsumedProofs = async () => {
+        for (const jti of consumedProofJtis) {
+          await releaseSingleUseTokenPersistent(client, jti);
+        }
+      };
       for (const candidateDriveId of candidateDriveIds) {
         if (!existingDocDriveIds.has(candidateDriveId)) {
-          const expectedProofId = `rollback:${coordSession.id}:${candidateDriveId}`;
-          if (!proofPayload || proofPayload.id !== expectedProofId) {
+          const validProofId =
+            proofPayload?.id === `docproof:${coordSession.id}:${candidateDriveId}` ||
+            proofPayload?.id === `rollback:${coordSession.id}:${candidateDriveId}`;
+          if (!proofPayload || !validProofId || !proofPayload.jti) {
+            await releaseConsumedProofs();
             return NextResponse.json(
               { success: false, error: 'Forbidden. Missing verified upload proof for that Google Drive file.' },
               { status: 403 }
             );
+          }
+          if (!consumedProofJtis.includes(proofPayload.jti)) {
+            const consumed = await consumeSingleUseTokenPersistent(
+              client,
+              proofPayload.jti,
+              proofPayload.exp
+            );
+            if (!consumed) {
+              await releaseConsumedProofs();
+              return NextResponse.json(
+                { success: false, error: 'Forbidden. Upload proof token has already been used.' },
+                { status: 403 }
+              );
+            }
+            consumedProofJtis.push(proofPayload.jti);
           }
         }
         const escapedDriveId = escapeIlikePattern(candidateDriveId);
@@ -539,7 +572,8 @@ export async function POST(req: NextRequest) {
           ),
         ]);
         const lmDriveErr = lmDrive.error && !isMissingOptionalTable(lmDrive.error) ? lmDrive.error : null;
-        if (nDrive.error || pDrive.error || lmDriveErr || lDrive.error) {
+          if (nDrive.error || pDrive.error || lmDriveErr || lDrive.error) {
+          await releaseConsumedProofs();
           console.error(
             'Documents POST Drive-ID uniqueness lookup error:',
             nDrive.error || pDrive.error || lmDriveErr || lDrive.error
@@ -564,6 +598,7 @@ export async function POST(req: NextRequest) {
           }) ||
           (lDrive.data || []).some((r) => extractGoogleDriveFileId(r.link) === candidateDriveId);
         if (otherBranchRef) {
+          await releaseConsumedProofs();
           return NextResponse.json(
             { success: false, error: 'Forbidden. That Google Drive file is already linked to another document.' },
             { status: 403 }
@@ -595,19 +630,37 @@ export async function POST(req: NextRequest) {
       created_at: existingDoc?.created_at || new Date().toISOString(),
     };
 
-    let { data, error } = await client
-      .from(targetTable)
-      .upsert(payload, { onConflict: 'id' })
-      .select();
-
-    if (error) {
-      const insertFallback = await client
+    let data: Array<Record<string, unknown>> | null = null;
+    let error: { code?: string; message?: string } | null = null;
+    if (!existingDoc) {
+      const insertRes = await client
         .from(targetTable)
         .insert(payload)
         .select();
-      if (!insertFallback.error) {
-        data = insertFallback.data;
-        error = null;
+      data = insertRes.data;
+      error = insertRes.error;
+      if (error && error.code === '23505') {
+        return NextResponse.json(
+          { success: false, error: 'Document ID already exists.' },
+          { status: 409 }
+        );
+      }
+    } else {
+      let updateQuery = client
+        .from(targetTable)
+        .update(payload)
+        .eq('id', targetId);
+      if (!adminSession && coordSession) {
+        updateQuery = updateQuery.eq('year', coordSession.year);
+      }
+      const updateRes = await updateQuery.select();
+      data = updateRes.data;
+      error = updateRes.error;
+      if (!error && (!data || data.length === 0)) {
+        return NextResponse.json(
+          { success: false, error: 'Document could not be updated in your assigned scope.' },
+          { status: 403 }
+        );
       }
     }
 
@@ -641,7 +694,7 @@ export async function POST(req: NextRequest) {
       document: payload,
       data,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/documents POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while saving document.' },
@@ -839,7 +892,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, id: cleanId, title: cleanTitle });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/documents PATCH error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while updating document.' },
@@ -1159,7 +1212,7 @@ export async function DELETE(req: NextRequest) {
       driveNeedsScriptUpdate: driveResult.needsScriptUpdate,
       driveError: driveResult.error,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/documents DELETE error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while deleting document.' },

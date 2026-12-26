@@ -6,6 +6,16 @@ export type AllowedFileCategory = 'pdf' | 'image' | 'html' | 'pptx' | 'excel' | 
 export const ALLOWED_FILE_INPUT_ACCEPT =
   '.pdf,.png,.jpg,.jpeg,.webp,.gif,.html,.htm,.pptx,.ppt,.xlsx,.xls,.csv,.docx,.doc,.txt,application/pdf,image/png,image/jpeg,image/webp,image/gif,text/html,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,text/plain';
 
+const BLOCKED_DANGEROUS_EXTENSIONS = new Set([
+  'svg', 'svgz', 'exe', 'dll', 'msi', 'msp', 'com', 'bat', 'cmd', 'ps1', 'vbs', 'vbe',
+  'js', 'mjs', 'cjs', 'jse', 'wsf', 'wsh', 'hta', 'reg', 'lnk', 'pif', 'cpl', 'scr',
+  'apk', 'aab', 'jar', 'war', 'ear', 'class', 'dex', 'so', 'dylib', 'elf', 'bin',
+  'sh', 'bash', 'zsh', 'py', 'php', 'phtml', 'asp', 'aspx', 'jsp',
+  'docm', 'dotm', 'xlsm', 'xltm', 'xlam', 'pptm', 'potm', 'ppam', 'ppsm', 'sldm',
+  'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso', 'img', 'dmg', 'pkg', 'deb', 'rpm',
+  'xml', 'xhtml', 'mhtml', 'mht', 'swf',
+]);
+
 const ALLOWED_EXTENSIONS = new Set([
   'pdf',
   'png',
@@ -319,11 +329,18 @@ export function validateFileMetadataOnly(
   const normalizedMime = (mimeType || '').toLowerCase().split(';')[0].trim();
   let ext = getFileExtension(cleanName);
 
-  // Treat non-extension dot fragments (e.g. "Ch.1 Notes", "B.Tech", "v1.0") as extensionless when a valid allowed MIME is provided
+  if (ext && BLOCKED_DANGEROUS_EXTENSIONS.has(ext)) {
+    return {
+      valid: false,
+      error: `Blocked file extension (.${ext.toUpperCase()}): this file type is not permitted.`,
+    };
+  }
+
+  // Treat purely numeric or known prose fragments (e.g. "Ch.1", "v1.0", "B.Tech") as extensionless ONLY when paired with a non-dangerous fragment & allowed MIME
   const hasAllowedMime =
     Boolean(normalizedMime) &&
     Object.values(EXTENSION_MIME_MAP).some((entry) => entry.allowedMimes.includes(normalizedMime));
-  if (ext && !ALLOWED_EXTENSIONS.has(ext) && hasAllowedMime) {
+  if (ext && !ALLOWED_EXTENSIONS.has(ext) && hasAllowedMime && (/^\d+$/.test(ext) || ext === 'tech')) {
     ext = '';
   }
 
@@ -507,14 +524,23 @@ export function inspectOoxmlEntries(
   return null;
 }
 
-export function extractZipEntryNamesFromSlices(
-  headBytes: Uint8Array,
-  tailBytes?: Uint8Array
-): string[] | null {
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  const tailSource = tailBytes && tailBytes.length > 0 ? tailBytes : headBytes;
+export interface ZipCentralDirEntry {
+  name: string;
+  method: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
 
-  // Locate ZIP End-of-Central-Directory (PK\x05\x06) scanning backwards
+export interface ZipEocdMeta {
+  cdOffset: number;
+  cdSize: number;
+  totalEntries: number;
+  eocdOffsetInTail: number;
+}
+
+export function parseZipEocdMeta(tailSource: Uint8Array): ZipEocdMeta | null {
+  if (!tailSource || tailSource.length < 22) return null;
   for (let i = tailSource.length - 22; i >= 0; i--) {
     if (
       tailSource[i] === 0x50 &&
@@ -522,81 +548,110 @@ export function extractZipEntryNamesFromSlices(
       tailSource[i + 2] === 0x05 &&
       tailSource[i + 3] === 0x06
     ) {
+      const diskNum = tailSource[i + 4] | (tailSource[i + 5] << 8);
+      const cdDiskNum = tailSource[i + 6] | (tailSource[i + 7] << 8);
+      const totalEntries = tailSource[i + 10] | (tailSource[i + 11] << 8);
       const cdSize = (
         tailSource[i + 12] |
         (tailSource[i + 13] << 8) |
         (tailSource[i + 14] << 16) |
         (tailSource[i + 15] << 24)
       ) >>> 0;
-      const totalEntries = tailSource[i + 10] | (tailSource[i + 11] << 8);
-      if (cdSize > 0 && cdSize <= i && totalEntries > 0) {
-        let pos = i - cdSize;
-        const entries: string[] = [];
-        while (pos + 46 <= i && entries.length < 5000) {
-          if (
-            tailSource[pos] !== 0x50 ||
-            tailSource[pos + 1] !== 0x4b ||
-            tailSource[pos + 2] !== 0x01 ||
-            tailSource[pos + 3] !== 0x02
-          ) {
-            break;
-          }
-          const fnLen = tailSource[pos + 28] | (tailSource[pos + 29] << 8);
-          const exLen = tailSource[pos + 30] | (tailSource[pos + 31] << 8);
-          const cmLen = tailSource[pos + 32] | (tailSource[pos + 33] << 8);
-          if (pos + 46 + fnLen > i) break;
-          entries.push(decoder.decode(tailSource.subarray(pos + 46, pos + 46 + fnLen)));
-          pos += 46 + fnLen + exLen + cmLen;
-        }
-        if (entries.length > 0) return entries;
-      }
-      break;
-    }
-  }
-
-  // Fallback for huge ZIPs (>128 KB central directory): collect PK\x01\x02 from tail + PK\x03\x04 local headers from head
-  const fallback: string[] = [];
-  for (let p = 0; p + 46 <= tailSource.length && fallback.length < 5000; p++) {
-    if (
-      tailSource[p] === 0x50 &&
-      tailSource[p + 1] === 0x4b &&
-      tailSource[p + 2] === 0x01 &&
-      tailSource[p + 3] === 0x02
-    ) {
-      const fnLen = tailSource[p + 28] | (tailSource[p + 29] << 8);
-      if (fnLen > 0 && fnLen < 512 && p + 46 + fnLen <= tailSource.length) {
-        fallback.push(decoder.decode(tailSource.subarray(p + 46, p + 46 + fnLen)));
-      }
-    }
-  }
-  for (let p = 0; p + 30 <= headBytes.length && fallback.length < 5000; ) {
-    if (
-      headBytes[p] === 0x50 &&
-      headBytes[p + 1] === 0x4b &&
-      headBytes[p + 2] === 0x03 &&
-      headBytes[p + 3] === 0x04
-    ) {
-      const flags = headBytes[p + 6] | (headBytes[p + 7] << 8);
-      const compSize = (
-        headBytes[p + 18] |
-        (headBytes[p + 19] << 8) |
-        (headBytes[p + 20] << 16) |
-        (headBytes[p + 21] << 24)
+      const cdOffset = (
+        tailSource[i + 16] |
+        (tailSource[i + 17] << 8) |
+        (tailSource[i + 18] << 16) |
+        (tailSource[i + 19] << 24)
       ) >>> 0;
-      const fnLen = headBytes[p + 26] | (headBytes[p + 27] << 8);
-      const exLen = headBytes[p + 28] | (headBytes[p + 29] << 8);
-      if (fnLen > 0 && fnLen < 512 && p + 30 + fnLen <= headBytes.length) {
-        fallback.push(decoder.decode(headBytes.subarray(p + 30, p + 30 + fnLen)));
+      const commentLen = tailSource[i + 20] | (tailSource[i + 21] << 8);
+      // Require exact EOF alignment so trailing polyglot data or appended fake EOCDs cannot slip past
+      if (i + 22 + commentLen !== tailSource.length) {
+        continue;
       }
-      const skipData = (flags & 0x08) === 0 && compSize > 0 && compSize <= headBytes.length - (p + 30 + fnLen + exLen)
-        ? compSize
-        : 0;
-      p += Math.max(1, 30 + fnLen + exLen + skipData);
-    } else {
-      p += 1;
+      if (
+        diskNum !== 0 ||
+        cdDiskNum !== 0 ||
+        cdSize === 0 ||
+        cdSize === 0xffffffff ||
+        cdOffset === 0xffffffff ||
+        totalEntries === 0 ||
+        totalEntries === 0xffff
+      ) {
+        return null;
+      }
+      return { cdOffset, cdSize, totalEntries, eocdOffsetInTail: i };
     }
   }
-  return fallback.length > 0 ? fallback : null;
+  return null;
+}
+
+export function extractZipCentralDirectoryEntries(
+  cdBytes: Uint8Array,
+  expectedCount?: number
+): ZipCentralDirEntry[] | null {
+  if (!cdBytes || cdBytes.length < 46) return null;
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const entries: ZipCentralDirEntry[] = [];
+  let pos = 0;
+  const MAX_ZIP_ENTRIES = 20000;
+  while (pos + 46 <= cdBytes.length) {
+    if (entries.length >= MAX_ZIP_ENTRIES) return null;
+    if (
+      cdBytes[pos] !== 0x50 ||
+      cdBytes[pos + 1] !== 0x4b ||
+      cdBytes[pos + 2] !== 0x01 ||
+      cdBytes[pos + 3] !== 0x02
+    ) {
+      return null;
+    }
+    const method = cdBytes[pos + 10] | (cdBytes[pos + 11] << 8);
+    const compressedSize = (
+      cdBytes[pos + 20] |
+      (cdBytes[pos + 21] << 8) |
+      (cdBytes[pos + 22] << 16) |
+      (cdBytes[pos + 23] << 24)
+    ) >>> 0;
+    const uncompressedSize = (
+      cdBytes[pos + 24] |
+      (cdBytes[pos + 25] << 8) |
+      (cdBytes[pos + 26] << 16) |
+      (cdBytes[pos + 27] << 24)
+    ) >>> 0;
+    const fnLen = cdBytes[pos + 28] | (cdBytes[pos + 29] << 8);
+    const exLen = cdBytes[pos + 30] | (cdBytes[pos + 31] << 8);
+    const cmLen = cdBytes[pos + 32] | (cdBytes[pos + 33] << 8);
+    const localHeaderOffset = (
+      cdBytes[pos + 42] |
+      (cdBytes[pos + 43] << 8) |
+      (cdBytes[pos + 44] << 16) |
+      (cdBytes[pos + 45] << 24)
+    ) >>> 0;
+    if (pos + 46 + fnLen + exLen + cmLen > cdBytes.length) return null;
+    entries.push({
+      name: decoder.decode(cdBytes.subarray(pos + 46, pos + 46 + fnLen)),
+      method,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+    pos += 46 + fnLen + exLen + cmLen;
+  }
+  if (pos !== cdBytes.length) return null;
+  if (typeof expectedCount === 'number' && entries.length !== expectedCount) return null;
+  return entries.length > 0 ? entries : null;
+}
+
+export function extractZipEntryNamesFromSlices(
+  headBytes: Uint8Array,
+  tailBytes?: Uint8Array
+): string[] | null {
+  const tailSource = tailBytes && tailBytes.length > 0 ? tailBytes : headBytes;
+  const eocd = parseZipEocdMeta(tailSource);
+  if (!eocd) return null;
+  if (eocd.cdSize > eocd.eocdOffsetInTail) return null;
+  const cdSlice = tailSource.subarray(eocd.eocdOffsetInTail - eocd.cdSize, eocd.eocdOffsetInTail);
+  const entries = extractZipCentralDirectoryEntries(cdSlice, eocd.totalEntries);
+  return entries ? entries.map((e) => e.name) : null;
 }
 
 export interface Ole2HeaderInfo {
@@ -638,7 +693,7 @@ export async function collectOle2DirectoryBytes(
   totalSize?: number
 ): Promise<Uint8Array | null> {
   const info = parseOle2HeaderInfo(headBytes);
-  if (!info) return null;
+  if (!info || info.difatSectors.length === 0) return null;
   const { sectorSize, dirStartSector, difatSectors } = info;
   const fatEntriesPerSector = sectorSize >>> 2;
   const fatSectorCache = new Map<number, Uint8Array>();
@@ -660,16 +715,16 @@ export async function collectOle2DirectoryBytes(
   const getNextSector = async (curSector: number): Promise<number> => {
     const difatIdx = Math.floor(curSector / fatEntriesPerSector);
     const fatSectorIdx = difatSectors[difatIdx];
-    if (fatSectorIdx === undefined) return 0xfffffffe;
+    if (fatSectorIdx === undefined) return 0xffffffff;
     let fatSec = fatSectorCache.get(fatSectorIdx);
     if (!fatSec) {
       const fetched = await readSector(fatSectorIdx);
-      if (!fetched) return 0xfffffffe;
+      if (!fetched) return 0xffffffff;
       fatSec = fetched;
       fatSectorCache.set(fatSectorIdx, fatSec);
     }
     const entryOff = (curSector % fatEntriesPerSector) * 4;
-    if (entryOff + 4 > fatSec.length) return 0xfffffffe;
+    if (entryOff + 4 > fatSec.length) return 0xffffffff;
     return (
       (fatSec[entryOff] |
         (fatSec[entryOff + 1] << 8) |
@@ -683,8 +738,8 @@ export async function collectOle2DirectoryBytes(
   const visited = new Set<number>();
   let cur = dirStartSector;
   let totalRead = 0;
-  const MAX_DIR_BYTES = 131072;
-  const MAX_DIR_SECTORS = 32;
+  const MAX_DIR_BYTES = 524288;
+  const MAX_DIR_SECTORS = 128;
 
   while (
     cur !== 0xfffffffe &&
@@ -696,14 +751,14 @@ export async function collectOle2DirectoryBytes(
   ) {
     visited.add(cur);
     const secBytes = await readSector(cur);
-    if (!secBytes || secBytes.length === 0) break;
+    if (!secBytes || secBytes.length === 0) return null;
     chunks.push(secBytes);
     totalRead += secBytes.length;
-    if (difatSectors.length === 0) break;
     cur = await getNextSector(cur);
   }
 
-  if (chunks.length === 0) return null;
+  // Fail closed if FAT traversal did not reach ENDOFCHAIN cleanly
+  if (chunks.length === 0 || cur !== 0xfffffffe) return null;
   const merged = new Uint8Array(totalRead);
   let pos = 0;
   for (const c of chunks) {
@@ -711,11 +766,6 @@ export async function collectOle2DirectoryBytes(
     pos += c.length;
   }
   return merged;
-}
-
-export function parseOle2HeaderDirectoryOffset(headBytes: Uint8Array): { sectorSize: number; dirByteOffset: number } | null {
-  const info = parseOle2HeaderInfo(headBytes);
-  return info ? { sectorSize: info.sectorSize, dirByteOffset: info.dirByteOffset } : null;
 }
 
 export function inspectOle2DirectoryBytes(
@@ -781,10 +831,20 @@ export function inspectOle2DirectoryBytes(
 export function inspectPdfSafetyBytes(bytes: Uint8Array): FileValidationResult | null {
   if (!bytes || bytes.length === 0) return null;
   const ascii = new TextDecoder('latin1').decode(bytes);
-  if (/\/JavaScript\b|\/JS(?=\s*[\(<\[\/])|\/Launch\b|\/RichMedia\b|\/SubmitForm\b/.test(ascii)) {
+  const normalized = ascii.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) =>
+    String.fromCharCode(parseInt(hex, 16))
+  );
+  if (
+    /\/JavaScript\b|\/JS(?=\s*[\(<\[\/])|\/Launch\b|\/RichMedia\b|\/SubmitForm\b|\/EmbeddedFile\b/i.test(
+      normalized
+    ) ||
+    /\/(?:OpenAction|AA)\b[\s\S]{0,120}\/(?:JavaScript|JS|Launch|SubmitForm|ImportData)\b/i.test(
+      normalized
+    )
+  ) {
     return {
       valid: false,
-      error: 'Blocked PDF: active JavaScript, Launch, RichMedia, or SubmitForm action detected.',
+      error: 'Blocked PDF: active JavaScript, Launch, RichMedia, SubmitForm, or EmbeddedFile action detected.',
     };
   }
   return null;
@@ -797,9 +857,12 @@ export function inspectImageSafetyBytes(headBytes: Uint8Array, tailBytes?: Uint8
     if (
       lower.includes('<script') ||
       lower.includes('<?php') ||
+      lower.includes('<?=') ||
       /<svg(?:\s|>|\/)/i.test(lower) ||
       lower.includes('<!doctype html') ||
       /<html(?:\s|>)/i.test(lower) ||
+      /<iframe(?:\s|>|\/)/i.test(lower) ||
+      /\bon(?:error|load)\s*=/i.test(lower) ||
       lower.includes('javascript:')
     ) {
       return {
@@ -959,6 +1022,24 @@ export function inspectFileSignatureAndContent(
         error: 'Fake or corrupted .DOC rejected: invalid Microsoft Word document header.',
       };
     }
+    if (isOle2 && headBytes.length >= 512 && !parseOle2HeaderInfo(headBytes)) {
+      return {
+        valid: false,
+        error: 'Fake or corrupted .DOC rejected: invalid OLE2 header.',
+      };
+    }
+    if (isRtfDoc && /\\(?:object|objdata|objemb|objlink|objautlink)\b/i.test(headerAsciiPreview)) {
+      return {
+        valid: false,
+        error: 'Blocked .DOC RTF file: embedded OLE objects are not permitted.',
+      };
+    }
+    if (isWordXml && /<!(?:doctype|entity)\b/i.test(headerAsciiPreview)) {
+      return {
+        valid: false,
+        error: 'Blocked .DOC XML file: DOCTYPE/ENTITY directives are not permitted.',
+      };
+    }
     return metaCheck;
   }
 
@@ -974,6 +1055,18 @@ export function inspectFileSignatureAndContent(
       return {
         valid: false,
         error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid Microsoft Office binary header.`,
+      };
+    }
+    if (isOle2 && headBytes.length >= 512 && !parseOle2HeaderInfo(headBytes)) {
+      return {
+        valid: false,
+        error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid OLE2 header.`,
+      };
+    }
+    if (isSpreadsheetXml && /<!(?:doctype|entity)\b/i.test(headerAsciiPreview)) {
+      return {
+        valid: false,
+        error: 'Blocked .XLS XML file: DOCTYPE/ENTITY directives are not permitted.',
       };
     }
     return metaCheck;
@@ -1098,9 +1191,10 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
     }
 
     if (ext === 'doc' || ext === 'xls' || ext === 'ppt') {
-      const oleInfo = parseOle2HeaderInfo(headBytes);
-      if (oleInfo) {
-        if (oleInfo.dirByteOffset >= file.size) {
+      const hasOle2Magic = startsWithBytes(headBytes, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+      if (hasOle2Magic) {
+        const oleInfo = parseOle2HeaderInfo(headBytes);
+        if (!oleInfo || oleInfo.dirByteOffset >= file.size) {
           return {
             valid: false,
             error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid OLE2 directory offset.`,
@@ -1115,7 +1209,7 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
         if (!dirBytes) {
           return {
             valid: false,
-            error: `Corrupted .${ext.toUpperCase()} rejected: unable to read OLE2 directory.`,
+            error: `Corrupted .${ext.toUpperCase()} rejected: unable to read complete OLE2 directory.`,
           };
         }
         const oleErr = inspectOle2DirectoryBytes(dirBytes, ext);

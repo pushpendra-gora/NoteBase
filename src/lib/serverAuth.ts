@@ -174,6 +174,25 @@ export function resetLoginRateLimit(key: string): void {
   loginAttempts.delete(key);
 }
 
+const rateLimitLocks = new Map<string, Promise<unknown>>();
+
+async function withRateLimitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = rateLimitLocks.get(key) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const settled = next.then(
+    () => undefined,
+    () => undefined
+  );
+  rateLimitLocks.set(key, settled);
+  try {
+    return await next;
+  } finally {
+    if (rateLimitLocks.get(key) === settled) {
+      rateLimitLocks.delete(key);
+    }
+  }
+}
+
 /**
  * Distributed persistent rate-limit check backed by Supabase `auth_rate_limits`
  * (gracefully merges with fast local in-memory tracking).
@@ -183,8 +202,12 @@ export async function checkPersistentRateLimit(
   key: string,
   maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS
 ): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  const localLimit = isLoginRateLimited(key, maxAttempts);
+  if (!localLimit.allowed) {
+    return localLimit;
+  }
   if (!client) {
-    return isLoginRateLimited(key, maxAttempts);
+    return localLimit;
   }
 
   try {
@@ -195,12 +218,8 @@ export async function checkPersistentRateLimit(
       .limit(1)
       .maybeSingle();
 
-    if (error) {
-      return isLoginRateLimited(key, maxAttempts);
-    }
-
-    if (!data) {
-      return isLoginRateLimited(key, maxAttempts);
+    if (error || !data) {
+      return localLimit;
     }
 
     const now = Date.now();
@@ -213,8 +232,9 @@ export async function checkPersistentRateLimit(
     if (lockedUntilMs > 0 && lockedUntilMs <= now) {
       loginAttempts.delete(key);
       await client.from('auth_rate_limits').delete().eq('key', key);
+      return { allowed: true, retryAfterSec: 0 };
     }
-    return { allowed: true, retryAfterSec: 0 };
+    return isLoginRateLimited(key, maxAttempts);
   } catch {
     return isLoginRateLimited(key, maxAttempts);
   }
@@ -226,88 +246,175 @@ export async function recordPersistentFailedAttempt(
   maxAttempts = LOGIN_MAX_FAILED_ATTEMPTS,
   lockoutMs = LOGIN_LOCKOUT_WINDOW_MS
 ): Promise<{ locked: boolean; attemptsRemaining: number; retryAfterSec: number }> {
-  const local = recordFailedLoginAttempt(key, maxAttempts, lockoutMs);
-  if (!client) return local;
+  return withRateLimitLock(key, async () => {
+    const local = recordFailedLoginAttempt(key, maxAttempts, lockoutMs);
+    if (!client) return local;
 
-  try {
-    const MAX_CAS_ATTEMPTS = 3;
-    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
-      const now = Date.now();
-      const { data, error } = await client
-        .from('auth_rate_limits')
-        .select('attempts, locked_until, updated_at')
-        .eq('key', key)
-        .limit(1)
-        .maybeSingle();
+    try {
+      const MAX_CAS_ATTEMPTS = 8;
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const now = Date.now();
+        const { data, error } = await client
+          .from('auth_rate_limits')
+          .select('attempts, locked_until, updated_at')
+          .eq('key', key)
+          .limit(1)
+          .maybeSingle();
 
-      if (error) return local;
+        if (error) return local;
 
-      if (!data) {
-        const nextAttempts = Math.max(local.locked ? maxAttempts : 1, 1);
-        const nextResetAt = now + lockoutMs;
+        if (!data) {
+          const nextAttempts = Math.max(local.locked ? maxAttempts : 1, 1);
+          const nextResetAt = now + lockoutMs;
+          const locked = nextAttempts >= maxAttempts;
+
+          const { error: insertErr } = await client.from('auth_rate_limits').insert({
+            key,
+            attempts: nextAttempts,
+            locked_until: new Date(nextResetAt).toISOString(),
+            updated_at: new Date(now).toISOString(),
+          });
+
+          if (!insertErr) {
+            loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
+            return {
+              locked,
+              attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
+              retryAfterSec: locked ? Math.ceil(lockoutMs / 1000) : 0,
+            };
+          }
+
+          if (insertErr.code === '23505') {
+            continue;
+          }
+          return local;
+        }
+
+        const existingLockedUntil = data.locked_until ? new Date(data.locked_until).getTime() : 0;
+        const isWindowActive = existingLockedUntil > now;
+        const prevAttempts = isWindowActive ? Number(data.attempts || 0) : 0;
+        const nextAttempts = isWindowActive
+          ? Math.max(local.locked ? maxAttempts : 1, prevAttempts + 1)
+          : 1;
         const locked = nextAttempts >= maxAttempts;
+        const nextResetAt =
+          isWindowActive && !(locked && prevAttempts < maxAttempts)
+            ? existingLockedUntil
+            : now + lockoutMs;
 
-        const { error: insertErr } = await client.from('auth_rate_limits').insert({
-          key,
-          attempts: nextAttempts,
-          locked_until: new Date(nextResetAt).toISOString(),
-          updated_at: new Date(now).toISOString(),
-        });
+        const { data: casRows, error: casErr } = await client
+          .from('auth_rate_limits')
+          .update({
+            attempts: nextAttempts,
+            locked_until: new Date(nextResetAt).toISOString(),
+            updated_at: new Date(now).toISOString(),
+          })
+          .eq('key', key)
+          .eq('attempts', data.attempts)
+          .select('key');
 
-        if (!insertErr) {
+        if (casErr) return local;
+
+        if (Array.isArray(casRows) && casRows.length > 0) {
           loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
           return {
             locked,
             attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
-            retryAfterSec: locked ? Math.ceil(lockoutMs / 1000) : 0,
+            retryAfterSec: locked ? Math.max(1, Math.ceil((nextResetAt - now) / 1000)) : 0,
           };
         }
-
-        if (insertErr.code === '23505') {
-          continue;
-        }
-        return local;
       }
 
-      const existingLockedUntil = data.locked_until ? new Date(data.locked_until).getTime() : 0;
-      const isWindowActive = existingLockedUntil > now;
-      const prevAttempts = isWindowActive ? Number(data.attempts || 0) : 0;
-      const nextAttempts = isWindowActive
-        ? Math.max(local.locked ? maxAttempts : 1, prevAttempts + 1)
-        : 1;
-      const locked = nextAttempts >= maxAttempts;
-      const nextResetAt =
-        isWindowActive && !(locked && prevAttempts < maxAttempts)
-          ? existingLockedUntil
-          : now + lockoutMs;
+      return local;
+    } catch {
+      return local;
+    }
+  });
+}
 
-      const { data: casRows, error: casErr } = await client
-        .from('auth_rate_limits')
-        .update({
-          attempts: nextAttempts,
-          locked_until: new Date(nextResetAt).toISOString(),
-          updated_at: new Date(now).toISOString(),
-        })
-        .eq('key', key)
-        .eq('attempts', data.attempts)
-        .select('key');
-
-      if (casErr) return local;
-
-      if (Array.isArray(casRows) && casRows.length > 0) {
-        loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
-        return {
-          locked,
-          attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
-          retryAfterSec: locked ? Math.max(1, Math.ceil((nextResetAt - now) / 1000)) : 0,
-        };
-      }
+export async function consumePersistentRateLimitSlot(
+  client: SupabaseClient | null,
+  key: string,
+  maxAttempts: number,
+  windowMs: number
+): Promise<{ allowed: boolean; retryAfterSec: number }> {
+  return withRateLimitLock(key, async () => {
+    const preCheck = await checkPersistentRateLimit(client, key, maxAttempts);
+    if (!preCheck.allowed) {
+      return preCheck;
+    }
+    const local = recordFailedLoginAttempt(key, maxAttempts, windowMs);
+    if (!client) {
+      return {
+        allowed: true,
+        retryAfterSec: 0,
+      };
     }
 
-    return local;
-  } catch {
-    return local;
-  }
+    try {
+      const MAX_CAS_ATTEMPTS = 8;
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const now = Date.now();
+        const { data, error } = await client
+          .from('auth_rate_limits')
+          .select('attempts, locked_until')
+          .eq('key', key)
+          .limit(1)
+          .maybeSingle();
+
+        if (error) break;
+
+        if (!data) {
+          const nextResetAt = now + windowMs;
+          const { error: insertErr } = await client.from('auth_rate_limits').insert({
+            key,
+            attempts: 1,
+            locked_until: new Date(nextResetAt).toISOString(),
+            updated_at: new Date(now).toISOString(),
+          });
+          if (!insertErr) {
+            loginAttempts.set(key, { count: 1, resetAt: nextResetAt });
+            return { allowed: true, retryAfterSec: 0 };
+          }
+          if (insertErr.code === '23505') continue;
+          break;
+        }
+
+        const existingLockedUntil = data.locked_until ? new Date(data.locked_until).getTime() : 0;
+        const isWindowActive = existingLockedUntil > now;
+        const prevAttempts = isWindowActive ? Number(data.attempts || 0) : 0;
+        if (isWindowActive && prevAttempts >= maxAttempts) {
+          const retryAfterSec = Math.max(1, Math.ceil((existingLockedUntil - now) / 1000));
+          loginAttempts.set(key, { count: prevAttempts, resetAt: existingLockedUntil });
+          return { allowed: false, retryAfterSec };
+        }
+
+        const nextAttempts = isWindowActive ? prevAttempts + 1 : 1;
+        const nextResetAt = isWindowActive ? existingLockedUntil : now + windowMs;
+        const { data: casRows, error: casErr } = await client
+          .from('auth_rate_limits')
+          .update({
+            attempts: nextAttempts,
+            locked_until: new Date(nextResetAt).toISOString(),
+            updated_at: new Date(now).toISOString(),
+          })
+          .eq('key', key)
+          .eq('attempts', data.attempts)
+          .select('key');
+
+        if (casErr) break;
+        if (Array.isArray(casRows) && casRows.length > 0) {
+          loginAttempts.set(key, { count: nextAttempts, resetAt: nextResetAt });
+          return { allowed: true, retryAfterSec: 0 };
+        }
+      }
+    } catch {}
+
+    return {
+      allowed: !local.locked || maxAttempts <= 1,
+      retryAfterSec: local.retryAfterSec,
+    };
+  });
 }
 
 export async function resetPersistentRateLimit(
@@ -320,31 +427,6 @@ export async function resetPersistentRateLimit(
     await client.from('auth_rate_limits').delete().eq('key', key);
   } catch {
     // Non-fatal cleanup
-  }
-}
-
-export async function isSingleUseTokenConsumedPersistent(
-  client: SupabaseClient | null,
-  jti: string
-): Promise<boolean> {
-  if (!jti) return true;
-  if (isSessionTokenRevoked(jti)) return true;
-  if (!client) return false;
-
-  try {
-    const { data, error } = await client
-      .from('auth_rate_limits')
-      .select('key')
-      .eq('key', `upload_jti:${jti}`)
-      .limit(1)
-      .maybeSingle();
-    if (error) {
-      // Fail closed if persistence verification errors out
-      return true;
-    }
-    return Boolean(data);
-  } catch {
-    return true;
   }
 }
 
@@ -433,7 +515,7 @@ export function timingSafeEqualString(a: string, b: string): boolean {
   return crypto.timingSafeEqual(aMac, bMac);
 }
 
-export async function safeReadJsonBody<T = Record<string, any>>(
+export async function safeReadJsonBody<T = Record<string, unknown>>(
   req: NextRequest,
   maxBytes = 256 * 1024
 ): Promise<{ ok: true; body: T } | { ok: false }> {
@@ -542,15 +624,6 @@ function scryptDeriveAsync(
   });
 }
 
-export function hashPassword(plain: string): string {
-  if (typeof plain !== 'string' || plain.includes('\0') || !plain) {
-    throw new Error('Invalid password input.');
-  }
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(plain, salt, 64, SCRYPT_OPTIONS).toString('hex');
-  return `$scrypt$N=${SCRYPT_OPTIONS.N},r=${SCRYPT_OPTIONS.r},p=${SCRYPT_OPTIONS.p}$${salt}$${derived}`;
-}
-
 export async function hashPasswordAsync(plain: string): Promise<string> {
   if (typeof plain !== 'string' || plain.includes('\0') || !plain) {
     throw new Error('Invalid password input.');
@@ -562,59 +635,6 @@ export async function hashPasswordAsync(plain: string): Promise<string> {
 
 export function isLatestPasswordHashFormat(stored: string): boolean {
   return typeof stored === 'string' && stored.startsWith(`$scrypt$N=${SCRYPT_OPTIONS.N},r=${SCRYPT_OPTIONS.r},p=${SCRYPT_OPTIONS.p}$`);
-}
-
-export function verifyPassword(plain: string, stored: string): boolean {
-  if (typeof plain !== 'string' || typeof stored !== 'string') return false;
-  if (plain.includes('\0') || stored.includes('\0')) return false;
-  if (!plain || !stored.trim()) return false;
-
-  const cleanStored = stored.trim();
-
-  if (cleanStored.startsWith('$scrypt$')) {
-    const parts = cleanStored.split('$');
-    // ['', 'scrypt', 'N=65536,r=8,p=1', '<salt>', '<hex>']
-    if (parts.length !== 5) return false;
-    const [, , paramStr, salt, hexHash] = parts;
-    const params: Record<string, number> = {};
-    for (const seg of paramStr.split(',')) {
-      const [k, v] = seg.split('=');
-      if (k && v) params[k] = Number(v);
-    }
-    if (!Number.isFinite(params.N) || !Number.isFinite(params.r) || !Number.isFinite(params.p)) {
-      return false;
-    }
-    try {
-      const derived = crypto.scryptSync(plain, salt, 64, {
-        N: params.N,
-        r: params.r,
-        p: params.p,
-        maxmem: 256 * 1024 * 1024,
-      });
-      const expected = Buffer.from(hexHash, 'hex');
-      if (derived.length !== expected.length) return false;
-      return crypto.timingSafeEqual(derived, expected);
-    } catch {
-      return false;
-    }
-  }
-
-  if (cleanStored.startsWith('scrypt$')) {
-    const parts = cleanStored.split('$');
-    if (parts.length !== 3) return false;
-    const [, salt, hexHash] = parts;
-    try {
-      const derived = crypto.scryptSync(plain, salt, 64);
-      const expected = Buffer.from(hexHash, 'hex');
-      if (derived.length !== expected.length) return false;
-      return crypto.timingSafeEqual(derived, expected);
-    } catch {
-      return false;
-    }
-  }
-
-  // Legacy plaintext compatibility with fixed-length HMAC comparison
-  return timingSafeEqualString(plain, cleanStored);
 }
 
 export async function verifyPasswordAsync(plain: string, stored: string): Promise<boolean> {
@@ -744,9 +764,10 @@ export function verifySignedSessionToken(
   }
 }
 
-export function isMissingSessionColumnError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
+export function isMissingSessionColumnError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     code === '42703' ||
     code === 'PGRST204' ||
@@ -853,10 +874,6 @@ export function getAdminSession(req: NextRequest): SessionPayload | null {
 export function getCoordinatorSession(req: NextRequest): SessionPayload | null {
   const token = req.cookies.get(COORDINATOR_COOKIE_NAME)?.value;
   return verifySignedSessionToken(token, 'coordinator');
-}
-
-export function getStaffSession(req: NextRequest): SessionPayload | null {
-  return getAdminSession(req) || getCoordinatorSession(req);
 }
 
 export function isValidGoogleScriptUrl(rawUrl: string): boolean {

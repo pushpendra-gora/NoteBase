@@ -572,6 +572,13 @@ function buildEffectiveFilter(
  * on Windows desktop `.exe`, selectable/copyable PDF text (`TextLayer`), Highlight,
  * Brush, Shapes, Text Notes, Page Customization, Export Annotated PDF, and offline disk sync.
  */
+type PdfJsDocumentProxy = Awaited<
+  ReturnType<typeof import('pdfjs-dist/legacy/build/pdf.mjs')['getDocument']>['promise']
+> & {
+  destroy?: () => Promise<void>;
+};
+type PdfJsPageProxy = Awaited<ReturnType<PdfJsDocumentProxy['getPage']>>;
+
 export default function DarkPdfCanvasViewer({
   docId,
   docTitle,
@@ -595,7 +602,7 @@ export default function DarkPdfCanvasViewer({
   const annCanvasRefs = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const renderedPagesRef = useRef<Set<number>>(new Set());
   const renderTasksRef = useRef<Set<{ cancel: () => void }>>(new Set());
-  const pdfDocRef = useRef<any>(null);
+  const pdfDocRef = useRef<PdfJsDocumentProxy | null>(null);
   const pdfBytesRef = useRef<Uint8Array | null>(null);
   const lastContainerWidthRef = useRef<number>(0);
 
@@ -710,6 +717,9 @@ export default function DarkPdfCanvasViewer({
     [docId, enableAnnotations, persistWorkspaceNow]
   );
 
+  const scheduleAutoSaveRef = useRef(scheduleAutoSave);
+  scheduleAutoSaveRef.current = scheduleAutoSave;
+
   const updateCustomPrefs = useCallback(
     (updater: (prev: Required<PdfViewerCustomPrefs>) => Required<PdfViewerCustomPrefs>) => {
       hasUserEditedPrefsRef.current = true;
@@ -755,7 +765,7 @@ export default function DarkPdfCanvasViewer({
           resolvedStrokes = [...loaded.strokes, ...strokesRef.current];
           strokesRef.current = resolvedStrokes;
           setStrokes(resolvedStrokes);
-          scheduleAutoSave(resolvedStrokes, customPrefsRef.current);
+          scheduleAutoSaveRef.current(resolvedStrokes, customPrefsRef.current);
         } else {
           resolvedStrokes = strokesRef.current;
         }
@@ -1049,21 +1059,23 @@ export default function DarkPdfCanvasViewer({
     };
 
     void loadPdf();
+    const renderTasks = renderTasksRef.current;
+    const textLayerTasks = textLayerTasksRef.current;
 
     return () => {
       cancelled = true;
-      renderTasksRef.current.forEach((task) => {
+      renderTasks.forEach((task) => {
         try {
           task.cancel();
         } catch {}
       });
-      renderTasksRef.current.clear();
-      textLayerTasksRef.current.forEach((tl) => {
+      renderTasks.clear();
+      textLayerTasks.forEach((tl) => {
         try {
           tl.cancel();
         } catch {}
       });
-      textLayerTasksRef.current.clear();
+      textLayerTasks.clear();
       const loadedDoc = pdfDocRef.current;
       pdfDocRef.current = null;
       pdfBytesRef.current = null;
@@ -1129,7 +1141,7 @@ export default function DarkPdfCanvasViewer({
       epochInFlight.add(pageNum);
 
       let renderTask: { promise: Promise<void>; cancel: () => void } | null = null;
-      let pageObj: any = null;
+      let pageObj: PdfJsPageProxy | null = null;
       try {
         const page = await pdfDoc.getPage(pageNum);
         pageObj = page;
@@ -1170,7 +1182,7 @@ export default function DarkPdfCanvasViewer({
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        const task = page.render({ canvasContext: ctx, viewport: renderVp });
+        const task = page.render({ canvas, canvasContext: ctx, viewport: renderVp });
         renderTask = task;
         renderTasksRef.current.add(task);
         await task.promise;
@@ -1242,14 +1254,15 @@ export default function DarkPdfCanvasViewer({
       for (let i = initialCount + 1; i <= pages.length; i++) {
         void renderPageNumber(i);
       }
+      const fallbackRenderTasks = renderTasksRef.current;
       return () => {
         cancelled = true;
-        renderTasksRef.current.forEach((task) => {
+        fallbackRenderTasks.forEach((task) => {
           try {
             task.cancel();
           } catch {}
         });
-        renderTasksRef.current.clear();
+        fallbackRenderTasks.clear();
       };
     }
 
@@ -1282,15 +1295,16 @@ export default function DarkPdfCanvasViewer({
     canvasRefs.current.forEach((canvasEl) => {
       if (canvasEl) observer.observe(canvasEl);
     });
+    const renderTasks = renderTasksRef.current;
 
     return () => {
       cancelled = true;
-      renderTasksRef.current.forEach((task) => {
+      renderTasks.forEach((task) => {
         try {
           task.cancel();
         } catch {}
       });
-      renderTasksRef.current.clear();
+      renderTasks.clear();
       observer.disconnect();
     };
   }, [pdfDocVersion, pages.length, resizeTick, zoomPercent, customPrefs.rotation, enableTextSelection]);

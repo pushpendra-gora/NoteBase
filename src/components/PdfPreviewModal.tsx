@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import Image from 'next/image';
 import {
   AlertCircle,
   Check,
@@ -39,6 +40,8 @@ import {
   mimeTypeToExtension,
 } from '../lib/fileValidation';
 import {
+  NoteBaseAndroidBridge,
+  NoteBaseWindow,
   fetchViaDesktopCache,
   getDesktopCacheConfig,
   getOfflineFileBlob,
@@ -82,9 +85,9 @@ interface PdfPreviewModalProps {
   onWebLoaded?: (docId: string, isOfflineCached?: boolean) => void;
 }
 
-function getAndroidBridge(): any {
-  if (typeof window !== 'undefined' && (window as any).NoteBaseAndroid) {
-    return (window as any).NoteBaseAndroid;
+function getAndroidBridge(): NoteBaseAndroidBridge | null {
+  if (typeof window !== 'undefined') {
+    return (window as NoteBaseWindow).NoteBaseAndroid || null;
   }
   return null;
 }
@@ -268,9 +271,25 @@ export default function PdfPreviewModal({
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const [isReaderFullscreen, setIsReaderFullscreen] = useState(false);
+  const [desktopBridgeTick, setDesktopBridgeTick] = useState(0);
+  const desktopBridgeActive = useMemo(() => {
+    void desktopBridgeTick;
+    return isDesktopCacheBridgeActive();
+  }, [desktopBridgeTick]);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
+  const docDarkActiveRef = useRef(docDarkActive);
+  docDarkActiveRef.current = docDarkActive;
   const modalRootRef = useRef<HTMLDivElement>(null);
   const enteredNativeFsRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onDesktopBridgeReady = () => setDesktopBridgeTick((v) => v + 1);
+    window.addEventListener('notebase-desktop-bridge-ready', onDesktopBridgeReady);
+    return () => {
+      window.removeEventListener('notebase-desktop-bridge-ready', onDesktopBridgeReady);
+    };
+  }, []);
   const [cachedMimeState, setCachedMimeState] = useState<{
     docId: string | null;
     mime: string | null;
@@ -330,7 +349,7 @@ export default function PdfPreviewModal({
       doc
         ? detectPreviewFileCategory(doc.title, doc.file_url, doc.file_path, cachedMimeHint || undefined)
         : 'pdf',
-    [doc?.title, doc?.file_url, doc?.file_path, cachedMimeHint]
+    [doc, cachedMimeHint]
   );
   const docExtension = useMemo(
     () => getDocExtension(doc) || mimeTypeToExtension(cachedMimeHint || undefined),
@@ -371,7 +390,9 @@ export default function PdfPreviewModal({
     const fg = docDarkActive ? '#f4f4f5' : '#0f172a';
     const muted = docDarkActive ? '#a1a1aa' : '#475569';
     const link = docDarkActive ? '#93c5fd' : '#2563eb';
-    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+    const cspMeta =
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">';
+    return `<!doctype html><html><head><meta charset="utf-8">${cspMeta}<meta name="viewport" content="width=device-width,initial-scale=1"><style>
       *{box-sizing:border-box}
       html,body{margin:0;padding:0;background:${bg};color:${fg};font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.65;-webkit-font-smoothing:antialiased}
       main{max-width:820px;margin:0 auto;padding:24px 20px 48px}
@@ -428,8 +449,9 @@ export default function PdfPreviewModal({
   useEffect(() => {
     if (!doc || typeof window === 'undefined') return;
     let isDocEffectActive = true;
-    const prevModalHandler = (window as any).__closeNoteBaseModalIfOpen;
-    const prevPdfHandler = (window as any).__closeNoteBasePdfIfOpen;
+    const nbWin = window as NoteBaseWindow;
+    const prevModalHandler = nbWin.__closeNoteBaseModalIfOpen;
+    const prevPdfHandler = nbWin.__closeNoteBasePdfIfOpen;
 
     const closeThisPdf = () => {
       try {
@@ -452,27 +474,27 @@ export default function PdfPreviewModal({
 
     const nextModalHandler = wrapHandler(prevModalHandler);
     const nextPdfHandler = wrapHandler(prevPdfHandler);
-    (window as any).__closeNoteBaseModalIfOpen = nextModalHandler;
-    (window as any).__closeNoteBasePdfIfOpen = nextPdfHandler;
+    nbWin.__closeNoteBaseModalIfOpen = nextModalHandler;
+    nbWin.__closeNoteBasePdfIfOpen = nextPdfHandler;
 
     return () => {
       isDocEffectActive = false;
-      if ((window as any).__closeNoteBaseModalIfOpen === nextModalHandler) {
+      if (nbWin.__closeNoteBaseModalIfOpen === nextModalHandler) {
         if (prevModalHandler) {
-          (window as any).__closeNoteBaseModalIfOpen = prevModalHandler;
+          nbWin.__closeNoteBaseModalIfOpen = prevModalHandler;
         } else {
-          delete (window as any).__closeNoteBaseModalIfOpen;
+          delete nbWin.__closeNoteBaseModalIfOpen;
         }
       }
-      if ((window as any).__closeNoteBasePdfIfOpen === nextPdfHandler) {
+      if (nbWin.__closeNoteBasePdfIfOpen === nextPdfHandler) {
         if (prevPdfHandler) {
-          (window as any).__closeNoteBasePdfIfOpen = prevPdfHandler;
+          nbWin.__closeNoteBasePdfIfOpen = prevPdfHandler;
         } else {
-          delete (window as any).__closeNoteBasePdfIfOpen;
+          delete nbWin.__closeNoteBasePdfIfOpen;
         }
       }
     };
-  }, [doc?.id]);
+  }, [doc]);
 
   const getTouchesDistance = (e: React.TouchEvent) => {
     if (e.touches.length < 2) return 0;
@@ -578,7 +600,8 @@ export default function PdfPreviewModal({
   };
 
   useEffect(() => {
-    (window as any).onNativePinchZoom = (scaleFactor: number) => {
+    const nbWin = window as NoteBaseWindow;
+    nbWin.onNativePinchZoom = (scaleFactor: number) => {
       if (!doc) return;
       if (typeof scaleFactor !== 'number' || isNaN(scaleFactor)) return;
       const target = zoomLevelFloatRef.current * scaleFactor;
@@ -589,9 +612,9 @@ export default function PdfPreviewModal({
       setPanPosition((prev) => (rounded <= 100 ? { x: 0, y: 0 } : clampPan(prev.x, prev.y, rounded)));
     };
     return () => {
-      delete (window as any).onNativePinchZoom;
+      delete nbWin.onNativePinchZoom;
     };
-  }, [doc?.id]);
+  }, [doc]);
 
   useEffect(() => {
     if (!doc) {
@@ -685,9 +708,10 @@ export default function PdfPreviewModal({
       }
       return new Promise((resolve) => {
         const requestId = `drv_${doc.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const chunkMap = ((window as any).__directDriveChunks ||= {});
-        const readyMap = ((window as any).__directDriveReady ||= {});
-        const errMap = ((window as any).__directDriveError ||= {});
+        const nbWin = window as NoteBaseWindow;
+        const chunkMap = (nbWin.__directDriveChunks ||= {});
+        const readyMap = (nbWin.__directDriveReady ||= {});
+        const errMap = (nbWin.__directDriveError ||= {});
         let settled = false;
         let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
@@ -762,22 +786,22 @@ export default function PdfPreviewModal({
           teardown(null);
         };
 
-        if (!(window as any).__onDirectDriveHookInstalled) {
-          (window as any).__onDirectDriveHookInstalled = true;
-          (window as any).onDirectDriveFileChunk = (
+        if (!nbWin.__onDirectDriveHookInstalled) {
+          nbWin.__onDirectDriveHookInstalled = true;
+          nbWin.onDirectDriveFileChunk = (
             id: string,
             b64Chunk: string,
             idx: number,
             total: number,
             mime: string
           ) => {
-            (window as any).__directDriveChunks?.[id]?.(b64Chunk, idx, total, mime);
+            nbWin.__directDriveChunks?.[id]?.(b64Chunk, idx, total, mime);
           };
-          (window as any).onDirectDriveFileReady = (id: string, b64: string, mime: string) => {
-            (window as any).__directDriveReady?.[id]?.(b64, mime);
+          nbWin.onDirectDriveFileReady = (id: string, b64: string, mime: string) => {
+            nbWin.__directDriveReady?.[id]?.(b64, mime);
           };
-          (window as any).onDirectDriveFileError = (id: string) => {
-            (window as any).__directDriveError?.[id]?.();
+          nbWin.onDirectDriveFileError = (id: string) => {
+            nbWin.__directDriveError?.[id]?.();
           };
         }
 
@@ -841,8 +865,20 @@ export default function PdfPreviewModal({
           if (!blob || blob.size <= 0) continue;
           if (expectedCategory === 'pdf') {
             const headBuf = await blob.slice(0, 16).arrayBuffer();
-            const headStr = new TextDecoder().decode(headBuf);
-            if (!headStr.includes('%PDF-')) continue;
+            const bytes = new Uint8Array(headBuf);
+            const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+            const headStr = new TextDecoder('latin1').decode(bytes);
+            if (!(headStr.startsWith('%PDF-') || (hasBom && headStr.slice(3).startsWith('%PDF-')))) continue;
+          }
+          if (expectedCategory === 'image') {
+            if (ct.includes('svg') || blob.type.toLowerCase() === 'image/svg+xml') continue;
+            const headBytes = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+            const headAscii = new TextDecoder('latin1').decode(headBytes);
+            const isPng = headBytes.length >= 8 && headBytes[0] === 0x89 && headBytes[1] === 0x50 && headBytes[2] === 0x4e && headBytes[3] === 0x47;
+            const isJpg = headBytes.length >= 3 && headBytes[0] === 0xff && headBytes[1] === 0xd8 && headBytes[2] === 0xff;
+            const isGif = headAscii.startsWith('GIF87a') || headAscii.startsWith('GIF89a');
+            const isWebp = headBytes.length >= 12 && headAscii.startsWith('RIFF') && headAscii.slice(8, 12) === 'WEBP';
+            if (!isPng && !isJpg && !isGif && !isWebp) continue;
           }
           if (expectedCategory === 'text' || expectedCategory === 'html') {
             const headBuf = await blob.slice(0, 2048).arrayBuffer();
@@ -952,7 +988,10 @@ export default function PdfPreviewModal({
       setIsIframeLoading(Boolean(rawUrl));
 
       (async () => {
-        const cached = await getOfflineFileBlob(doc.id);
+        const expectedImageMime = docExtension && docExtension !== 'pdf'
+          ? `image/${docExtension === 'jpg' ? 'jpeg' : docExtension}`
+          : 'image/png';
+        const cached = await getOfflineFileBlob(doc.id, expectedImageMime);
         if (cancelled) return;
         if (cached) {
           markDocAsCachedOffline(doc.id);
@@ -1441,7 +1480,7 @@ export default function PdfPreviewModal({
           }
           return;
         }
-        if (!isApp && rawUrl && isDesktopCacheBridgeActive()) {
+        if (!isApp && rawUrl && desktopBridgeActive) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'pdf',
@@ -1544,13 +1583,14 @@ export default function PdfPreviewModal({
         };
       };
 
-      (window as any).onNativePdfProgress = (docId: string, pct: number) => {
+      const nbWin = window as NoteBaseWindow;
+      nbWin.onNativePdfProgress = (docId: string, pct: number) => {
         if (docId === doc.id) {
           setNativePdfProgress(Math.max(0, Math.min(100, pct)));
         }
       };
 
-      (window as any).onNativePdfReady = (
+      nbWin.onNativePdfReady = (
         docId: string,
         fromCache?: boolean,
         pageCount?: number,
@@ -1562,7 +1602,7 @@ export default function PdfPreviewModal({
         onNativeReadyRef.current?.(docId, fromCache, pageCount, fileSizeBytes);
       };
 
-      (window as any).onNativePdfFallback = (docId: string) => {
+      nbWin.onNativePdfFallback = (docId: string) => {
         if (docId !== doc.id) return;
         setUseWebPdfFallback(true);
         if (isDeviceOffline()) {
@@ -1589,10 +1629,10 @@ export default function PdfPreviewModal({
         if (cancelled) return;
         const ratios = computeRatios();
         try {
-          activeBridge.setPdfDarkMode?.(docDarkActive);
-          activeBridge.openNativePdf(doc.id, cacheFetchUrl, ratios.left, ratios.top, ratios.width, ratios.height);
+          activeBridge.setPdfDarkMode?.(docDarkActiveRef.current);
+          activeBridge.openNativePdf?.(doc.id, cacheFetchUrl, ratios.left, ratios.top, ratios.width, ratios.height);
         } catch {
-          (window as any).onNativePdfFallback?.(doc.id);
+          nbWin.onNativePdfFallback?.(doc.id);
         }
       });
 
@@ -1615,9 +1655,9 @@ export default function PdfPreviewModal({
         window.cancelAnimationFrame(rafId);
         window.removeEventListener('resize', syncBounds);
         if (ro) ro.disconnect();
-        delete (window as any).onNativePdfProgress;
-        delete (window as any).onNativePdfReady;
-        delete (window as any).onNativePdfFallback;
+        delete nbWin.onNativePdfProgress;
+        delete nbWin.onNativePdfReady;
+        delete nbWin.onNativePdfFallback;
         try {
           activeBridge.closeNativePdf?.();
         } catch {}
@@ -1630,7 +1670,7 @@ export default function PdfPreviewModal({
       cleanupEffect();
       cleanupNativeListeners?.();
     };
-  }, [doc?.id, doc?.file_url, doc?.file_path, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved]);
+  }, [doc, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved, docExtension, desktopBridgeActive]);
 
   // Sync client-side native Android PDF dark mode whenever doc or reader toggle changes
   useEffect(() => {
@@ -1638,7 +1678,7 @@ export default function PdfPreviewModal({
     try {
       getAndroidBridge()?.setPdfDarkMode?.(docDarkActive);
     } catch {}
-  }, [doc?.id, docDarkActive]);
+  }, [doc, docDarkActive]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -2258,9 +2298,12 @@ export default function PdfPreviewModal({
                         className="w-full h-full flex-1 border-0 bg-white rounded-lg"
                       />
                     ) : currentImageSrc ? (
-                      <img
+                      <Image
                         src={currentImageSrc}
                         alt={doc.title}
+                        width={1200}
+                        height={1600}
+                        unoptimized
                         draggable={false}
                         style={docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
                         onLoad={() => {
@@ -2290,7 +2333,7 @@ export default function PdfPreviewModal({
                             setPreviewError('Image could not be loaded for inline preview.');
                           }
                         }}
-                        className="max-w-full max-h-full object-contain rounded-lg shadow-xl select-none"
+                        className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg shadow-xl select-none"
                       />
                     ) : null}
                   </div>

@@ -26,6 +26,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +36,7 @@ import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 
 /**
@@ -235,7 +237,7 @@ public class PdfCacheManager {
                     || "docs.google.com".equals(lower)
                     || "docs.googleusercontent.com".equals(lower)
                     || lower.matches("^lh\\d+\\.googleusercontent\\.com$")
-                    || (lower.startsWith("doc-") && lower.endsWith(".googleusercontent.com"))
+                    || lower.matches("^doc-[a-z0-9-]+\\.googleusercontent\\.com$")
                     || lower.endsWith(".supabase.co")
                     || lower.endsWith(".supabase.in")
                     || "notebase-sigma.vercel.app".equals(lower);
@@ -1072,7 +1074,7 @@ public class PdfCacheManager {
                                     if (contentLength > 0 && totalWritten < contentLength) {
                                         break;
                                     }
-                                    if (tempDl.length() <= 50L * 1024L * 1024L && hasDangerousPackageInFile(tempDl, headerSlice)) {
+                                    if (hasDangerousPackageInFile(tempDl, headerSlice)) {
                                         break;
                                     }
                                     String targetNameForMime = effectiveDesiredName;
@@ -1191,6 +1193,11 @@ public class PdfCacheManager {
         String resolvedMime = (mimeType != null && !mimeType.trim().isEmpty())
                 ? mimeType.split(";")[0].trim()
                 : "application/octet-stream";
+        String lowerMime = resolvedMime.toLowerCase(Locale.US);
+        boolean isPlainText = "text/plain".equals(lowerMime) || "text/csv".equals(lowerMime);
+        if (!isSafeBytesForDownload(data, isPlainText)) {
+            return false;
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = appContext.getContentResolver();
@@ -1347,6 +1354,11 @@ public class PdfCacheManager {
         return "application/pdf";
     }
 
+    public static boolean isSafeBytesForDownload(byte[] bytes, boolean allowTextPrefixes) {
+        if (bytes == null || bytes.length == 0) return false;
+        return !hasBlockedExecutableMagic(bytes, allowTextPrefixes) && !hasDangerousPackageInBytes(bytes);
+    }
+
     private static boolean hasBlockedExecutableMagic(byte[] bytes) {
         return hasBlockedExecutableMagic(bytes, false);
     }
@@ -1354,6 +1366,17 @@ public class PdfCacheManager {
     private static boolean hasBlockedExecutableMagic(byte[] bytes, boolean allowTextPrefixes) {
         if (bytes == null || bytes.length < 2) return false;
         if (!allowTextPrefixes && bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
+        if (bytes[0] == 0x4D && bytes[1] == 0x5A && bytes.length >= 64) {
+            int peOffset = (bytes[0x3C] & 0xFF)
+                    | ((bytes[0x3D] & 0xFF) << 8)
+                    | ((bytes[0x3E] & 0xFF) << 16)
+                    | ((bytes[0x3F] & 0xFF) << 24);
+            if (peOffset >= 0 && peOffset <= bytes.length - 4
+                    && bytes[peOffset] == 'P' && bytes[peOffset + 1] == 'E'
+                    && bytes[peOffset + 2] == 0 && bytes[peOffset + 3] == 0) {
+                return true;
+            }
+        }
         if (bytes.length >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46) return true; // ELF
         if (bytes.length >= 4 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21) return true; // Rar!
         if (bytes.length >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == (byte) 0xBC
@@ -1420,9 +1443,39 @@ public class PdfCacheManager {
     private static boolean hasDangerousPackageInFile(File file, byte[] headBytes) {
         if (file == null || !file.exists() || headBytes == null || headBytes.length < 4) return false;
         if (headBytes[0] == 0x50 && headBytes[1] == 0x4B && headBytes[2] == 0x03 && headBytes[3] == 0x04) {
-            try (FileInputStream fis = new FileInputStream(file)) {
-                return hasDangerousZipStream(fis);
-            } catch (Exception ignored) {}
+            // ZipFile reads only the Central Directory in milliseconds regardless of archive size
+            try (ZipFile zf = new ZipFile(file)) {
+                Enumeration<? extends ZipEntry> entries = zf.entries();
+                int count = 0;
+                while (entries.hasMoreElements() && count < 10000) {
+                    count++;
+                    ZipEntry entry = entries.nextElement();
+                    if (isDangerousZipEntryName(entry.getName())) {
+                        return true;
+                    }
+                }
+                return false;
+            } catch (Exception ignored) {
+                try (FileInputStream fis = new FileInputStream(file)) {
+                    return hasDangerousZipStream(fis);
+                } catch (Exception ignored2) {}
+            }
+        }
+        if ((headBytes[0] & 0xFF) == 0xD0 && (headBytes[1] & 0xFF) == 0xCF
+                && headBytes[2] == 0x11 && (headBytes[3] & 0xFF) == 0xE0) {
+            // Scan bounded prefix/suffix for UTF-16LE OLE2 macro/MSI directory markers without OOM
+            long len = file.length();
+            if (len > 0 && len <= 16L * 1024L * 1024L) {
+                try (FileInputStream fis = new FileInputStream(file);
+                     ByteArrayOutputStream baos = new ByteArrayOutputStream((int) len)) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    while ((n = fis.read(buf)) != -1) {
+                        baos.write(buf, 0, n);
+                    }
+                    return hasDangerousOle2Bytes(baos.toByteArray());
+                } catch (Exception ignored) {}
+            }
         }
         return false;
     }

@@ -158,12 +158,19 @@ export async function POST(req: NextRequest) {
       const cleanId = id.trim();
       const ipKey = `admin-login:${getClientIp(req)}`;
       const accountKey = `admin-login-id:${getClientIp(req)}:${cleanId.toLowerCase()}`;
-      const [ipLimit, accountLimit] = await Promise.all([
+      const globalAccountKey = `admin-login-global:${cleanId.toLowerCase()}`;
+      const GLOBAL_ADMIN_MAX_ATTEMPTS = 20;
+      const [ipLimit, accountLimit, globalLimit] = await Promise.all([
         checkPersistentRateLimit(client, ipKey),
         checkPersistentRateLimit(client, accountKey),
+        checkPersistentRateLimit(client, globalAccountKey, GLOBAL_ADMIN_MAX_ATTEMPTS),
       ]);
-      if (!ipLimit.allowed || !accountLimit.allowed) {
-        const retrySec = Math.max(ipLimit.retryAfterSec || 0, accountLimit.retryAfterSec || 0);
+      if (!ipLimit.allowed || !accountLimit.allowed || !globalLimit.allowed) {
+        const retrySec = Math.max(
+          ipLimit.retryAfterSec || 0,
+          accountLimit.retryAfterSec || 0,
+          globalLimit.retryAfterSec || 0
+        );
         await notifyAdminLoginAttempt(req, {
           success: false,
           adminId: cleanId,
@@ -200,12 +207,17 @@ export async function POST(req: NextRequest) {
           : (await verifyDummyPasswordAsync(), false);
 
       if (!isIdMatch || !isPassMatch || !creds) {
-        const [ipAttempt, accountAttempt] = await Promise.all([
+        const [ipAttempt, accountAttempt, globalAttempt] = await Promise.all([
           recordPersistentFailedAttempt(client, ipKey),
           recordPersistentFailedAttempt(client, accountKey),
+          recordPersistentFailedAttempt(client, globalAccountKey, GLOBAL_ADMIN_MAX_ATTEMPTS),
         ]);
-        if (ipAttempt.locked || accountAttempt.locked) {
-          const retrySec = Math.max(ipAttempt.retryAfterSec || 0, accountAttempt.retryAfterSec || 0);
+        if (ipAttempt.locked || accountAttempt.locked || globalAttempt.locked) {
+          const retrySec = Math.max(
+            ipAttempt.retryAfterSec || 0,
+            accountAttempt.retryAfterSec || 0,
+            globalAttempt.retryAfterSec || 0
+          );
           await notifyAdminLoginAttempt(req, {
             success: false,
             adminId: cleanId,
@@ -238,6 +250,7 @@ export async function POST(req: NextRequest) {
       await Promise.all([
         resetPersistentRateLimit(client, ipKey),
         resetPersistentRateLimit(client, accountKey),
+        resetPersistentRateLimit(client, globalAccountKey),
         upgradeAdminPasswordHash(client, creds.id, password, creds.password),
       ]);
 
@@ -401,7 +414,7 @@ export async function POST(req: NextRequest) {
       const rotatedExpiresAtIso = new Date(
         Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000
       ).toISOString();
-      const updatePayload: Record<string, any> = {
+      const updatePayload: Record<string, string> = {
         updated_at: nowIso,
         active_session_id: rotatedJti,
         session_expires_at: rotatedExpiresAtIso,
@@ -500,7 +513,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: false, error: 'Unknown action.' }, { status: 400 });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Admin Auth Error:', error);
     return NextResponse.json(
       { success: false, error: 'Internal server error.' },

@@ -23,20 +23,22 @@ function normalizeSubjectCategory(raw: unknown): 'Subject' | 'Lab' {
   return raw === 'Lab' ? 'Lab' : 'Subject';
 }
 
-function isMissingColumnError(err: any, columnName: string): boolean {
-  if (!err) return false;
-  const code = String(err.code || '').toUpperCase();
-  const msg = String(err.message || err.details || err.hint || '').toLowerCase();
+function isMissingColumnError(err: unknown, columnName: string): boolean {
+  const errObj = err as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown } | null;
+  if (!errObj) return false;
+  const code = String(errObj.code || '').toUpperCase();
+  const msg = String(errObj.message || errObj.details || errObj.hint || '').toLowerCase();
   return (
     msg.includes(columnName.toLowerCase()) &&
     (code === '42703' || code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache'))
   );
 }
 
-function isMissingOptionalTable(err: any): boolean {
-  if (!err) return false;
-  const code = String(err.code || '').toUpperCase();
-  const msg = String(err.message || err.details || '').toLowerCase();
+function isMissingOptionalTable(err: unknown): boolean {
+  const errObj = err as { code?: unknown; message?: unknown; details?: unknown } | null;
+  if (!errObj) return false;
+  const code = String(errObj.code || '').toUpperCase();
+  const msg = String(errObj.message || errObj.details || '').toLowerCase();
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
@@ -117,7 +119,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Failed to load subjects.' }, { status: 500 });
     }
 
-    const normalizedSubjects = (data || []).map((row: any) => ({
+    const normalizedSubjects = ((data || []) as unknown as Array<Record<string, unknown>>).map((row) => ({
       ...row,
       category: row?.category === 'Lab' ? 'Lab' : 'Subject',
     }));
@@ -130,7 +132,7 @@ export async function GET(req: NextRequest) {
           : { 'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60', Vary: 'Cookie' },
       }
     );
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Subjects GET exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error fetching subjects.' },
@@ -210,7 +212,7 @@ export async function POST(req: NextRequest) {
 
     const normalizedTitle = title.toLowerCase();
     const duplicate = (existingSubjects || []).find(
-      (s: any) => String(s.title || '').trim().toLowerCase() === normalizedTitle
+      (s) => String(s.title || '').trim().toLowerCase() === normalizedTitle
     );
     if (duplicate) {
       return NextResponse.json(
@@ -262,7 +264,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Subjects POST exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error adding subject.' },
@@ -327,7 +329,7 @@ export async function PATCH(req: NextRequest) {
 
     const branchAliases = getBranchFilterAliases(branch);
     let existingSubj: { id: string; code: string; category?: 'Subject' | 'Lab' } | null = null;
-    let existingSubjErr: any = null;
+    let existingSubjErr: { code?: string; message?: string } | null = null;
     {
       const resWithCat = await client
         .from('subjects')
@@ -384,7 +386,7 @@ export async function PATCH(req: NextRequest) {
       }
       const normalizedNew = newTitle.toLowerCase();
       const duplicateMatch = (semSubjects || []).find(
-        (s: any) =>
+        (s) =>
           s.id !== existingSubj!.id &&
           String(s.title || '').trim().toLowerCase() === normalizedNew
       );
@@ -542,7 +544,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Subjects PATCH exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error updating subject.' },
@@ -606,7 +608,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Subjects DELETE exception:', err);
     return NextResponse.json(
       { success: false, error: 'Error deleting subject.' },

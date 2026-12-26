@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
-  checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   formatRetryDuration,
   getClientIp,
-  recordPersistentFailedAttempt,
   safeReadJsonBody,
   verifyActiveAdminSession,
 } from '@/lib/serverAuth';
@@ -14,9 +13,10 @@ import { notifyStudentIssueSubmitted } from '@/lib/telegramAlert';
 
 export const dynamic = 'force-dynamic';
 
-function isMissingStudentIssuesTableError(error: any): boolean {
-  const msg = String(error?.message || '').toLowerCase();
-  const code = String(error?.code || '');
+function isMissingStudentIssuesTableError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     code === '42P01' ||
     code === 'PGRST205' ||
@@ -80,7 +80,7 @@ export async function GET(req: NextRequest) {
       success: true,
       issues: data || [],
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/student-issues GET error:', err);
     return NextResponse.json(
       { success: false, error: 'Error fetching student issues.' },
@@ -105,7 +105,7 @@ export async function POST(req: NextRequest) {
     }
 
     const rateKey = `student-issue:${getClientIp(req)}`;
-    const limit = await checkPersistentRateLimit(client, rateKey, 5);
+    const limit = await consumePersistentRateLimitSlot(client, rateKey, 5, 10 * 60 * 1000);
     if (!limit.allowed) {
       return NextResponse.json(
         {
@@ -137,7 +137,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!YEARS.includes(year as any)) {
+    if (!(YEARS as readonly string[]).includes(year)) {
       return NextResponse.json(
         { success: false, error: 'Please select a valid Year.' },
         { status: 400 }
@@ -198,7 +198,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Unable to submit issue right now.' }, { status: 500 });
     }
 
-    await recordPersistentFailedAttempt(client, rateKey, 5, 10 * 60 * 1000);
     await adjustMaterialCounts(client, { openStudentIssues: 1 });
     await notifyStudentIssueSubmitted(req, {
       id: payload.id,
@@ -213,7 +212,7 @@ export async function POST(req: NextRequest) {
       success: true,
       id: payload.id,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/student-issues POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Unable to submit issue right now.' },
@@ -286,7 +285,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     const isStatusTransition = Boolean(status && existingIssue.status !== status);
-    const updatePayload: Record<string, any> = {
+    const updatePayload: Record<string, string | null> = {
       updated_at: new Date().toISOString(),
     };
     if (status) updatePayload.status = status;
@@ -338,7 +337,7 @@ export async function PATCH(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, issue: updatedRows[0] });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/student-issues PATCH error:', err);
     return NextResponse.json(
       { success: false, error: 'Error updating student issue.' },
@@ -425,7 +424,7 @@ export async function DELETE(req: NextRequest) {
       deletedId: id || null,
       mode: mode || 'single',
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/student-issues DELETE error:', err);
     return NextResponse.json(
       { success: false, error: 'Error deleting student issue.' },

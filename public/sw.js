@@ -6,7 +6,7 @@ const PUBLIC_CACHEABLE_PAGES = new Set(['/', '/results', '/download']);
 const STATIC_ASSET_EXT_REGEX = /\.(?:png|jpg|jpeg|webp|gif|svg|ico|css|js|mjs|woff2?|ttf|webmanifest)$/i;
 
 function isCacheableStaticResponse(response) {
-  if (!response || !response.ok || response.type !== 'basic') return false;
+  if (!response || !response.ok || response.redirected || response.type !== 'basic') return false;
   const cc = (response.headers.get('cache-control') || '').toLowerCase();
   if (cc.includes('no-store') || cc.includes('private')) return false;
   return true;
@@ -14,9 +14,25 @@ function isCacheableStaticResponse(response) {
 
 function buildNormalizedRscKey(requestUrl) {
   const cleanUrl = new URL(requestUrl);
-  cleanUrl.searchParams.delete('_rsc');
-  cleanUrl.searchParams.set('__sw_rsc', '1');
-  return cleanUrl.toString();
+  const clean = new URL(cleanUrl.pathname, self.location.origin);
+  for (const k of ['year', 'branch', 'semester', 'type']) {
+    const val = cleanUrl.searchParams.get(k);
+    if (val) clean.searchParams.set(k, val);
+  }
+  clean.searchParams.set('__sw_rsc', '1');
+  return clean.toString();
+}
+
+async function pruneShellCacheIfNeeded(cache) {
+  try {
+    const keys = await cache.keys();
+    const rscKeys = keys.filter((k) => k.url.includes('__sw_rsc=1'));
+    const maxRsc = 80;
+    if (rscKeys.length > maxRsc) {
+      const excess = rscKeys.length - maxRsc;
+      await Promise.all(rscKeys.slice(0, excess).map((k) => cache.delete(k)));
+    }
+  } catch {}
 }
 
 async function warmHtmlStaticAssets(staticCache, htmlText) {
@@ -213,7 +229,9 @@ self.addEventListener('fetch', (event) => {
           }
           if (isCacheableStaticResponse(response) && isPublicShellRoute && isValidRscType) {
             const cache = await caches.open(CACHE_VERSION);
-            event.waitUntil(cache.put(rscKey, response.clone()));
+            event.waitUntil(
+              cache.put(rscKey, response.clone()).then(() => pruneShellCacheIfNeeded(cache))
+            );
           }
           return response;
         } catch {

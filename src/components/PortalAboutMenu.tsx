@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Image from 'next/image';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -441,7 +442,7 @@ export default function PortalAboutMenu({
               <div className="flex items-center justify-between border-b border-slate-100 pb-3.5">
                 <div className="flex items-center space-x-2.5">
                   <NoteBaseLogoToggle className="p-0.5 hover:scale-105">
-                    <img src="/logo.png?v=4" alt="NoteBase Logo" className="w-8 h-8 object-contain" />
+                    <Image src="/logo.png?v=4" alt="NoteBase Logo" width={32} height={32} className="w-8 h-8 object-contain" />
                   </NoteBaseLogoToggle>
                   <div>
                     <h2 className="text-base font-extrabold text-slate-900">About NoteBase</h2>

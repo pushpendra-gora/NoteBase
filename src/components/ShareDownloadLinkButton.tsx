@@ -39,9 +39,9 @@ export default function ShareDownloadLinkButton() {
           url: shareUrl,
         });
         return;
-      } catch (err: any) {
+      } catch (err: unknown) {
         // User explicitly dismissed native share sheet: do not overwrite their clipboard
-        if (err?.name === 'AbortError') {
+        if (err instanceof Error && err.name === 'AbortError') {
           return;
         }
       }

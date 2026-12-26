@@ -380,23 +380,29 @@ namespace NoteBaseSetup
             try
             {
                 string installDir = GetDefaultInstallDir();
+                string installDirWithSep = installDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                    ? installDir
+                    : (installDir + Path.DirectorySeparatorChar);
                 string uninstallExePath = Path.Combine(installDir, "Uninstall.exe");
                 string selfExe = Assembly.GetExecutingAssembly().Location ?? "";
                 bool runningFromInstallDir = !string.IsNullOrEmpty(selfExe)
-                    && selfExe.StartsWith(installDir, StringComparison.OrdinalIgnoreCase);
+                    && selfExe.StartsWith(installDirWithSep, StringComparison.OrdinalIgnoreCase);
 
                 if (runningFromInstallDir || Directory.Exists(installDir))
                 {
                     string systemCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+                    string systemPing = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+                    string pingExe = File.Exists(systemPing) ? ("\"" + systemPing + "\"") : "ping";
                     string targetUninstall = runningFromInstallDir ? selfExe : uninstallExePath;
                     string appExePath = Path.Combine(installDir, SetupMeta.AppExeName);
                     string cmdArgs = removeProfileData
-                        ? string.Format("/c ping 127.0.0.1 -n 4 > nul & if not exist \"{0}\" rmdir /s /q \"{1}\"", appExePath, installDir)
-                        : string.Format("/c ping 127.0.0.1 -n 4 > nul & if not exist \"{0}\" (del /f /q \"{1}\" 2>nul & rmdir \"{2}\" 2>nul)", appExePath, targetUninstall, installDir);
+                        ? string.Format("/c {0} 127.0.0.1 -n 4 > nul & if not exist \"{1}\" rmdir /s /q \"{2}\"", pingExe, appExePath, installDir)
+                        : string.Format("/c {0} 127.0.0.1 -n 4 > nul & if not exist \"{1}\" (del /f /q \"{2}\" 2>nul & rmdir \"{3}\" 2>nul)", pingExe, appExePath, targetUninstall, installDir);
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = File.Exists(systemCmd) ? systemCmd : "cmd.exe",
                         Arguments = cmdArgs,
+                        WorkingDirectory = Environment.SystemDirectory,
                         WindowStyle = ProcessWindowStyle.Hidden,
                         CreateNoWindow = true,
                         UseShellExecute = false
@@ -706,9 +712,23 @@ namespace NoteBaseSetup
 
     internal static class Program
     {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetDefaultDllDirectories(uint DirectoryFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetDllDirectory(string lpPathName);
+
         [STAThread]
         private static int Main(string[] args)
         {
+            try
+            {
+                // Mitigate DLL planting by restricting unmanaged DLL lookup to System32
+                SetDefaultDllDirectories(0x00000800);
+                SetDllDirectory("");
+            }
+            catch { }
+
             bool isSilent = false;
             bool isUninstall = false;
             bool isVerify = false;

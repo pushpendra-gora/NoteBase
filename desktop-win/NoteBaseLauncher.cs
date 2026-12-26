@@ -45,6 +45,8 @@ namespace NoteBaseDesktop
         private const long MAX_DISK_CACHE_BYTES = 6L * 1024 * 1024 * 1024;
         private const int MAX_CONCURRENT_CLIENTS = 48;
         private static readonly object CacheLock = new object();
+        private static readonly object ExchangeCodeLock = new object();
+        private static readonly Dictionary<string, long> PendingExchangeCodes = new Dictionary<string, long>(StringComparer.Ordinal);
         private static readonly object DownloadLockMapSync = new object();
         private static readonly Dictionary<string, object> DocDownloadLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         private static readonly SemaphoreSlim ClientConcurrency = new SemaphoreSlim(MAX_CONCURRENT_CLIENTS, MAX_CONCURRENT_CLIENTS);
@@ -152,6 +154,92 @@ namespace NoteBaseDesktop
         private static readonly Regex ValueAttrRegex = new Regex(@"\bvalue\s*=\s*(?:[""']([^""']+)[""']|([^\s>]+))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static int _listenPort = 0;
+
+        public static string IssueExchangeCode()
+        {
+            byte[] rnd = new byte[24];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(rnd);
+            }
+            string code = BitConverter.ToString(rnd).Replace("-", "").ToLowerInvariant();
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long expiresTicks = nowTicks + TimeSpan.FromSeconds(30).Ticks;
+
+            lock (ExchangeCodeLock)
+            {
+                var expiredKeys = new List<string>();
+                foreach (var kv in PendingExchangeCodes)
+                {
+                    if (kv.Value <= nowTicks) expiredKeys.Add(kv.Key);
+                }
+                foreach (string k in expiredKeys) PendingExchangeCodes.Remove(k);
+                while (PendingExchangeCodes.Count >= 16)
+                {
+                    string firstKey = null;
+                    foreach (string k in PendingExchangeCodes.Keys) { firstKey = k; break; }
+                    if (firstKey == null) break;
+                    PendingExchangeCodes.Remove(firstKey);
+                }
+                PendingExchangeCodes[code] = expiresTicks;
+            }
+            return code;
+        }
+
+        private static bool TryConsumeExchangeCode(string providedCode)
+        {
+            if (string.IsNullOrEmpty(providedCode) || providedCode.Length != 48) return false;
+            long nowTicks = DateTime.UtcNow.Ticks;
+            lock (ExchangeCodeLock)
+            {
+                var expiredKeys = new List<string>();
+                string matchedKey = null;
+                foreach (var kv in PendingExchangeCodes)
+                {
+                    if (kv.Value <= nowTicks)
+                    {
+                        expiredKeys.Add(kv.Key);
+                    }
+                    else if (FixedTimeEquals(kv.Key, providedCode))
+                    {
+                        matchedKey = kv.Key;
+                    }
+                }
+                foreach (string k in expiredKeys) PendingExchangeCodes.Remove(k);
+                if (matchedKey != null)
+                {
+                    PendingExchangeCodes.Remove(matchedKey);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static string RequestExchangeCode(int port, string sessionToken)
+        {
+            if (port <= 0 || string.IsNullOrEmpty(sessionToken)) return "";
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(string.Format(CultureInfo.InvariantCulture, "http://127.0.0.1:{0}/bridge/mint-code", port));
+                req.Method = "POST";
+                req.Timeout = 2000;
+                req.ContentLength = 0;
+                req.Headers["X-NoteBase-Token"] = sessionToken;
+                using (var res = (HttpWebResponse)req.GetResponse())
+                using (var stream = res.GetResponseStream())
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    string raw = reader.ReadToEnd();
+                    var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(raw);
+                    if (parsed != null && parsed.ContainsKey("code"))
+                    {
+                        return Convert.ToString(parsed["code"]) ?? "";
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
 
         public static int Start(string cacheDir, out string sessionToken)
         {
@@ -419,6 +507,38 @@ namespace NoteBaseDesktop
                         return;
                     }
 
+                    string path = targetUri.AbsolutePath;
+
+                    if (method == "POST" && path == "/bridge/exchange")
+                    {
+                        if (string.IsNullOrEmpty(origin) || !IsAllowedOrigin(origin))
+                        {
+                            WriteJsonResponse(stream, 403, "", "{\"error\":\"Forbidden origin\"}");
+                            return;
+                        }
+                        string code = "";
+                        try
+                        {
+                            string rawJson = Encoding.UTF8.GetString(bodyBytes ?? new byte[0]).Trim();
+                            var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
+                            if (parsed != null && parsed.ContainsKey("code"))
+                            {
+                                code = Convert.ToString(parsed["code"]) ?? "";
+                            }
+                        }
+                        catch { }
+
+                        if (!TryConsumeExchangeCode(code))
+                        {
+                            WriteJsonResponse(stream, 401, allowedOrigin, "{\"error\":\"Invalid or expired code\"}");
+                            return;
+                        }
+
+                        var json = new JavaScriptSerializer().Serialize(new { ok = true, app = "NoteBaseDesktop", token = _sessionToken });
+                        WriteJsonResponse(stream, 200, allowedOrigin, json);
+                        return;
+                    }
+
                     var query = ParseQueryString(targetUri.Query);
                     string reqToken = headers.ContainsKey("X-NoteBase-Token") ? headers["X-NoteBase-Token"] : "";
 
@@ -428,7 +548,13 @@ namespace NoteBaseDesktop
                         return;
                     }
 
-                    string path = targetUri.AbsolutePath;
+                    if (method == "POST" && path == "/bridge/mint-code")
+                    {
+                        string minted = IssueExchangeCode();
+                        var json = new JavaScriptSerializer().Serialize(new { ok = true, code = minted });
+                        WriteJsonResponse(stream, 200, allowedOrigin, json);
+                        return;
+                    }
 
                     if (method == "GET" && path == "/health")
                     {
@@ -899,7 +1025,7 @@ namespace NoteBaseDesktop
                 || h == "docs.google.com"
                 || h == "docs.googleusercontent.com"
                 || Regex.IsMatch(h, @"^lh\d+\.googleusercontent\.com$")
-                || (h.StartsWith("doc-") && h.EndsWith(".googleusercontent.com"))
+                || Regex.IsMatch(h, @"^doc-[a-z0-9-]+\.googleusercontent\.com$")
                 || h.EndsWith(".supabase.co")
                 || h.EndsWith(".supabase.in")
                 || h == "notebase-sigma.vercel.app";
@@ -1114,12 +1240,119 @@ namespace NoteBaseDesktop
             if (bytes == null || bytes.Length < 2) return false;
             bool isTextExpectation = expectedCategory == "text";
             if (!isTextExpectation && bytes[0] == 0x4D && bytes[1] == 0x5A) return true; // MZ PE/EXE
+            if (bytes[0] == 0x4D && bytes[1] == 0x5A && bytes.Length >= 64)
+            {
+                int peOffset = BitConverter.ToInt32(bytes, 0x3C);
+                if (peOffset >= 0 && peOffset <= bytes.Length - 4
+                    && bytes[peOffset] == 'P' && bytes[peOffset + 1] == 'E'
+                    && bytes[peOffset + 2] == 0 && bytes[peOffset + 3] == 0)
+                {
+                    return true;
+                }
+            }
             if (bytes.Length >= 4 && bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46) return true; // ELF
             if (bytes.Length >= 4 && bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21) return true; // Rar!
             if (bytes.Length >= 6 && bytes[0] == 0x37 && bytes[1] == 0x7A && bytes[2] == 0xBC && bytes[3] == 0xAF && bytes[4] == 0x27 && bytes[5] == 0x1C) return true; // 7z
             if (bytes.Length >= 4 && ((bytes[0] == 0xFE && bytes[1] == 0xED && bytes[2] == 0xFA && (bytes[3] == 0xCE || bytes[3] == 0xCF))
                 || ((bytes[0] == 0xCE || bytes[0] == 0xCF) && bytes[1] == 0xFA && bytes[2] == 0xED && bytes[3] == 0xFE))) return true; // Mach-O
             if (!isTextExpectation && bytes.Length >= 3 && bytes[0] == '#' && bytes[1] == '!' && bytes[2] == '/') return true;
+            return false;
+        }
+
+        private static bool IsDangerousZipEntryName(string rawName)
+        {
+            if (string.IsNullOrEmpty(rawName)) return false;
+            string entry = rawName.Replace('\\', '/').ToLowerInvariant();
+            if (entry.Contains("vbaproject.bin")
+                || entry.Contains("vbadata.xml")
+                || entry.Contains("activex/")
+                || entry == "classes.dex"
+                || entry.EndsWith("/classes.dex")
+                || entry == "androidmanifest.xml"
+                || entry.StartsWith("meta-inf/"))
+            {
+                return true;
+            }
+            return Regex.IsMatch(entry, @"\.(?:exe|dll|msi|msp|apk|jar|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|com|sh|bash|elf|lnk|hta|reg|pif|cpl)$");
+        }
+
+        private static bool HasDangerousZipOrOle2File(string filePath, byte[] headBytes, long fileLength)
+        {
+            if (string.IsNullOrEmpty(filePath) || headBytes == null || headBytes.Length < 4 || fileLength < 22) return false;
+            if (headBytes[0] == 0x50 && headBytes[1] == 0x4B && headBytes[2] == 0x03 && headBytes[3] == 0x04)
+            {
+                try
+                {
+                    using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        int tailLen = (int)Math.Min(65536L + 22L, fileLength);
+                        byte[] tail = new byte[tailLen];
+                        fs.Seek(fileLength - tailLen, SeekOrigin.Begin);
+                        int readTail = fs.Read(tail, 0, tailLen);
+                        int eocdOffset = -1;
+                        for (int i = readTail - 22; i >= 0; i--)
+                        {
+                            if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
+                            {
+                                int commentLen = BitConverter.ToUInt16(tail, i + 20);
+                                if (i + 22 + commentLen == readTail)
+                                {
+                                    eocdOffset = i;
+                                    break;
+                                }
+                            }
+                        }
+                        if (eocdOffset < 0) return false;
+                        uint cdSize = BitConverter.ToUInt32(tail, eocdOffset + 12);
+                        uint cdOffset = BitConverter.ToUInt32(tail, eocdOffset + 16);
+                        if (cdSize == 0xFFFFFFFFU || cdOffset == 0xFFFFFFFFU || cdSize == 0 || cdSize > 16U * 1024U * 1024U || cdOffset + (long)cdSize > fileLength)
+                        {
+                            return false;
+                        }
+                        byte[] cd = new byte[cdSize];
+                        fs.Seek(cdOffset, SeekOrigin.Begin);
+                        int got = 0;
+                        while (got < (int)cdSize)
+                        {
+                            int n = fs.Read(cd, got, (int)cdSize - got);
+                            if (n <= 0) break;
+                            got += n;
+                        }
+                        int pos = 0;
+                        while (pos + 46 <= got)
+                        {
+                            if (cd[pos] != 0x50 || cd[pos + 1] != 0x4B || cd[pos + 2] != 0x01 || cd[pos + 3] != 0x02) break;
+                            int nameLen = BitConverter.ToUInt16(cd, pos + 28);
+                            int extraLen = BitConverter.ToUInt16(cd, pos + 30);
+                            int commentLen = BitConverter.ToUInt16(cd, pos + 32);
+                            int next = pos + 46 + nameLen + extraLen + commentLen;
+                            if (next > got) break;
+                            string entryName = Encoding.UTF8.GetString(cd, pos + 46, nameLen);
+                            if (IsDangerousZipEntryName(entryName)) return true;
+                            pos = next;
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (headBytes.Length >= 8
+                && headBytes[0] == 0xD0 && headBytes[1] == 0xCF && headBytes[2] == 0x11 && headBytes[3] == 0xE0
+                && fileLength <= 16L * 1024L * 1024L)
+            {
+                try
+                {
+                    byte[] raw = File.ReadAllBytes(filePath);
+                    string utf16 = Encoding.Unicode.GetString(raw).ToLowerInvariant();
+                    if (utf16.Contains("_vba_project_cur")
+                        || utf16.Contains("installexecutesequence")
+                        || utf16.Contains("adminexecutesequence")
+                        || utf16.Contains("windows installer"))
+                    {
+                        return true;
+                    }
+                }
+                catch { }
+            }
             return false;
         }
 
@@ -1464,7 +1697,8 @@ namespace NoteBaseDesktop
                                 }
                             }
 
-                            if (HasBlockedExecutableMagic(headBytes, expectedCategory))
+                            if (HasBlockedExecutableMagic(headBytes, expectedCategory)
+                                || HasDangerousZipOrOle2File(tmpPath, headBytes, totalRead))
                             {
                                 break;
                             }
@@ -1711,9 +1945,22 @@ namespace NoteBaseDesktop
             }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetDefaultDllDirectories(uint DirectoryFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetDllDirectory(string lpPathName);
+
         [STAThread]
         private static int Main()
         {
+            try
+            {
+                SetDefaultDllDirectories(0x00000800);
+                SetDllDirectory("");
+            }
+            catch { }
+
             bool createdNew;
             using (var singleInstanceMutex = new Mutex(true, "Local\\NoteBaseDesktop_" + PortalConfig.PortalKey, out createdNew))
             {
@@ -1777,21 +2024,27 @@ namespace NoteBaseDesktop
                         }
                     }
 
-                    string launchUrl = PortalConfig.PortalUrl;
-                    if (cachePort > 0 && !string.IsNullOrEmpty(sessionToken))
-                    {
-                        launchUrl = PortalConfig.PortalUrl
-                            + "#nbDesktopPort=" + cachePort
-                            + "&nbDesktopToken=" + Uri.EscapeDataString(sessionToken)
-                            + "&nbDesktopPortal=" + Uri.EscapeDataString(PortalConfig.PortalKey.ToLowerInvariant());
-                    }
-
                     bool isEdge;
                     string browserPath = FindChromiumBrowser(out isEdge);
                     DesktopCacheServer.ConfigureDesktopBrowser(browserPath, isEdge, profileDir);
                     Process browserProc = null;
                     if (!string.IsNullOrEmpty(browserPath))
                     {
+                        string launchUrl = PortalConfig.PortalUrl;
+                        if (cachePort > 0 && !string.IsNullOrEmpty(sessionToken))
+                        {
+                            string exchangeCode = createdNew
+                                ? DesktopCacheServer.IssueExchangeCode()
+                                : DesktopCacheServer.RequestExchangeCode(cachePort, sessionToken);
+                            if (!string.IsNullOrEmpty(exchangeCode))
+                            {
+                                launchUrl = PortalConfig.PortalUrl
+                                    + "#nbDesktopPort=" + cachePort
+                                    + "&nbDesktopCode=" + Uri.EscapeDataString(exchangeCode)
+                                    + "&nbDesktopPortal=" + Uri.EscapeDataString(PortalConfig.PortalKey.ToLowerInvariant());
+                            }
+                        }
+
                         string extraEdgeFlags = isEdge ? " --disable-features=msEdgeSidebarV2" : "";
                         string args = string.Format(
                             "--app=\"{0}\" --user-data-dir=\"{1}\" --class=\"{2}\" --window-size=1280,840 --no-first-run --no-default-browser-check{3}",
@@ -1816,7 +2069,8 @@ namespace NoteBaseDesktop
                     }
                     else
                     {
-                        Process.Start(new ProcessStartInfo(launchUrl) { UseShellExecute = true });
+                        // Do not expose desktop bridge code/token in a shared external browser session
+                        Process.Start(new ProcessStartInfo(PortalConfig.PortalUrl) { UseShellExecute = true });
                     }
 
                     // Keep the native disk cache server alive while the desktop app window is open

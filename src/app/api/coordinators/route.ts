@@ -23,9 +23,10 @@ function normalizeCoordinatorMobile(raw: unknown): string | null {
   return compact;
 }
 
-function isMissingMobileColumnError(error: any): boolean {
-  const msg = String(error?.message || error?.details || '').toLowerCase();
-  const code = String(error?.code || '');
+function isMissingMobileColumnError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; details?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || errObj?.details || '').toLowerCase();
+  const code = String(errObj?.code || '');
   return (
     msg.includes('mobile_number') &&
     (code === '42703' || code === 'PGRST204' || msg.includes('does not exist') || msg.includes('schema cache'))
@@ -62,14 +63,22 @@ export async function GET(req: NextRequest) {
     );
 
     if (error && isMissingMobileColumnError(error)) {
-      const fallback = await fetchAllRowsPaginated(() =>
+      const fallback = await fetchAllRowsPaginated<{
+        id: string;
+        name: string;
+        branch: string;
+        year: string;
+        initials: string;
+        status: string;
+        created_at: string;
+      }>(() =>
         client
           .from('coordinators')
           .select('id, name, branch, year, initials, status, created_at')
           .order('created_at', { ascending: false })
           .order('id', { ascending: true })
       );
-      data = fallback.data;
+      data = fallback.data.map((row) => ({ ...row, mobile_number: '' }));
       error = fallback.error;
     }
 
@@ -85,7 +94,7 @@ export async function GET(req: NextRequest) {
       success: true,
       coordinators: data || [],
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinators GET error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while fetching coordinators.' },
@@ -188,7 +197,7 @@ export async function POST(req: NextRequest) {
 
     // Multiple coordinators are allowed per Year & Branch, but each must use a distinct login password
     const sameComboCoords = (sameYearCoords || []).filter(
-      (c: any) => c.id !== targetId && isBranchMatch(c.branch || '', cleanBranch)
+      (c) => c.id !== targetId && isBranchMatch(c.branch || '', cleanBranch)
     );
     for (const peer of sameComboCoords) {
       const storedPass = (peer.password || '').trim();
@@ -217,7 +226,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const record: Record<string, any> = {
+    const record: Record<string, string | null> = {
       id: targetId,
       name: cleanName,
       branch: cleanBranch,
@@ -290,7 +299,7 @@ export async function POST(req: NextRequest) {
       },
       data,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinators POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while saving coordinator.' },
@@ -334,7 +343,7 @@ export async function PUT(req: NextRequest) {
       );
     }
 
-    const updatePayload: any = {};
+    const updatePayload: Record<string, string | null> = {};
     if (typeof name === 'string' && name.trim()) updatePayload.name = name.trim().slice(0, 80);
     if (typeof branch === 'string' && branch.trim()) updatePayload.branch = branch.trim().slice(0, 100);
     if (typeof year === 'string' && year.trim()) {
@@ -438,7 +447,7 @@ export async function PUT(req: NextRequest) {
         }
 
         const sameComboPeers = (sameYearCoords || []).filter(
-          (c: any) => c.id !== cleanId && isBranchMatch(c.branch || '', targetBranch)
+          (c) => c.id !== cleanId && isBranchMatch(c.branch || '', targetBranch)
         );
         for (const peer of sameComboPeers) {
           const storedPass = (peer.password || '').trim();
@@ -486,14 +495,12 @@ export async function PUT(req: NextRequest) {
       );
     }
 
-    const {
-      password: _omitPassword,
-      active_session_id: _omitSessionId,
-      session_expires_at: _omitSessionExp,
-      ...safeUpdated
-    } = updatePayload;
+    const safeUpdated = { ...updatePayload };
+    delete safeUpdated.password;
+    delete safeUpdated.active_session_id;
+    delete safeUpdated.session_expires_at;
     return NextResponse.json({ success: true, updated: safeUpdated });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinators PUT error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while updating coordinator.' },
@@ -552,7 +559,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     return NextResponse.json({ success: true, deletedId: id });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('API /api/coordinators DELETE error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while deleting coordinator.' },

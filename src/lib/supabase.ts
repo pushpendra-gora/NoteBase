@@ -2,7 +2,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 let warnedMissingServiceRole = false;
 
-export function getSupabaseCredentials(_customUrl?: string, _customKey?: string) {
+export function getSupabaseCredentials() {
   const envUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
 
   if (typeof window === 'undefined') {
@@ -56,8 +56,8 @@ function isAllowedSupabaseUrl(rawUrl: string): boolean {
   }
 }
 
-export function isSupabaseConfigured(customUrl?: string, customKey?: string): boolean {
-  const { url, key } = getSupabaseCredentials(customUrl, customKey);
+export function isSupabaseConfigured(): boolean {
+  const { url, key } = getSupabaseCredentials();
   return Boolean(
     url &&
     key &&
@@ -70,7 +70,7 @@ let cachedClient: SupabaseClient | null = null;
 let lastUsedUrl = '';
 let lastUsedKey = '';
 
-export function getSupabaseClient(_customUrl?: string, _customKey?: string): SupabaseClient | null {
+export function getSupabaseClient(): SupabaseClient | null {
   const { url, key } = getSupabaseCredentials();
   if (!url || !key || !isAllowedSupabaseUrl(url)) {
     return null;
@@ -101,17 +101,28 @@ export const supabase = getSupabaseClient();
 
 export const SUPABASE_PAGE_SIZE = 1000;
 
+export interface SupabaseQueryError {
+  message?: string;
+  code?: string;
+  details?: string;
+  hint?: string;
+}
+
+export interface SupabaseRangeQueryBuilder<T> {
+  range: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: SupabaseQueryError | null }>;
+}
+
 /**
  * Fetches an inclusive row range `[start, end]` from a Supabase query builder factory
  * in chunks of at most 1,000 rows so PostgREST's 1,000-row cap never truncates large offsets.
  */
-export async function fetchRangeChunked<T = any>(
-  buildQuery: () => any,
+export async function fetchRangeChunked<T = Record<string, unknown>>(
+  buildQuery: () => SupabaseRangeQueryBuilder<T>,
   start: number,
   end: number,
   pageSize = SUPABASE_PAGE_SIZE,
   maxRows = 20000
-): Promise<{ data: T[]; error: any }> {
+): Promise<{ data: T[]; error: SupabaseQueryError | null }> {
   if (end < start) return { data: [], error: null };
   const results: T[] = [];
   let cursor = Math.max(0, start);
@@ -134,11 +145,11 @@ export async function fetchRangeChunked<T = any>(
  * Fetches all rows matching a Supabase query builder factory in 1,000-row pages
  * so tables with >1,000 records are never silently truncated.
  */
-export async function fetchAllRowsPaginated<T = any>(
-  buildQuery: () => any,
+export async function fetchAllRowsPaginated<T = Record<string, unknown>>(
+  buildQuery: () => SupabaseRangeQueryBuilder<T>,
   pageSize = SUPABASE_PAGE_SIZE,
   maxRows = 20000
-): Promise<{ data: T[]; error: any }> {
+): Promise<{ data: T[]; error: SupabaseQueryError | null }> {
   const results: T[] = [];
   let offset = 0;
 
@@ -168,12 +179,12 @@ export function escapeIlikePattern(value: string): string {
  * to avoid PostgREST URL length limits (414 URI Too Long) on `.in('id', ids)`.
  */
 export async function updateRowsByIdsChunked(
-  client: any,
+  client: SupabaseClient,
   table: string,
   ids: string[],
   payload: Record<string, unknown>,
   chunkSize = 150
-): Promise<{ updatedCount: number; error: any }> {
+): Promise<{ updatedCount: number; error: SupabaseQueryError | null }> {
   if (!Array.isArray(ids) || ids.length === 0) {
     return { updatedCount: 0, error: null };
   }
