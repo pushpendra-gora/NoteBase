@@ -14,55 +14,55 @@ interface LegalSection {
 
 const PRIVACY_SECTIONS: readonly LegalSection[] = [
   {
-    title: '1. Information Processed by Portal',
-    body: 'Student Portal: No account or login is required to browse notes, PYQs, lab manuals, or video lectures. Your selected Year, Branch, Semester, Material Type, and Light/Dark theme preference are saved only locally on your device. If you voluntarily submit an issue via "Report an Issue", only your entered name, year, branch, title, and issue details are sent to the Admin review queue.',
+    title: '1. Information We Collect & Process',
+    body: 'Students may browse study notes, previous year question papers, lab manuals, and reference lectures without creating an account or signing in. Your selected study preferences (Year, Branch, Semester, and Material Type) and display theme settings are remembered only on your personal device for convenience. If you voluntarily submit an issue report, only the details you enter in the form are shared with the academic administrator for resolution.',
   },
   {
-    title: '2. Coordinator & Admin Authentication',
-    body: 'Coordinator and Admin login credentials (Year/Branch or Admin ID and hashed password) are verified server-side. Strictly necessary HttpOnly, SameSite=Lax session cookies are used only to keep authorized sessions active and enforce automatic idle/session expiry.',
+    title: '2. Authorized Staff Access',
+    body: 'Access to the Coordinator and Administrator portals is restricted to authorized college faculty and staff. Essential session credentials are used strictly to verify identity, maintain active access, and automatically sign out inactive sessions on shared or public computers.',
   },
   {
-    title: '3. Offline File Cache & Local PDF Annotations',
-    body: 'Files opened for offline viewing (PDF, DOCX, PPTX, XLSX, TXT, HTML, and images) along with any PDF highlights, brush drawings, or eraser edits are stored locally on your device (browser Cache/IndexedDB, Android app storage, or Windows desktop app profile). Local annotations stay private on your device and are never uploaded to NoteBase servers unless you manually export and share the file.',
+    title: '3. Offline Reading & Personal Annotations',
+    body: 'Study files saved for offline reading—along with any highlights, handwritten markings, or display adjustments created in the viewer—are stored privately on your own device. Your personal annotations stay strictly local to your device and are never shared with others or uploaded to NoteBase unless you choose to export and share a copy yourself.',
   },
   {
-    title: '4. Security Logs & Real-Time Alerts',
-    body: 'To prevent brute-force login attempts and abuse, authentication and issue-submission endpoints enforce rate limiting using request IP metadata. Admin login attempts (success, failure, or lockout) and submitted issues may send real-time security notifications to the authorized Administrator via Telegram Bot alerts.',
+    title: '4. Platform Security & Safeguards',
+    body: 'To protect portal reliability and guard authorized accounts against unauthorized access attempts or automated abuse, NoteBase applies standard access controls and sends security notifications to the administrator for review. Uploaded documents are also screened prior to publication so only safe educational files are shared.',
   },
   {
-    title: '5. Storage & Third-Party Tools',
-    body: 'Academic documents and metadata are served through Supabase and Google Drive, and lecture playlists load through YouTube. Using the optional "Copy & Open Gemini" helper in the document viewer copies document details strictly to your local clipboard and opens Gemini on your device—NoteBase never accesses your Google account or routes your Gemini prompts through NoteBase servers.',
+    title: '5. Educational Hosting & Study Tools',
+    body: 'Course documents and reference video lectures are delivered through trusted cloud document and video platforms. When using the optional AI study assistant shortcut in the document viewer, only the document title and reference details are copied to your device clipboard so you can paste them yourself; NoteBase never accesses your personal accounts or private conversations.',
   },
   {
-    title: '6. Retention & Control',
-    body: 'Locally cached files, filters, and PDF annotations remain on your device until you clear cache/site storage or uninstall the app. Submitted issues remain in the Admin dashboard until resolved or deleted by an administrator.',
+    title: '6. Data Retention & Your Control',
+    body: 'Locally saved filters, offline reading files, and personal PDF annotations remain under your control and can be cleared at any time from your browser or device settings, or by uninstalling the application. Submitted issue reports are kept only until reviewed and closed by an administrator.',
   },
 ];
 
 const TERMS_SECTIONS: readonly LegalSection[] = [
   {
-    title: '1. Educational & Academic Purpose',
-    body: 'NoteBase (Web, Android APK, and Windows Desktop App) is provided strictly for college academic study and resource sharing, including Notes, Previous Year Question Papers (PYQs), Lab Manuals, and Reference Video Lectures.',
+    title: '1. Academic Purpose & Scope',
+    body: 'NoteBase is an academic resource platform provided across web and official desktop and mobile applications strictly for college study, examination preparation, and organized distribution of study notes, previous year question papers, lab manuals, and reference lectures.',
   },
   {
-    title: '2. Acceptable Use',
-    body: 'You agree not to attempt unauthorized access to Coordinator or Admin portals, bypass rate limits, upload harmful/malicious files or scripts, impersonate staff, or misuse the Issue Reporting feature for spam or inappropriate messages.',
+    title: '2. Acceptable & Responsible Use',
+    body: 'By accessing or using NoteBase, you agree to use the platform responsibly and lawfully. You agree not to attempt unauthorized access to Coordinator or Administrator areas, interfere with service availability, upload harmful or misleading files, impersonate faculty or staff, or misuse the issue-reporting system.',
   },
   {
-    title: '3. Coordinator & Administrator Duties',
-    body: 'Authorized Coordinators and Administrators are responsible for safeguarding their passwords, signing out on shared devices, and uploading only accurate, syllabus-relevant, and lawful study materials or links. Access credentials may be updated or revoked by the Admin at any time.',
+    title: '3. Coordinator & Administrator Responsibilities',
+    body: 'Authorized Coordinators and Administrators are responsible for safeguarding their sign-in credentials, signing out when using shared devices, and ensuring that all published materials are accurate, syllabus-relevant, and appropriate for academic use. Portal privileges may be updated or revoked by the Administrator at any time.',
   },
   {
-    title: '4. Content Availability & Accuracy',
-    body: 'Study materials are maintained by branch coordinators and administrators on an "as-is" and "as-available" basis. While care is taken to keep notes and PYQs accurate and organized, NoteBase does not guarantee uninterrupted uptime or error-free completeness of uploaded content or offline exports.',
+    title: '4. Material Availability & Accuracy',
+    body: 'Study materials are maintained by branch coordinators and administrators on an "as-is" and "as-available" basis. While every reasonable effort is made to keep notes, papers, and schedules accurate and up to date, NoteBase does not guarantee uninterrupted availability or complete coverage of every syllabus revision.',
   },
   {
-    title: '5. Intellectual Property & External Platforms',
-    body: 'All external textbooks, question papers, YouTube video lectures, Google Drive files, and third-party services (such as Gemini) remain the property of their respective owners and are governed by their own terms of service.',
+    title: '5. Intellectual Property & External Resources',
+    body: 'All reference textbooks, question papers, video lectures, and external tools linked or viewed through NoteBase remain the intellectual property of their respective authors, institutions, and service providers, and are governed by their own applicable terms.',
   },
   {
     title: '6. Updates to Policy & Terms',
-    body: 'NoteBase may update these policies and terms as app features or security controls evolve. Continued use of the Student, Coordinator, or Admin portals constitutes acceptance of the current Privacy Policy and Terms & Conditions.',
+    body: 'NoteBase may update this Privacy Policy and these Terms & Conditions from time to time to reflect improvements in academic workflows or security standards. Continued use of the Student, Coordinator, or Administrator portals signifies your agreement to the current Privacy Policy and Terms & Conditions.',
   },
 ];
 
@@ -221,7 +221,7 @@ export default function PortalLegalFooter() {
                   onClick={closeModal}
                   className="w-full py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold transition-colors cursor-pointer"
                 >
-                  Close
+                  {activeTab === 'terms' ? 'I Agree & Close' : 'Close'}
                 </button>
               </div>
             </div>
