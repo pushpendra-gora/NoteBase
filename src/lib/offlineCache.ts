@@ -68,6 +68,7 @@ interface StoredAnnotationRecord {
 export interface DesktopCacheBridgeConfig {
   port: number;
   token: string;
+  portal?: string;
 }
 
 export function captureDesktopBridgeFromHash(): DesktopCacheBridgeConfig | null {
@@ -79,11 +80,16 @@ export function captureDesktopBridgeFromHash(): DesktopCacheBridgeConfig | null 
       const params = new URLSearchParams(hashBody);
       const port = Number(params.get('nbDesktopPort'));
       const token = (params.get('nbDesktopToken') || '').trim();
+      const rawPortal = (params.get('nbDesktopPortal') || '').trim().toLowerCase();
+      const portal = rawPortal === 'student' || rawPortal === 'coordinator' || rawPortal === 'admin'
+        ? rawPortal
+        : undefined;
       if (Number.isInteger(port) && port > 0 && port <= 65535 && token.length >= 16) {
-        const cfg = { port, token };
+        const cfg: DesktopCacheBridgeConfig = portal ? { port, token, portal } : { port, token };
         sessionStorage.setItem(DESKTOP_BRIDGE_STORAGE_KEY, JSON.stringify(cfg));
         params.delete('nbDesktopPort');
         params.delete('nbDesktopToken');
+        params.delete('nbDesktopPortal');
         const nextHash = params.toString();
         const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ''}`;
         window.history.replaceState(window.history.state, '', cleanUrl);
@@ -101,7 +107,10 @@ export function captureDesktopBridgeFromHash(): DesktopCacheBridgeConfig | null 
       typeof parsed.token === 'string' &&
       parsed.token.length >= 16
     ) {
-      return { port: parsed.port, token: parsed.token };
+      const savedPortal = typeof parsed.portal === 'string' ? parsed.portal.trim().toLowerCase() : '';
+      return savedPortal === 'student' || savedPortal === 'coordinator' || savedPortal === 'admin'
+        ? { port: parsed.port, token: parsed.token, portal: savedPortal }
+        : { port: parsed.port, token: parsed.token };
     }
   } catch {}
   return null;

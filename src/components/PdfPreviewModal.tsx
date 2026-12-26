@@ -8,6 +8,8 @@ import {
   Download,
   ExternalLink,
   Loader2,
+  Maximize2,
+  Minimize2,
   Moon,
   Sparkles,
   Sun,
@@ -38,6 +40,7 @@ import {
 } from '../lib/fileValidation';
 import {
   fetchViaDesktopCache,
+  getDesktopCacheConfig,
   getOfflineFileBlob,
   isAndroidBridgeReady,
   isAndroidStudentApp,
@@ -264,7 +267,10 @@ export default function PdfPreviewModal({
   const [docDarkOverride, setDocDarkOverride] = useState<boolean | null>(null);
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
+  const [isReaderFullscreen, setIsReaderFullscreen] = useState(false);
   const docDarkActive = docDarkOverride !== null ? docDarkOverride : isDark;
+  const modalRootRef = useRef<HTMLDivElement>(null);
+  const enteredNativeFsRef = useRef(false);
   const [cachedMimeState, setCachedMimeState] = useState<{
     docId: string | null;
     mime: string | null;
@@ -292,6 +298,8 @@ export default function PdfPreviewModal({
     setDocDarkOverride(null);
     setDarkPdfCanvasFallback(false);
     setGeminiContextCopied(false);
+    setIsReaderFullscreen(false);
+    enteredNativeFsRef.current = false;
 
     if (!doc?.id) {
       setCachedMimeState({ docId: null, mime: null });
@@ -634,6 +642,8 @@ export default function PdfPreviewModal({
     setDocDarkOverride(null);
     setDarkPdfCanvasFallback(false);
     setGeminiContextCopied(false);
+    setIsReaderFullscreen(false);
+    enteredNativeFsRef.current = false;
 
     let cancelled = false;
     let activeObjectUrl: string | null = null;
@@ -1630,6 +1640,39 @@ export default function PdfPreviewModal({
     } catch {}
   }, [doc?.id, docDarkActive]);
 
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const rootEl = modalRootRef.current;
+    const handleFsChange = () => {
+      const active = Boolean(
+        document.fullscreenElement || (document as unknown as { webkitFullscreenElement?: Element }).webkitFullscreenElement
+      );
+      if (active) {
+        enteredNativeFsRef.current = true;
+      } else if (enteredNativeFsRef.current) {
+        enteredNativeFsRef.current = false;
+        setIsReaderFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+      const fsEl =
+        document.fullscreenElement || (document as unknown as { webkitFullscreenElement?: Element }).webkitFullscreenElement;
+      if (fsEl && rootEl && fsEl === rootEl) {
+        try {
+          if (document.exitFullscreen) {
+            void document.exitFullscreen().catch(() => {});
+          } else if ((document as unknown as { webkitExitFullscreen?: () => void }).webkitExitFullscreen) {
+            (document as unknown as { webkitExitFullscreen?: () => void }).webkitExitFullscreen?.();
+          }
+        } catch {}
+      }
+    };
+  }, [doc?.id]);
+
   if (!doc) return null;
 
   const safeEmbedUrl = getPdfEmbedUrl(doc.file_url || doc.file_path, fileCategory);
@@ -1781,7 +1824,47 @@ export default function PdfPreviewModal({
     }
   };
 
-  const isDesktopApp = isDesktopCacheBridgeActive();
+  const enterReaderFullscreen = () => {
+    setIsReaderFullscreen(true);
+    if (typeof document === 'undefined') return;
+    const el = modalRootRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
+    if (el && !document.fullscreenElement) {
+      try {
+        if (el.requestFullscreen) {
+          void el.requestFullscreen().catch(() => {});
+        } else if (el.webkitRequestFullscreen) {
+          el.webkitRequestFullscreen();
+        }
+      } catch {}
+    }
+  };
+
+  const exitReaderFullscreen = () => {
+    enteredNativeFsRef.current = false;
+    setIsReaderFullscreen(false);
+    if (typeof document === 'undefined') return;
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        void document.exitFullscreen().catch(() => {});
+      } else if (
+        (document as unknown as { webkitFullscreenElement?: Element; webkitExitFullscreen?: () => void })
+          .webkitFullscreenElement
+      ) {
+        (document as unknown as { webkitExitFullscreen?: () => void }).webkitExitFullscreen?.();
+      }
+    } catch {}
+  };
+
+  const desktopConfig = getDesktopCacheConfig();
+  const isDesktopApp = Boolean(desktopConfig);
+  const isMobileBrowser =
+    typeof navigator !== 'undefined' &&
+    /android|webos|iphone|ipod|blackberry|iemobile|opera mini/i.test(navigator.userAgent);
+  const canUseDesktopReaderFullscreen = Boolean(
+    !isAndroidStudentApp() &&
+      !isMobileBrowser &&
+      (!desktopConfig?.portal || desktopConfig.portal === 'student')
+  );
   const useInteractiveDesktopPdfCanvas =
     !isAndroidStudentApp() &&
     Boolean(offlineBlobUrl) &&
@@ -1790,13 +1873,97 @@ export default function PdfPreviewModal({
 
   return (
     <div
-      className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0 animate-in fade-in duration-200 overflow-hidden ${
+      ref={modalRootRef}
+      className={`fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-md flex items-center justify-center ${
+        isReaderFullscreen
+          ? 'p-0'
+          : 'pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0'
+      } animate-in fade-in duration-200 overflow-hidden ${
         fileCategory === 'html' || fileCategory === 'text' || fileCategory === 'word' || isCsvDoc || (isDesktopApp && fileCategory === 'pdf') ? '' : 'select-none'
       }`}
     >
       {/* Framed Container: Card overlay on mobile/tablet, full-screen edge-to-edge reader on Laptop/PC */}
       <div className="w-full h-full max-h-full max-w-5xl md:max-w-none rounded-2xl sm:rounded-3xl md:rounded-none border-2 sm:border-[3px] md:border-0 border-slate-700 bg-white shadow-2xl overflow-hidden flex flex-col relative z-10">
+        {/* Compact Top Bar when in Desktop Fullscreen without interactive PDF canvas toolbar */}
+        {isReaderFullscreen && !(useInteractiveDesktopPdfCanvas && isDesktopApp) && (
+          <div
+            className={`px-4 py-1.5 border-b flex items-center justify-between gap-2 shrink-0 z-30 select-none ${
+              docDarkActive ? 'bg-zinc-950 border-zinc-800 text-zinc-100' : 'bg-white border-slate-200 text-slate-800'
+            }`}
+          >
+            <div className="flex items-center space-x-2 min-w-0">
+              {hasPdfSource && !isLecturePreview && !previewError && (
+                <button
+                  type="button"
+                  onClick={() => setDocDarkOverride(!(docDarkOverride !== null ? docDarkOverride : isDark))}
+                  className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-xl text-[11px] font-semibold transition-colors cursor-pointer ${
+                    docDarkActive
+                      ? 'bg-zinc-900 hover:bg-zinc-800 text-white border border-zinc-700'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200'
+                  }`}
+                  title={docDarkActive ? 'Switch only this file back to Original White colors' : 'Switch only this file to Dark Mode'}
+                >
+                  {docDarkActive ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                  <span>{docDarkActive ? 'White' : 'Dark'}</span>
+                </button>
+              )}
+              {fileCategory === 'image' && hasPdfSource && (
+                <div
+                  className={`inline-flex items-center rounded-xl p-0.5 ${
+                    docDarkActive ? 'bg-zinc-900 border border-zinc-800' : 'bg-slate-100 border border-slate-200'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => adjustZoom(-25)}
+                    disabled={zoomLevel <= 100}
+                    className="p-1 rounded-lg hover:bg-black/10 disabled:opacity-40 cursor-pointer"
+                    title="Zoom Out"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      zoomLevelFloatRef.current = 100;
+                      setZoomLevel(100);
+                      setPanPosition({ x: 0, y: 0 });
+                    }}
+                    className="px-2 text-[11px] font-bold tabular-nums cursor-pointer"
+                    title="Reset Zoom"
+                  >
+                    {zoomLevel}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => adjustZoom(25)}
+                    disabled={zoomLevel >= 300}
+                    className="p-1 rounded-lg hover:bg-black/10 disabled:opacity-40 cursor-pointer"
+                    title="Zoom In"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={exitReaderFullscreen}
+              className={`inline-flex items-center space-x-1.5 px-3 py-1 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+                docDarkActive
+                  ? 'bg-zinc-900 hover:bg-zinc-800 text-white border border-zinc-700'
+                  : 'bg-slate-900 hover:bg-slate-800 text-white'
+              }`}
+              title="Exit Full Screen"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>Exit Full Screen</span>
+            </button>
+          </div>
+        )}
+
         {/* Static Header inside Framed Border */}
+        {!isReaderFullscreen && (
         <div
           style={{ touchAction: 'pan-x pan-y' }}
           className="bg-slate-50 border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3.5 flex items-center justify-between gap-2 shrink-0 z-30 select-none"
@@ -1835,6 +2002,17 @@ export default function PdfPreviewModal({
           </div>
 
           <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
+            {canUseDesktopReaderFullscreen && hasPdfSource && !isLecturePreview && !previewError && (
+              <button
+                type="button"
+                onClick={enterReaderFullscreen}
+                className="hidden md:inline-flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] sm:text-xs font-semibold transition-all shadow-sm cursor-pointer"
+                title="Open file in Full Screen"
+              >
+                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Full Screen</span>
+              </button>
+            )}
             {!isAndroidStudentApp() && hasPdfSource && !isLecturePreview && (
               <button
                 type="button"
@@ -1927,6 +2105,7 @@ export default function PdfPreviewModal({
             <button
               type="button"
               onClick={() => {
+                exitReaderFullscreen();
                 const bridge = getAndroidBridge();
                 try {
                   if (isAndroidBridgeReady()) {
@@ -1942,6 +2121,7 @@ export default function PdfPreviewModal({
             </button>
           </div>
         </div>
+        )}
 
         {/* FILE VIEWER BODY */}
         <div
@@ -2460,6 +2640,8 @@ export default function PdfPreviewModal({
                         onRequestDarkMode={(nextDark) => setDocDarkOverride(nextDark)}
                         enableAnnotations={isDesktopApp}
                         enableTextSelection={isDesktopApp}
+                        isReaderFullscreen={isReaderFullscreen}
+                        onExitReaderFullscreen={exitReaderFullscreen}
                         onReady={() => {
                           setIsIframeLoading(false);
                           onWebLoadedRef.current?.(doc.id, true);

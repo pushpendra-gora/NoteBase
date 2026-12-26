@@ -12,6 +12,7 @@ import {
   Eraser,
   Highlighter,
   Loader2,
+  Minimize2,
   Minus,
   MousePointer2,
   PenTool,
@@ -46,6 +47,8 @@ interface DarkPdfCanvasViewerProps {
   onRequestDarkMode?: (dark: boolean) => void;
   enableAnnotations?: boolean;
   enableTextSelection?: boolean;
+  isReaderFullscreen?: boolean;
+  onExitReaderFullscreen?: () => void;
   onReady?: () => void;
   onFallback?: () => void;
 }
@@ -579,6 +582,8 @@ export default function DarkPdfCanvasViewer({
   onRequestDarkMode,
   enableAnnotations = false,
   enableTextSelection = false,
+  isReaderFullscreen = false,
+  onExitReaderFullscreen,
   onReady,
   onFallback,
 }: DarkPdfCanvasViewerProps) {
@@ -2332,6 +2337,22 @@ export default function DarkPdfCanvasViewer({
                   : 'Save Offline'}
               </span>
             </button>
+
+            {isReaderFullscreen && onExitReaderFullscreen && (
+              <button
+                type="button"
+                onClick={onExitReaderFullscreen}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                  effectiveDarkMode
+                    ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
+                    : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+                }`}
+                title="Exit Full Screen"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>Exit Full Screen</span>
+              </button>
+            )}
           </div>
         </div>
       )}

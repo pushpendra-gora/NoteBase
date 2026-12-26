@@ -1780,7 +1780,10 @@ namespace NoteBaseDesktop
                     string launchUrl = PortalConfig.PortalUrl;
                     if (cachePort > 0 && !string.IsNullOrEmpty(sessionToken))
                     {
-                        launchUrl = PortalConfig.PortalUrl + "#nbDesktopPort=" + cachePort + "&nbDesktopToken=" + Uri.EscapeDataString(sessionToken);
+                        launchUrl = PortalConfig.PortalUrl
+                            + "#nbDesktopPort=" + cachePort
+                            + "&nbDesktopToken=" + Uri.EscapeDataString(sessionToken)
+                            + "&nbDesktopPortal=" + Uri.EscapeDataString(PortalConfig.PortalKey.ToLowerInvariant());
                     }
 
                     bool isEdge;
