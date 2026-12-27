@@ -15,6 +15,8 @@ import {
   Minimize2,
   Minus,
   MousePointer2,
+  PanelLeft,
+  PanelRight,
   PenTool,
   Redo2,
   RotateCw,
@@ -61,7 +63,7 @@ interface PageMeta {
 
 type ViewerTool = 'scroll' | PdfAnnotationToolType | 'eraser';
 type ShapeKind = 'rect' | 'arrow' | 'line' | 'circle';
-type StrokeSize = 's' | 'm' | 'l';
+type ToolPopupKind = 'highlighter' | 'pen' | 'shapes' | 'text';
 
 interface PendingTextEditor {
   pageNumber: number;
@@ -122,23 +124,17 @@ const READING_THEME_OPTIONS: Array<{
   { id: 'amoled', label: 'AMOLED Black', swatchClass: 'bg-black', forceDark: true },
 ];
 
-const HIGHLIGHTER_WIDTHS: Record<StrokeSize, number> = {
-  s: 0.015,
-  m: 0.025,
-  l: 0.038,
-};
+const MIN_HIGHLIGHTER_WIDTH = 10;
+const MAX_HIGHLIGHTER_WIDTH = 52;
+const DEFAULT_HIGHLIGHTER_WIDTH = 25;
 
-const PEN_WIDTHS: Record<StrokeSize, number> = {
-  s: 0.0024,
-  m: 0.0046,
-  l: 0.0082,
-};
+const MIN_PEN_WIDTH = 1.5;
+const MAX_PEN_WIDTH = 16;
+const DEFAULT_PEN_WIDTH = 4.5;
 
-const TEXT_FONT_NORMS: Record<StrokeSize, number> = {
-  s: 0.018,
-  m: 0.024,
-  l: 0.032,
-};
+const MIN_TEXT_SIZE = 14;
+const MAX_TEXT_SIZE = 38;
+const DEFAULT_TEXT_SIZE = 24;
 
 function isShapeTool(tool: ViewerTool): tool is ShapeKind {
   return tool === 'rect' || tool === 'arrow' || tool === 'line' || tool === 'circle';
@@ -617,11 +613,14 @@ export default function DarkPdfCanvasViewer({
   // Desktop `.exe` customization & annotation state
   const [activeTool, setActiveTool] = useState<ViewerTool>('scroll');
   const [activeShape, setActiveShape] = useState<ShapeKind>('rect');
-  const [showShapesMenu, setShowShapesMenu] = useState(false);
+  const [openToolPopup, setOpenToolPopup] = useState<ToolPopupKind | null>(null);
+  const [dockSide, setDockSide] = useState<'left' | 'right'>('right');
   const [showCustomizeMenu, setShowCustomizeMenu] = useState(false);
   const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
   const [penColor, setPenColor] = useState<string>('#ef4444');
-  const [strokeSize, setStrokeSize] = useState<StrokeSize>('m');
+  const [highlighterWidth, setHighlighterWidth] = useState<number>(DEFAULT_HIGHLIGHTER_WIDTH);
+  const [penWidth, setPenWidth] = useState<number>(DEFAULT_PEN_WIDTH);
+  const [textFontSize, setTextFontSize] = useState<number>(DEFAULT_TEXT_SIZE);
   const [penOpacity, setPenOpacity] = useState<number>(1);
   const [strokes, setStrokes] = useState<PdfInkStroke[]>([]);
   const [redoStack, setRedoStack] = useState<PdfInkStroke[]>([]);
@@ -652,7 +651,10 @@ export default function DarkPdfCanvasViewer({
   const hasUserEditedPrefsRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafDrawRef = useRef<number | null>(null);
+  const highlighterMenuRef = useRef<HTMLDivElement>(null);
+  const penMenuRef = useRef<HTMLDivElement>(null);
   const shapesMenuRef = useRef<HTMLDivElement>(null);
+  const textMenuRef = useRef<HTMLDivElement>(null);
   const customizeMenuRef = useRef<HTMLDivElement>(null);
   const visiblePagesRef = useRef<Set<number>>(new Set());
 
@@ -742,7 +744,7 @@ export default function DarkPdfCanvasViewer({
     hasUserEditedStrokesRef.current = false;
     hasUserEditedPrefsRef.current = false;
     setConfirmClearAll(false);
-    setShowShapesMenu(false);
+    setOpenToolPopup(null);
     setShowCustomizeMenu(false);
     setTextEditor(null);
     setStrokes([]);
@@ -817,13 +819,45 @@ export default function DarkPdfCanvasViewer({
     };
   }, [docId, enableAnnotations]);
 
-  // Close Shapes / Customize dropdown when clicking anywhere outside or pressing Escape
+  // Remember fullscreen toolbar side locally on this device
   useEffect(() => {
-    if (!showShapesMenu && !showCustomizeMenu) return;
+    try {
+      const saved = window.localStorage.getItem('nb_pdf_fullscreen_dock_side');
+      if (saved === 'left' || saved === 'right') {
+        setDockSide(saved);
+      }
+    } catch {}
+  }, []);
+
+  const toggleDockSide = useCallback(() => {
+    setOpenToolPopup(null);
+    setShowCustomizeMenu(false);
+    setDockSide((prev) => {
+      const next = prev === 'right' ? 'left' : 'right';
+      try {
+        window.localStorage.setItem('nb_pdf_fullscreen_dock_side', next);
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  // Close Tool Options / Customize dropdown when clicking anywhere outside or pressing Escape
+  useEffect(() => {
+    if (!openToolPopup && !showCustomizeMenu) return;
     const handleOutsidePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
-      if (showShapesMenu && target && !shapesMenuRef.current?.contains(target)) {
-        setShowShapesMenu(false);
+      if (openToolPopup && target) {
+        const activePopupWrapper =
+          openToolPopup === 'highlighter'
+            ? highlighterMenuRef.current
+            : openToolPopup === 'pen'
+            ? penMenuRef.current
+            : openToolPopup === 'shapes'
+            ? shapesMenuRef.current
+            : textMenuRef.current;
+        if (!activePopupWrapper?.contains(target)) {
+          setOpenToolPopup(null);
+        }
       }
       if (showCustomizeMenu && target && !customizeMenuRef.current?.contains(target)) {
         setShowCustomizeMenu(false);
@@ -831,7 +865,7 @@ export default function DarkPdfCanvasViewer({
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setShowShapesMenu(false);
+        setOpenToolPopup(null);
         setShowCustomizeMenu(false);
       }
     };
@@ -841,7 +875,7 @@ export default function DarkPdfCanvasViewer({
       document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [showShapesMenu, showCustomizeMenu]);
+  }, [openToolPopup, showCustomizeMenu]);
 
   // Paint annotation canvas for a single page
   const paintPageAnnotations = useCallback(
@@ -1478,7 +1512,7 @@ export default function DarkPdfCanvasViewer({
         pageNumber: textEditor.pageNumber,
         tool: 'text',
         color: penColor,
-        widthNorm: TEXT_FONT_NORMS[strokeSize],
+        widthNorm: textFontSize / 1000,
         opacity: 1,
         points: [{ x: textEditor.xNorm, y: textEditor.yNorm }],
         text: trimmed,
@@ -1501,6 +1535,8 @@ export default function DarkPdfCanvasViewer({
     pageNumber: number,
     e: React.PointerEvent<HTMLCanvasElement>
   ) => {
+    setOpenToolPopup(null);
+    setShowCustomizeMenu(false);
     if (!enableAnnotations || activeTool === 'scroll') return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (activePointerIdRef.current !== null) return;
@@ -1549,7 +1585,7 @@ export default function DarkPdfCanvasViewer({
       pageNumber,
       tool: isHighlighter ? 'highlighter' : shapeMode ? activeTool : 'pen',
       color: isHighlighter ? highlighterColor : penColor,
-      widthNorm: isHighlighter ? HIGHLIGHTER_WIDTHS[strokeSize] : PEN_WIDTHS[strokeSize],
+      widthNorm: (isHighlighter ? highlighterWidth : penWidth) / 1000,
       opacity: isHighlighter ? 0.38 : penOpacity,
       points: shapeMode ? [pt, pt] : [pt],
       createdAt: Date.now(),
@@ -1657,24 +1693,227 @@ export default function DarkPdfCanvasViewer({
     );
   }
 
-  const showBrushColors = activeTool === 'pen' || isShapeTool(activeTool) || activeTool === 'text';
   const currentPageStrokeCount = strokes.filter((s) => s.pageNumber === currentPage).length;
+  const isSideDocked = Boolean(enableAnnotations && isReaderFullscreen);
+  const dockLeft = isSideDocked && dockSide === 'left';
+  const dockRight = isSideDocked && dockSide === 'right';
+  const activePenSwatchHex =
+    penColor === 'auto-ink'
+      ? effectiveDarkMode
+        ? '#f8fafc'
+        : '#0f172a'
+      : PEN_COLORS.find((c) => c.id === penColor)?.[effectiveDarkMode ? 'darkHex' : 'lightHex'] || penColor;
+
+  const toolPopupSurfaceClass = `absolute w-64 max-w-[calc(100vw-2rem)] rounded-2xl border p-3 shadow-2xl z-50 space-y-3 ${
+    isSideDocked
+      ? dockLeft
+        ? 'left-full ml-2.5 top-0'
+        : 'right-full mr-2.5 top-0'
+      : 'left-0 top-full mt-1.5'
+  } ${
+    effectiveDarkMode
+      ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
+      : '!bg-white !border-slate-200 !text-slate-800'
+  }`;
+
+  const selectAndTogglePopup = (tool: ViewerTool, popup: ToolPopupKind) => {
+    setShowCustomizeMenu(false);
+    const isAlreadyActive =
+      popup === 'shapes' ? isShapeTool(activeTool) : activeTool === tool;
+    if (!isAlreadyActive) {
+      setActiveTool(tool);
+      setOpenToolPopup(popup);
+    } else {
+      setOpenToolPopup((prev) => (prev === popup ? null : popup));
+    }
+  };
+
+  const renderColorPalette = (mode: 'highlighter' | 'pen') => (
+    <div className="space-y-1.5">
+      <div className="text-[11px] font-semibold opacity-75">Color</div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {mode === 'highlighter'
+          ? HIGHLIGHTER_COLORS.map((c) => {
+              const selected = highlighterColor === c.hex;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setHighlighterColor(c.hex)}
+                  aria-label={c.label}
+                  title={c.label}
+                  className={`w-6 h-6 rounded-full transition-transform cursor-pointer ${
+                    selected ? 'scale-110 ring-2 ring-indigo-500 ring-offset-1' : 'hover:scale-105'
+                  }`}
+                  style={{ backgroundColor: c.hex }}
+                />
+              );
+            })
+          : PEN_COLORS.map((c) => {
+              const selected = penColor === c.id;
+              const swatchHex = effectiveDarkMode ? c.darkHex : c.lightHex;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setPenColor(c.id)}
+                  aria-label={c.label}
+                  title={c.label}
+                  className={`w-6 h-6 rounded-full border transition-transform cursor-pointer ${
+                    effectiveDarkMode ? 'border-zinc-700' : 'border-slate-300'
+                  } ${
+                    selected ? 'scale-110 ring-2 ring-indigo-500 ring-offset-1' : 'hover:scale-105'
+                  }`}
+                  style={{ backgroundColor: swatchHex }}
+                />
+              );
+            })}
+      </div>
+    </div>
+  );
+
+  const renderThicknessSlider = ({
+    label,
+    value,
+    min,
+    max,
+    step,
+    previewColor,
+    previewOpacity = 1,
+    previewHeightPx,
+    onChange,
+  }: {
+    label: string;
+    value: number;
+    min: number;
+    max: number;
+    step: number;
+    previewColor: string;
+    previewOpacity?: number;
+    previewHeightPx: number;
+    onChange: (next: number) => void;
+  }) => (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-[11px] font-semibold">
+        <span>{label}</span>
+        <span className="tabular-nums opacity-85">{value}px</span>
+      </div>
+      <div
+        className={`h-7 rounded-xl px-3 flex items-center justify-center border ${
+          effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
+        }`}
+      >
+        <div
+          className="w-full rounded-full transition-all"
+          style={{
+            height: `${Math.max(2, Math.min(22, previewHeightPx))}px`,
+            backgroundColor: previewColor,
+            opacity: previewOpacity,
+          }}
+        />
+      </div>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        style={{ touchAction: 'none' }}
+        className="w-full accent-indigo-500 cursor-pointer"
+      />
+    </div>
+  );
+
+  const renderOpacitySlider = () => (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between text-[11px] font-semibold">
+        <span>Opacity</span>
+        <span className="tabular-nums opacity-85">{Math.round(penOpacity * 100)}%</span>
+      </div>
+      <input
+        type="range"
+        min={20}
+        max={100}
+        step={5}
+        value={Math.round(penOpacity * 100)}
+        onChange={(e) => setPenOpacity(Number(e.target.value) / 100)}
+        style={{ touchAction: 'none' }}
+        className="w-full accent-indigo-500 cursor-pointer"
+      />
+    </div>
+  );
 
   return (
-    <div className={`flex-1 w-full h-full flex flex-col overflow-hidden ${visualTheme.bgClass}`}>
+    <div
+      className={`flex-1 w-full h-full flex ${isSideDocked ? 'flex-row' : 'flex-col'} overflow-hidden ${
+        visualTheme.bgClass
+      }`}
+    >
       {enableAnnotations && (
         <div
           style={{ touchAction: 'pan-x pan-y' }}
-          className={`relative shrink-0 px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 select-none z-40 ${
+          className={`relative shrink-0 select-none z-40 ${
+            isSideDocked
+              ? `${
+                  dockLeft ? 'order-1 border-r' : 'order-2 border-l'
+                } w-[156px] h-full px-2 py-2.5 flex flex-col justify-between gap-2 overflow-visible`
+              : 'px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2'
+          } ${
             effectiveDarkMode
               ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
               : '!bg-white !border-slate-200 !text-slate-800'
           }`}
         >
-          {/* Left: Select/Scroll, Highlight, Brush, Shapes, Text Note, Eraser, Colors, Customize */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          {/* Tools Section: (Exit Full Screen & Side Switch when docked) + Select, Highlight, Brush, Shapes, Note, Eraser, Customize */}
+          <div
+            className={
+              isSideDocked ? 'flex flex-col gap-1.5 w-full' : 'flex flex-wrap items-center gap-1.5'
+            }
+          >
+            {isSideDocked && (
+              <div className="flex flex-col gap-1 w-full">
+                {onExitReaderFullscreen && (
+                  <button
+                    type="button"
+                    onClick={onExitReaderFullscreen}
+                    className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                      effectiveDarkMode
+                        ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
+                        : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+                    }`}
+                    title="Exit Full Screen"
+                  >
+                    <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Exit Full Screen</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleDockSide}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-semibold border transition-colors cursor-pointer ${
+                    effectiveDarkMode
+                      ? 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                      : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+                  }`}
+                  title={dockRight ? 'Move tools to Left side' : 'Move tools to Right side'}
+                >
+                  {dockRight ? (
+                    <PanelLeft className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <PanelRight className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{dockRight ? 'Move Left' : 'Move Right'}</span>
+                </button>
+              </div>
+            )}
+
             <div
-              className={`inline-flex items-center rounded-xl p-0.5 ${
+              className={`${
+                isSideDocked
+                  ? 'flex flex-col gap-1 rounded-xl p-1 w-full'
+                  : 'inline-flex items-center rounded-xl p-0.5'
+              } ${
                 effectiveDarkMode ? 'bg-zinc-900 border border-zinc-800' : 'bg-slate-100 border border-slate-200'
               }`}
             >
@@ -1682,9 +1921,10 @@ export default function DarkPdfCanvasViewer({
                 type="button"
                 onClick={() => {
                   setActiveTool('scroll');
-                  setShowShapesMenu(false);
+                  setOpenToolPopup(null);
+                  setShowCustomizeMenu(false);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                className={`${isSideDocked ? 'w-full justify-start' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   activeTool === 'scroll'
                     ? effectiveDarkMode
                       ? 'bg-zinc-800 text-white'
@@ -1695,62 +1935,127 @@ export default function DarkPdfCanvasViewer({
                 }`}
                 title="Select & Copy PDF Text / Scroll"
               >
-                <MousePointer2 className="w-3.5 h-3.5" />
+                <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
                 <span>{enableTextSelection ? 'Select' : 'Scroll'}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTool('highlighter');
-                  setShowShapesMenu(false);
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                  activeTool === 'highlighter'
-                    ? 'bg-amber-400 text-slate-950 shadow-sm'
-                    : effectiveDarkMode
-                    ? 'text-zinc-300 hover:text-white'
-                    : 'text-slate-700 hover:text-slate-900'
-                }`}
-                title="Highlight Text"
-              >
-                <Highlighter className="w-3.5 h-3.5" />
-                <span>Highlight</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTool('pen');
-                  setShowShapesMenu(false);
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                  activeTool === 'pen'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : effectiveDarkMode
-                    ? 'text-zinc-300 hover:text-white'
-                    : 'text-slate-700 hover:text-slate-900'
-                }`}
-                title="Draw / Write with Brush"
-              >
-                <PenTool className="w-3.5 h-3.5" />
-                <span>Brush</span>
-              </button>
-
-              {/* Shapes Menu Trigger */}
-              <div ref={shapesMenuRef} className="relative">
+              {/* Highlight + Color/Thickness Popup */}
+              <div ref={highlighterMenuRef} className={`relative ${isSideDocked ? 'w-full' : ''}`}>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (!isShapeTool(activeTool)) {
-                      setActiveTool(activeShape);
-                      setShowShapesMenu(true);
-                    } else {
-                      setShowShapesMenu((v) => !v);
-                    }
-                    setShowCustomizeMenu(false);
-                  }}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  onClick={() => selectAndTogglePopup('highlighter', 'highlighter')}
+                  className={`${isSideDocked ? 'w-full justify-between' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTool === 'highlighter'
+                      ? 'bg-amber-400 text-slate-950 shadow-sm'
+                      : effectiveDarkMode
+                      ? 'text-zinc-300 hover:text-white'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }`}
+                  title="Highlight Text (Click again for colors & thickness)"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Highlighter className="w-3.5 h-3.5 shrink-0" />
+                    <span>Highlight</span>
+                  </span>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border border-black/25 shrink-0"
+                    style={{ backgroundColor: highlighterColor }}
+                  />
+                </button>
+
+                {openToolPopup === 'highlighter' && (
+                  <div style={{ touchAction: 'auto' }} className={toolPopupSurfaceClass}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider opacity-75">
+                        Highlighter
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setOpenToolPopup(null)}
+                        className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                        aria-label="Close Highlighter Options"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {renderColorPalette('highlighter')}
+                    {renderThicknessSlider({
+                      label: 'Thickness',
+                      value: highlighterWidth,
+                      min: MIN_HIGHLIGHTER_WIDTH,
+                      max: MAX_HIGHLIGHTER_WIDTH,
+                      step: 1,
+                      previewColor: highlighterColor,
+                      previewOpacity: 0.48,
+                      previewHeightPx: Math.round(highlighterWidth * 0.42),
+                      onChange: setHighlighterWidth,
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Brush + Color/Thickness/Opacity Popup */}
+              <div ref={penMenuRef} className={`relative ${isSideDocked ? 'w-full' : ''}`}>
+                <button
+                  type="button"
+                  onClick={() => selectAndTogglePopup('pen', 'pen')}
+                  className={`${isSideDocked ? 'w-full justify-between' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTool === 'pen'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : effectiveDarkMode
+                      ? 'text-zinc-300 hover:text-white'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }`}
+                  title="Draw / Write with Brush (Click again for colors & thickness)"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <PenTool className="w-3.5 h-3.5 shrink-0" />
+                    <span>Brush</span>
+                  </span>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border border-white/40 shrink-0"
+                    style={{ backgroundColor: activePenSwatchHex }}
+                  />
+                </button>
+
+                {openToolPopup === 'pen' && (
+                  <div style={{ touchAction: 'auto' }} className={toolPopupSurfaceClass}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider opacity-75">
+                        Brush Settings
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setOpenToolPopup(null)}
+                        className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                        aria-label="Close Brush Options"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {renderColorPalette('pen')}
+                    {renderThicknessSlider({
+                      label: 'Thickness',
+                      value: penWidth,
+                      min: MIN_PEN_WIDTH,
+                      max: MAX_PEN_WIDTH,
+                      step: 0.5,
+                      previewColor: activePenSwatchHex,
+                      previewOpacity: penOpacity,
+                      previewHeightPx: Math.round(penWidth * 1.1),
+                      onChange: setPenWidth,
+                    })}
+                    {renderOpacitySlider()}
+                  </div>
+                )}
+              </div>
+
+              {/* Shapes Menu + Color/Thickness/Opacity Popup */}
+              <div ref={shapesMenuRef} className={`relative ${isSideDocked ? 'w-full' : ''}`}>
+                <button
+                  type="button"
+                  onClick={() => selectAndTogglePopup(activeShape, 'shapes')}
+                  className={`${isSideDocked ? 'w-full justify-between' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                     isShapeTool(activeTool)
                       ? 'bg-cyan-600 text-white shadow-sm'
                       : effectiveDarkMode
@@ -1759,53 +2064,140 @@ export default function DarkPdfCanvasViewer({
                   }`}
                   title="Draw Shapes (Box, Arrow, Line, Circle)"
                 >
-                  {activeShape === 'arrow' ? (
-                    <ArrowUpRight className="w-3.5 h-3.5" />
-                  ) : activeShape === 'line' ? (
-                    <Minus className="w-3.5 h-3.5" />
-                  ) : activeShape === 'circle' ? (
-                    <Circle className="w-3.5 h-3.5" />
-                  ) : (
-                    <Square className="w-3.5 h-3.5" />
-                  )}
-                  <span>Shapes</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    {activeShape === 'arrow' ? (
+                      <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+                    ) : activeShape === 'line' ? (
+                      <Minus className="w-3.5 h-3.5 shrink-0" />
+                    ) : activeShape === 'circle' ? (
+                      <Circle className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>Shapes</span>
+                  </span>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border border-white/40 shrink-0"
+                    style={{ backgroundColor: activePenSwatchHex }}
+                  />
                 </button>
 
-                {showShapesMenu && (
-                  <div
-                    className={`absolute left-0 top-full mt-1.5 w-44 rounded-xl border p-1.5 shadow-xl z-50 ${
-                      effectiveDarkMode
-                        ? 'bg-zinc-900 border-zinc-700 text-zinc-100'
-                        : '!bg-white !border-slate-200 !text-slate-800'
-                    }`}
-                  >
-                    {SHAPE_OPTIONS.map((opt) => {
-                      const active = activeTool === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setActiveShape(opt.id);
-                            setActiveTool(opt.id);
-                            setShowShapesMenu(false);
-                          }}
-                          className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-                            active
-                              ? 'bg-cyan-600 text-white'
-                              : effectiveDarkMode
-                              ? 'hover:bg-zinc-800'
-                              : 'hover:bg-slate-100'
-                          }`}
-                        >
-                          {opt.id === 'rect' && <Square className="w-3.5 h-3.5" />}
-                          {opt.id === 'arrow' && <ArrowUpRight className="w-3.5 h-3.5" />}
-                          {opt.id === 'line' && <Minus className="w-3.5 h-3.5" />}
-                          {opt.id === 'circle' && <Circle className="w-3.5 h-3.5" />}
-                          <span>{opt.label}</span>
-                        </button>
-                      );
+                {openToolPopup === 'shapes' && (
+                  <div style={{ touchAction: 'auto' }} className={toolPopupSurfaceClass}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider opacity-75">
+                        Shapes & Style
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setOpenToolPopup(null)}
+                        className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                        aria-label="Close Shapes Options"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {SHAPE_OPTIONS.map((opt) => {
+                        const active = activeTool === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveShape(opt.id);
+                              setActiveTool(opt.id);
+                            }}
+                            className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-semibold cursor-pointer ${
+                              active
+                                ? 'bg-cyan-600 text-white'
+                                : effectiveDarkMode
+                                ? 'bg-zinc-900 hover:bg-zinc-800'
+                                : 'bg-slate-100 hover:bg-slate-200'
+                            }`}
+                          >
+                            {opt.id === 'rect' && <Square className="w-3 h-3 shrink-0" />}
+                            {opt.id === 'arrow' && <ArrowUpRight className="w-3 h-3 shrink-0" />}
+                            {opt.id === 'line' && <Minus className="w-3 h-3 shrink-0" />}
+                            {opt.id === 'circle' && <Circle className="w-3 h-3 shrink-0" />}
+                            <span className="truncate">{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {renderColorPalette('pen')}
+                    {renderThicknessSlider({
+                      label: 'Thickness',
+                      value: penWidth,
+                      min: MIN_PEN_WIDTH,
+                      max: MAX_PEN_WIDTH,
+                      step: 0.5,
+                      previewColor: activePenSwatchHex,
+                      previewOpacity: penOpacity,
+                      previewHeightPx: Math.round(penWidth * 1.1),
+                      onChange: setPenWidth,
                     })}
+                    {renderOpacitySlider()}
+                  </div>
+                )}
+              </div>
+
+              {/* Text Note + Color/Size Popup */}
+              <div ref={textMenuRef} className={`relative ${isSideDocked ? 'w-full' : ''}`}>
+                <button
+                  type="button"
+                  onClick={() => selectAndTogglePopup('text', 'text')}
+                  className={`${isSideDocked ? 'w-full justify-between' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTool === 'text'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : effectiveDarkMode
+                      ? 'text-zinc-300 hover:text-white'
+                      : 'text-slate-700 hover:text-slate-900'
+                  }`}
+                  title="Add / Edit Text Note on Page"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Type className="w-3.5 h-3.5 shrink-0" />
+                    <span>Note</span>
+                  </span>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full border border-white/40 shrink-0"
+                    style={{ backgroundColor: activePenSwatchHex }}
+                  />
+                </button>
+
+                {openToolPopup === 'text' && (
+                  <div style={{ touchAction: 'auto' }} className={toolPopupSurfaceClass}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider opacity-75">
+                        Text Note
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setOpenToolPopup(null)}
+                        className="p-1 rounded-lg hover:bg-black/10 cursor-pointer"
+                        aria-label="Close Note Options"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {renderColorPalette('pen')}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] font-semibold">
+                        <span>Text Size</span>
+                        <span className="tabular-nums opacity-85">{textFontSize}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={MIN_TEXT_SIZE}
+                        max={MAX_TEXT_SIZE}
+                        step={1}
+                        value={textFontSize}
+                        onChange={(e) => setTextFontSize(Number(e.target.value))}
+                        style={{ touchAction: 'none' }}
+                        className="w-full accent-indigo-500 cursor-pointer"
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -1813,29 +2205,11 @@ export default function DarkPdfCanvasViewer({
               <button
                 type="button"
                 onClick={() => {
-                  setActiveTool('text');
-                  setShowShapesMenu(false);
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                  activeTool === 'text'
-                    ? 'bg-emerald-600 text-white shadow-sm'
-                    : effectiveDarkMode
-                    ? 'text-zinc-300 hover:text-white'
-                    : 'text-slate-700 hover:text-slate-900'
-                }`}
-                title="Add / Edit Text Note on Page"
-              >
-                <Type className="w-3.5 h-3.5" />
-                <span>Note</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
                   setActiveTool('eraser');
-                  setShowShapesMenu(false);
+                  setOpenToolPopup(null);
+                  setShowCustomizeMenu(false);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                className={`${isSideDocked ? 'w-full justify-start' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                   activeTool === 'eraser'
                     ? 'bg-rose-600 text-white shadow-sm'
                     : effectiveDarkMode
@@ -1844,126 +2218,20 @@ export default function DarkPdfCanvasViewer({
                 }`}
                 title="Eraser (Click or drag over annotations)"
               >
-                <Eraser className="w-3.5 h-3.5" />
+                <Eraser className="w-3.5 h-3.5 shrink-0" />
                 <span>Eraser</span>
               </button>
             </div>
 
-            {/* Color Swatches */}
-            {activeTool === 'highlighter' && (
-              <div
-                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border ${
-                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
-                }`}
-              >
-                {HIGHLIGHTER_COLORS.map((c) => {
-                  const selected = highlighterColor === c.hex;
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setHighlighterColor(c.hex)}
-                      aria-label={c.label}
-                      title={c.label}
-                      className={`w-5 h-5 rounded-full transition-transform cursor-pointer ${
-                        selected ? 'scale-110 ring-2 ring-indigo-500 ring-offset-1' : 'hover:scale-105'
-                      }`}
-                      style={{ backgroundColor: c.hex }}
-                    />
-                  );
-                })}
-              </div>
-            )}
-
-            {showBrushColors && (
-              <div
-                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-xl border ${
-                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
-                }`}
-              >
-                {PEN_COLORS.map((c) => {
-                  const selected = penColor === c.id;
-                  const swatchHex = effectiveDarkMode ? c.darkHex : c.lightHex;
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setPenColor(c.id)}
-                      aria-label={c.label}
-                      title={c.label}
-                      className={`w-5 h-5 rounded-full border transition-transform cursor-pointer ${
-                        effectiveDarkMode ? 'border-zinc-700' : 'border-slate-300'
-                      } ${
-                        selected ? 'scale-110 ring-2 ring-indigo-500 ring-offset-1' : 'hover:scale-105'
-                      }`}
-                      style={{ backgroundColor: swatchHex }}
-                    />
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Stroke Thickness & Brush Opacity */}
-            {(activeTool === 'highlighter' || showBrushColors) && (
-              <div
-                className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-xl border ${
-                  effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-50 border-slate-200'
-                }`}
-                title="Size & Opacity"
-              >
-                {(['s', 'm', 'l'] as StrokeSize[]).map((sz) => (
-                  <button
-                    key={sz}
-                    type="button"
-                    onClick={() => setStrokeSize(sz)}
-                    className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer transition-colors ${
-                      strokeSize === sz
-                        ? effectiveDarkMode
-                          ? 'bg-zinc-700 text-white'
-                          : 'bg-slate-900 text-white'
-                        : effectiveDarkMode
-                        ? 'text-zinc-400 hover:bg-zinc-800'
-                        : 'text-slate-600 hover:bg-slate-200'
-                    }`}
-                    title={sz === 's' ? 'Small' : sz === 'm' ? 'Medium' : 'Large'}
-                  >
-                    <span
-                      className="rounded-full bg-current block"
-                      style={{
-                        width: sz === 's' ? 4 : sz === 'm' ? 7 : 10,
-                        height: sz === 's' ? 4 : sz === 'm' ? 7 : 10,
-                      }}
-                    />
-                  </button>
-                ))}
-                {(activeTool === 'pen' || isShapeTool(activeTool)) && (
-                  <button
-                    type="button"
-                    onClick={() => setPenOpacity((o) => (o >= 0.99 ? 0.55 : 1))}
-                    className={`px-1.5 h-6 rounded-lg text-[10px] font-bold cursor-pointer transition-colors ${
-                      penOpacity < 0.99
-                        ? 'bg-indigo-600 text-white'
-                        : effectiveDarkMode
-                        ? 'text-zinc-300 hover:bg-zinc-800'
-                        : 'text-slate-700 hover:bg-slate-200'
-                    }`}
-                    title="Toggle Brush / Shape Opacity (100% / 55%)"
-                  >
-                    {Math.round(penOpacity * 100)}%
-                  </button>
-                )}
-              </div>
-            )}
-
             {/* Customize Reading Theme, Brightness, Contrast, Rotation & Export Popover */}
-            <div ref={customizeMenuRef} className="relative">
+            <div ref={customizeMenuRef} className={`relative ${isSideDocked ? 'w-full' : ''}`}>
               <button
                 type="button"
                 onClick={() => {
                   setShowCustomizeMenu((v) => !v);
-                  setShowShapesMenu(false);
+                  setOpenToolPopup(null);
                 }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-colors ${
+                className={`${isSideDocked ? 'w-full justify-start' : ''} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer transition-colors ${
                   showCustomizeMenu ||
                   customPrefs.theme !== 'default' ||
                   customPrefs.brightness !== 100 ||
@@ -1976,14 +2244,20 @@ export default function DarkPdfCanvasViewer({
                 }`}
                 title="Customize PDF Paper Theme, Brightness, Rotation & Export"
               >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
                 <span>Customize</span>
               </button>
 
               {showCustomizeMenu && (
                 <div
                   style={{ touchAction: 'auto' }}
-                  className={`absolute right-0 lg:left-0 lg:right-auto top-full mt-2 w-80 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-8rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-2xl z-50 space-y-3 ${
+                  className={`absolute ${
+                    isSideDocked
+                      ? dockLeft
+                        ? 'left-full ml-2.5 top-1/2 -translate-y-1/2'
+                        : 'right-full mr-2.5 top-1/2 -translate-y-1/2'
+                      : 'right-0 lg:left-0 lg:right-auto top-full mt-2'
+                  } w-80 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl border p-3.5 shadow-2xl z-50 space-y-3 ${
                     effectiveDarkMode
                       ? 'bg-zinc-950 border-zinc-800 text-zinc-100'
                       : '!bg-white !border-slate-200 !text-slate-800'
@@ -2157,13 +2431,19 @@ export default function DarkPdfCanvasViewer({
             </div>
           </div>
 
-          {/* Right: Page Jump, Zoom, Undo, Redo, Clear All, Save Offline */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          {/* Utilities Section: Page Jump, Zoom, Undo, Redo, Clear All, Save Offline */}
+          <div
+            className={
+              isSideDocked ? 'flex flex-col gap-1.5 w-full' : 'flex flex-wrap items-center gap-1.5'
+            }
+          >
 
             {/* Page Navigator */}
             {pages.length > 0 && (
               <div
-                className={`inline-flex items-center rounded-xl p-0.5 border ${
+                className={`${
+                  isSideDocked ? 'w-full justify-between' : ''
+                } inline-flex items-center rounded-xl p-0.5 border ${
                   effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-100 border-slate-200'
                 }`}
               >
@@ -2212,7 +2492,9 @@ export default function DarkPdfCanvasViewer({
             )}
 
             <div
-              className={`inline-flex items-center rounded-xl p-0.5 border ${
+              className={`${
+                isSideDocked ? 'w-full justify-between' : ''
+              } inline-flex items-center rounded-xl p-0.5 border ${
                 effectiveDarkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-slate-100 border-slate-200'
               }`}
             >
@@ -2244,36 +2526,38 @@ export default function DarkPdfCanvasViewer({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={strokes.length === 0}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
-                effectiveDarkMode
-                  ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-              title="Undo Last Annotation (Ctrl+Z)"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
+            <div className={isSideDocked ? 'grid grid-cols-2 gap-1.5 w-full' : 'contents'}>
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={strokes.length === 0}
+                className={`${isSideDocked ? 'justify-center' : ''} inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+                  effectiveDarkMode
+                    ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+                title="Undo Last Annotation (Ctrl+Z)"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </button>
 
-            <button
-              type="button"
-              onClick={handleRedo}
-              disabled={redoStack.length === 0}
-              className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
-                effectiveDarkMode
-                  ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
-                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-              title="Redo Annotation (Ctrl+Y)"
-            >
-              <Redo2 className="w-3.5 h-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={redoStack.length === 0}
+                className={`${isSideDocked ? 'justify-center' : ''} inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+                  effectiveDarkMode
+                    ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+                title="Redo Annotation (Ctrl+Y)"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
 
             {confirmClearAll ? (
-              <div className="inline-flex items-center gap-1">
+              <div className={`${isSideDocked ? 'grid grid-cols-2 w-full' : 'inline-flex'} items-center gap-1`}>
                 <button
                   type="button"
                   onClick={() => {
@@ -2286,9 +2570,9 @@ export default function DarkPdfCanvasViewer({
                     setRedoStack([]);
                     void persistWorkspaceNow(docId, [], customPrefsRef.current);
                   }}
-                  className="px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                  className="px-2 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
                 >
-                  Clear All
+                  Clear
                 </button>
                 <button
                   type="button"
@@ -2307,7 +2591,7 @@ export default function DarkPdfCanvasViewer({
                   if (strokes.length > 0) setConfirmClearAll(true);
                 }}
                 disabled={strokes.length === 0}
-                className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+                className={`${isSideDocked ? 'w-full justify-center gap-1.5' : 'gap-1'} inline-flex items-center px-2 py-1.5 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
                   effectiveDarkMode
                     ? 'bg-zinc-900 border-zinc-800 text-rose-400 hover:bg-zinc-800'
                     : 'bg-white border-slate-200 text-rose-600 hover:bg-rose-50'
@@ -2315,6 +2599,7 @@ export default function DarkPdfCanvasViewer({
                 title="Clear All Annotations on This File"
               >
                 <Trash2 className="w-3.5 h-3.5" />
+                {isSideDocked && <span>Clear All</span>}
               </button>
             )}
 
@@ -2325,7 +2610,7 @@ export default function DarkPdfCanvasViewer({
                 void persistWorkspaceNow(docId, strokesRef.current, customPrefsRef.current);
               }}
               disabled={!docId || saveState === 'saving'}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
+              className={`${isSideDocked ? 'w-full justify-center' : ''} inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                 saveState === 'saved'
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
                   : saveState === 'error'
@@ -2351,31 +2636,15 @@ export default function DarkPdfCanvasViewer({
                   : 'Save Offline'}
               </span>
             </button>
-
-            {isReaderFullscreen && onExitReaderFullscreen && (
-              <button
-                type="button"
-                onClick={onExitReaderFullscreen}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                  effectiveDarkMode
-                    ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
-                    : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
-                }`}
-                title="Exit Full Screen"
-              >
-                <Minimize2 className="w-3.5 h-3.5" />
-                <span>Exit Full Screen</span>
-              </button>
-            )}
           </div>
         </div>
       )}
 
       <div
         ref={containerRef}
-        className={`relative z-0 flex-1 w-full h-full overflow-y-auto overflow-x-auto px-2 sm:px-6 py-4 flex flex-col items-start gap-4 [-webkit-overflow-scrolling:touch] [overscroll-behavior:contain] ${
-          visualTheme.bgClass
-        } ${enableTextSelection ? 'select-text' : 'select-none'}`}
+        className={`relative z-0 flex-1 min-w-0 w-full h-full overflow-y-auto overflow-x-auto px-2 sm:px-6 py-4 flex flex-col items-start gap-4 [-webkit-overflow-scrolling:touch] [overscroll-behavior:contain] ${
+          dockLeft ? 'order-2' : dockRight ? 'order-1' : ''
+        } ${visualTheme.bgClass} ${enableTextSelection ? 'select-text' : 'select-none'}`}
       >
         {isLoading && (
           <div
