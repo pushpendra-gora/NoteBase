@@ -615,6 +615,7 @@ export default function DarkPdfCanvasViewer({
   const [activeShape, setActiveShape] = useState<ShapeKind>('rect');
   const [openToolPopup, setOpenToolPopup] = useState<ToolPopupKind | null>(null);
   const [dockSide, setDockSide] = useState<'left' | 'right'>('right');
+  const [dockCollapsed, setDockCollapsed] = useState(false);
   const [showCustomizeMenu, setShowCustomizeMenu] = useState(false);
   const [highlighterColor, setHighlighterColor] = useState<string>(HIGHLIGHTER_COLORS[0].hex);
   const [penColor, setPenColor] = useState<string>('#ef4444');
@@ -839,6 +840,18 @@ export default function DarkPdfCanvasViewer({
       } catch {}
       return next;
     });
+  }, []);
+
+  useEffect(() => {
+    if (!isReaderFullscreen) {
+      setDockCollapsed(false);
+    }
+  }, [isReaderFullscreen]);
+
+  const toggleDockCollapsed = useCallback(() => {
+    setOpenToolPopup(null);
+    setShowCustomizeMenu(false);
+    setDockCollapsed((prev) => !prev);
   }, []);
 
   // Close Tool Options / Customize dropdown when clicking anywhere outside or pressing Escape
@@ -1846,11 +1859,110 @@ export default function DarkPdfCanvasViewer({
 
   return (
     <div
-      className={`flex-1 w-full h-full flex ${isSideDocked ? 'flex-row' : 'flex-col'} overflow-hidden ${
+      className={`relative flex-1 w-full h-full flex ${isSideDocked ? 'flex-row' : 'flex-col'} overflow-hidden ${
         visualTheme.bgClass
       }`}
     >
-      {enableAnnotations && (
+      {enableAnnotations && isSideDocked && dockCollapsed && (
+        <div
+          style={{ touchAction: 'none' }}
+          className={`absolute top-3 z-40 select-none flex flex-col items-center gap-1 p-1.5 rounded-2xl border shadow-2xl backdrop-blur-md ${
+            dockLeft ? 'left-3' : 'right-3'
+          } ${
+            effectiveDarkMode
+              ? 'bg-zinc-950/90 border-zinc-800 text-zinc-100'
+              : 'bg-white/95 border-slate-200 text-slate-800'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={toggleDockCollapsed}
+            className="w-8 h-8 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center shadow-sm transition-colors cursor-pointer"
+            title="Expand PDF Tools"
+            aria-label="Expand PDF Tools"
+          >
+            {dockRight ? (
+              <ChevronLeft className="w-4 h-4" />
+            ) : (
+              <ChevronRight className="w-4 h-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleDockCollapsed}
+            className={`relative w-8 h-8 rounded-xl flex items-center justify-center border transition-colors cursor-pointer ${
+              effectiveDarkMode
+                ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+            }`}
+            title="Active Tool (Click to open tools)"
+            aria-label="Active Tool"
+          >
+            {activeTool === 'highlighter' ? (
+              <Highlighter className="w-3.5 h-3.5" />
+            ) : activeTool === 'pen' ? (
+              <PenTool className="w-3.5 h-3.5" />
+            ) : isShapeTool(activeTool) ? (
+              <Square className="w-3.5 h-3.5" />
+            ) : activeTool === 'text' ? (
+              <Type className="w-3.5 h-3.5" />
+            ) : activeTool === 'eraser' ? (
+              <Eraser className="w-3.5 h-3.5" />
+            ) : (
+              <MousePointer2 className="w-3.5 h-3.5" />
+            )}
+            {(activeTool === 'highlighter' ||
+              activeTool === 'pen' ||
+              isShapeTool(activeTool) ||
+              activeTool === 'text') && (
+              <span
+                className="absolute bottom-1 right-1 w-2 h-2 rounded-full border border-white/60"
+                style={{
+                  backgroundColor:
+                    activeTool === 'highlighter' ? highlighterColor : activePenSwatchHex,
+                }}
+              />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleDockSide}
+            className={`w-8 h-8 rounded-xl flex items-center justify-center border transition-colors cursor-pointer ${
+              effectiveDarkMode
+                ? 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+            }`}
+            title={dockRight ? 'Move tools to Left side' : 'Move tools to Right side'}
+            aria-label={dockRight ? 'Move tools to Left side' : 'Move tools to Right side'}
+          >
+            {dockRight ? (
+              <PanelLeft className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRight className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {onExitReaderFullscreen && (
+            <button
+              type="button"
+              onClick={onExitReaderFullscreen}
+              className={`w-8 h-8 rounded-xl flex items-center justify-center border transition-colors cursor-pointer ${
+                effectiveDarkMode
+                  ? 'bg-zinc-900 border-zinc-700 text-zinc-100 hover:bg-zinc-800'
+                  : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+              }`}
+              title="Exit Full Screen"
+              aria-label="Exit Full Screen"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {enableAnnotations && !(isSideDocked && dockCollapsed) && (
         <div
           style={{ touchAction: 'pan-x pan-y' }}
           className={`relative shrink-0 select-none z-40 ${
@@ -1888,23 +2000,55 @@ export default function DarkPdfCanvasViewer({
                     <span>Exit Full Screen</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={toggleDockSide}
-                  className={`w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-semibold border transition-colors cursor-pointer ${
-                    effectiveDarkMode
-                      ? 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-white'
-                      : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
-                  }`}
-                  title={dockRight ? 'Move tools to Left side' : 'Move tools to Right side'}
-                >
-                  {dockRight ? (
-                    <PanelLeft className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <PanelRight className="w-3.5 h-3.5 shrink-0" />
+                <div className="flex items-center gap-1 w-full">
+                  {dockLeft && (
+                    <button
+                      type="button"
+                      onClick={toggleDockCollapsed}
+                      className={`px-2 py-1 rounded-xl border transition-colors cursor-pointer ${
+                        effectiveDarkMode
+                          ? 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                          : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+                      }`}
+                      title="Minimize Tools to Left Edge"
+                      aria-label="Minimize Tools to Left Edge"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
                   )}
-                  <span>{dockRight ? 'Move Left' : 'Move Right'}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={toggleDockSide}
+                    className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-xl text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      effectiveDarkMode
+                        ? 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                        : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+                    }`}
+                    title={dockRight ? 'Move tools to Left side' : 'Move tools to Right side'}
+                  >
+                    {dockRight ? (
+                      <PanelLeft className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <PanelRight className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{dockRight ? 'Move Left' : 'Move Right'}</span>
+                  </button>
+                  {dockRight && (
+                    <button
+                      type="button"
+                      onClick={toggleDockCollapsed}
+                      className={`px-2 py-1 rounded-xl border transition-colors cursor-pointer ${
+                        effectiveDarkMode
+                          ? 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                          : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+                      }`}
+                      title="Minimize Tools to Right Edge"
+                      aria-label="Minimize Tools to Right Edge"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
