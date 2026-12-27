@@ -45,7 +45,6 @@ export function normalizeSafeEmbedUrl(rawUrl?: string | null): string | null {
 export const TRUSTED_DOCUMENT_EMBED_HOSTS = new Set<string>([
   'drive.google.com',
   'docs.google.com',
-  'view.officeapps.live.com',
 ]);
 
 export const TRUSTED_LECTURE_EMBED_HOSTS = new Set<string>([

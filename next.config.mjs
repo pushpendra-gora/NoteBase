@@ -22,7 +22,7 @@ const CSP_HEADER = [
   "img-src 'self' data: blob: https:",
   "font-src 'self' data: https:",
   `connect-src 'self' blob: http://127.0.0.1:* ${configuredSupabaseOrigin} https://www.googleapis.com https://drive.google.com https://docs.google.com https://drive.usercontent.google.com https://lh3.googleusercontent.com https://*.googleusercontent.com`,
-  "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://view.officeapps.live.com https://*.officeapps.live.com https://youtube.com https://www.youtube.com https://www.youtube-nocookie.com",
+  "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://youtube.com https://www.youtube.com https://www.youtube-nocookie.com",
 ].join('; ');
 
 /** @type {import('next').NextConfig} */
