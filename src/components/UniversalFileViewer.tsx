@@ -1,11 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ChevronLeft,
-  ChevronRight,
-  MessageSquareText,
-} from 'lucide-react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { buildEffectiveFilter } from '@/lib/annotationHelpers';
 import { useAnnotationWorkspace } from '@/hooks/useAnnotationWorkspace';
 import { AnnotationDockToolbar, FloatingTextNoteEditor } from './AnnotationDockToolbar';
@@ -108,7 +104,6 @@ export default function UniversalFileViewer({
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState('1');
   const [zoomPercent, setZoomPercent] = useState(100);
-  const [showSpeakerNotes, setShowSpeakerNotes] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [imgNaturalSize, setImgNaturalSize] = useState<{ w: number; h: number } | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
@@ -124,7 +119,6 @@ export default function UniversalFileViewer({
     setCurrentPage(1);
     setPageInput('1');
     setZoomPercent(100);
-    setShowSpeakerNotes(false);
     setImgNaturalSize(null);
   }, [docId, isPptxPresentation]);
 
@@ -259,6 +253,18 @@ export default function UniversalFileViewer({
           ctx.fillStyle = slide.backgroundHex || '#ffffff';
           ctx.fillRect(0, 0, slideW, slideH);
 
+          if (slide.backgroundImageUrl) {
+            try {
+              const bgImg = new window.Image();
+              bgImg.src = slide.backgroundImageUrl;
+              await new Promise<void>((res) => {
+                bgImg.onload = () => res();
+                bgImg.onerror = () => res();
+              });
+              if (bgImg.naturalWidth > 0) ctx.drawImage(bgImg, 0, 0, slideW, slideH);
+            } catch {}
+          }
+
           for (const el of slide.elements) {
             const x = (el.xPct / 100) * slideW;
             const y = (el.yPct / 100) * slideH;
@@ -267,12 +273,29 @@ export default function UniversalFileViewer({
             if (el.kind === 'shape') {
               if (el.fillHex) {
                 ctx.fillStyle = el.fillHex;
-                ctx.fillRect(x, y, w, h);
+                if (el.shapeGeom === 'ellipse') {
+                  ctx.beginPath();
+                  ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+                  ctx.fill();
+                } else {
+                  ctx.fillRect(x, y, w, h);
+                }
               }
               if (el.strokeHex) {
                 ctx.strokeStyle = el.strokeHex;
-                ctx.lineWidth = 2;
-                ctx.strokeRect(x, y, w, h);
+                ctx.lineWidth = Math.max(1.5, (el.strokeWidthPt || 1.5) * ptScale);
+                if (el.shapeGeom === 'ellipse') {
+                  ctx.beginPath();
+                  ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+                  ctx.stroke();
+                } else if (el.shapeGeom === 'line') {
+                  ctx.beginPath();
+                  ctx.moveTo(x, el.flipV ? y + h : y);
+                  ctx.lineTo(x + w, el.flipV ? y : y + h);
+                  ctx.stroke();
+                } else {
+                  ctx.strokeRect(x, y, w, h);
+                }
               }
               let curY = y + 10;
               for (const p of el.paragraphs) {
@@ -308,6 +331,26 @@ export default function UniversalFileViewer({
                 });
                 if (img.naturalWidth > 0) ctx.drawImage(img, x, y, w, h);
               } catch {}
+            } else if (el.kind === 'table' && el.rows.length > 0) {
+              const rowH = h / el.rows.length;
+              el.rows.forEach((row, rIdx) => {
+                const colCount = Math.max(1, row.length);
+                let curX = x;
+                row.forEach((cell, cIdx) => {
+                  const cellW = el.colWidthsPct?.[cIdx] ? (el.colWidthsPct[cIdx] / 100) * w : w / colCount;
+                  ctx.fillStyle = cell.fillHex || (rIdx === 0 ? '#f1f5f9' : '#ffffff');
+                  ctx.fillRect(curX, y + rIdx * rowH, cellW, rowH);
+                  ctx.strokeStyle = '#cbd5e1';
+                  ctx.lineWidth = 1;
+                  ctx.strokeRect(curX, y + rIdx * rowH, cellW, rowH);
+                  ctx.fillStyle = cell.textColorHex || '#0f172a';
+                  ctx.font = `${cell.bold ? '700' : '500'} ${Math.max(11, Math.round(12 * ptScale))}px sans-serif`;
+                  if (cell.text) {
+                    ctx.fillText(cell.text.slice(0, 60), curX + 6, y + rIdx * rowH + rowH * 0.62);
+                  }
+                  curX += cellW;
+                });
+              });
             }
           }
 
@@ -391,8 +434,8 @@ export default function UniversalFileViewer({
   const currentSlide: PptxSlideData | null =
     isPptxPresentation && pptxData ? pptxData.slides[currentPage - 1] || pptxData.slides[0] : null;
 
-  const padH = isReaderFullscreen ? 24 : 36;
-  const padV = isPptxPresentation ? (isReaderFullscreen ? 68 : 78) : 28;
+  const padH = isReaderFullscreen ? 16 : 24;
+  const padV = isPptxPresentation ? (enableAnnotations ? (isReaderFullscreen ? 18 : 22) : 62) : 28;
   const availW = Math.max(240, stageSize.width - padH);
   const availH = Math.max(180, stageSize.height - padV);
   const deckAspect = pptxData?.aspectRatio || 16 / 9;
@@ -508,7 +551,7 @@ export default function UniversalFileViewer({
         } ${visualTheme.bgClass}`}
       >
         {isPptxPresentation && currentSlide ? (
-          <div className="flex-1 w-full min-h-full flex flex-col items-center justify-center p-3 sm:p-4 gap-3">
+          <div className="flex-1 w-full min-h-full flex flex-col items-center justify-center p-2 sm:p-3 gap-2">
             {/* Single Slide Frame scaled to fit full screen */}
             <div
               style={{ width: slideW, height: slideH }}
@@ -517,7 +560,18 @@ export default function UniversalFileViewer({
               <div
                 style={{
                   backgroundColor: currentSlide.backgroundHex || '#ffffff',
-                  ...filterAndRotateStyle,
+                  backgroundImage: currentSlide.backgroundImageUrl
+                    ? `url("${currentSlide.backgroundImageUrl}")`
+                    : currentSlide.backgroundGradientCss,
+                  backgroundSize: 'cover',
+                  backgroundPosition: 'center',
+                  ...(currentSlide.isDarkBackground && customPrefs.theme === 'default' && darkMode
+                    ? {
+                        ...(customPrefs.rotation !== 0
+                          ? { transform: `rotate(${customPrefs.rotation}deg)` }
+                          : {}),
+                      }
+                    : filterAndRotateStyle),
                 }}
                 className="w-full h-full relative overflow-hidden"
               >
@@ -536,7 +590,9 @@ export default function UniversalFileViewer({
                           top: `${el.yPct}%`,
                           width: `${el.wPct}%`,
                           height: `${el.hPct}%`,
-                          objectFit: 'contain',
+                          objectFit: el.stretchFill ? 'fill' : 'contain',
+                          transform: el.rotationDeg ? `rotate(${el.rotationDeg}deg)` : undefined,
+                          transformOrigin: 'center center',
                         }}
                       />
                     );
@@ -555,13 +611,30 @@ export default function UniversalFileViewer({
                         }}
                         className="overflow-auto border border-slate-300 bg-white/95 text-slate-900 rounded"
                       >
-                        <table className="w-full border-collapse">
+                        <table className="w-full h-full border-collapse table-fixed">
+                          {el.colWidthsPct && el.colWidthsPct.length > 0 && (
+                            <colgroup>
+                              {el.colWidthsPct.map((cw, ci) => (
+                                <col key={ci} style={{ width: `${cw}%` }} />
+                              ))}
+                            </colgroup>
+                          )}
                           <tbody>
                             {el.rows.map((row, ri) => (
-                              <tr key={ri} className={ri === 0 ? 'bg-slate-100 font-bold' : ''}>
+                              <tr key={ri}>
                                 {row.map((cell, ci) => (
-                                  <td key={ci} className="border border-slate-300 px-1.5 py-1">
-                                    {cell}
+                                  <td
+                                    key={ci}
+                                    style={{
+                                      backgroundColor:
+                                        cell.fillHex || (el.firstRowBold && ri === 0 ? '#f1f5f9' : undefined),
+                                      color: cell.textColorHex || '#0f172a',
+                                      fontWeight: cell.bold ? 700 : 500,
+                                      textAlign: cell.align || 'left',
+                                    }}
+                                    className="border border-slate-300 px-1.5 py-1 align-middle break-words"
+                                  >
+                                    {cell.text}
                                   </td>
                                 ))}
                               </tr>
@@ -571,6 +644,67 @@ export default function UniversalFileViewer({
                       </div>
                     );
                   }
+                  if (el.shapeGeom === 'line') {
+                    const x1 = el.flipH ? '100%' : '0%';
+                    const y1 = el.flipV ? '100%' : '0%';
+                    const x2 = el.flipH ? '0%' : '100%';
+                    const y2 = el.flipV ? '0%' : '100%';
+                    const lineColor = el.strokeHex || '#334155';
+                    const markerId = `ppt_arr_${idx}_${currentSlide.slideNumber}`;
+                    return (
+                      <svg
+                        key={idx}
+                        style={{
+                          position: 'absolute',
+                          left: `${el.xPct}%`,
+                          top: `${el.yPct}%`,
+                          width: `${Math.max(0.5, el.wPct)}%`,
+                          height: `${Math.max(0.5, el.hPct)}%`,
+                          overflow: 'visible',
+                          transform: el.rotationDeg ? `rotate(${el.rotationDeg}deg)` : undefined,
+                          transformOrigin: 'center center',
+                        }}
+                      >
+                        {(el.arrowStart || el.arrowEnd) && (
+                          <defs>
+                            <marker
+                              id={markerId}
+                              viewBox="0 0 10 10"
+                              refX="8"
+                              refY="5"
+                              markerWidth="6"
+                              markerHeight="6"
+                              orient="auto-start-reverse"
+                            >
+                              <path d="M 0 1 L 10 5 L 0 9 z" fill={lineColor} />
+                            </marker>
+                          </defs>
+                        )}
+                        <line
+                          x1={x1}
+                          y1={y1}
+                          x2={x2}
+                          y2={y2}
+                          stroke={lineColor}
+                          strokeWidth={Math.max(1.5, (el.strokeWidthPt || 1.5) * ptScale)}
+                          markerStart={el.arrowStart ? `url(#${markerId})` : undefined}
+                          markerEnd={el.arrowEnd ? `url(#${markerId})` : undefined}
+                        />
+                      </svg>
+                    );
+                  }
+                  const borderRadius =
+                    el.shapeGeom === 'ellipse'
+                      ? '9999px'
+                      : el.shapeGeom === 'roundRect'
+                      ? `${Math.max(4, Math.round(10 * ptScale))}px`
+                      : undefined;
+                  const vAlignClass =
+                    el.verticalAlign === 'middle'
+                      ? 'justify-center'
+                      : el.verticalAlign === 'bottom'
+                      ? 'justify-end'
+                      : 'justify-start';
                   return (
                     <div
                       key={idx}
@@ -581,10 +715,16 @@ export default function UniversalFileViewer({
                         width: `${el.wPct}%`,
                         height: `${el.hPct}%`,
                         backgroundColor: el.fillHex || 'transparent',
-                        border: el.strokeHex ? `1.5px solid ${el.strokeHex}` : undefined,
-                        padding: `${Math.max(2, Math.round(4 * ptScale))}px ${Math.max(4, Math.round(6 * ptScale))}px`,
+                        backgroundImage: el.fillGradientCss,
+                        border: el.strokeHex
+                          ? `${Math.max(1, Math.round((el.strokeWidthPt || 1.2) * ptScale))}px solid ${el.strokeHex}`
+                          : undefined,
+                        borderRadius,
+                        transform: el.rotationDeg ? `rotate(${el.rotationDeg}deg)` : undefined,
+                        transformOrigin: 'center center',
+                        padding: `${Math.max(2, Math.round(4 * ptScale))}px ${Math.max(4, Math.round(7 * ptScale))}px`,
                       }}
-                      className="overflow-hidden leading-snug text-slate-900"
+                      className={`flex flex-col ${vAlignClass} overflow-visible leading-snug text-slate-900`}
                     >
                       {el.paragraphs.map((p, pi) => (
                         <div
@@ -594,7 +734,7 @@ export default function UniversalFileViewer({
                             paddingLeft: p.level > 0 ? `${Math.round(p.level * 14 * ptScale)}px` : undefined,
                             marginBottom: `${Math.max(2, Math.round(4 * ptScale))}px`,
                           }}
-                          className="break-words"
+                          className="break-words whitespace-pre-wrap"
                         >
                           {p.bullet && (
                             <span
@@ -609,7 +749,7 @@ export default function UniversalFileViewer({
                           )}
                           {p.runs.map((r, ri) => {
                             if (r.text === '\n') return <br key={ri} />;
-                            const fs = Math.max(10, Math.round((r.fontSizePt || 16) * ptScale));
+                            const fs = Math.max(9, Math.round((r.fontSizePt || 16) * ptScale));
                             return (
                               <span
                                 key={ri}
@@ -617,6 +757,7 @@ export default function UniversalFileViewer({
                                   fontSize: `${fs}px`,
                                   fontWeight: r.bold ? 700 : 500,
                                   fontStyle: r.italic ? 'italic' : undefined,
+                                  textDecoration: r.underline ? 'underline' : undefined,
                                   color: r.colorHex || '#0f172a',
                                 }}
                               >
@@ -674,73 +815,35 @@ export default function UniversalFileViewer({
               )}
             </div>
 
-            {/* Presentation Slide Navigation Controls (Next / Prev) */}
-            <div
-              className={`shrink-0 inline-flex items-center gap-2 rounded-2xl px-3 py-1.5 border shadow-lg select-none ${
-                effectiveDarkMode
-                  ? 'bg-zinc-950/95 border-zinc-800 text-zinc-100'
-                  : 'bg-white/95 border-slate-200 text-slate-800'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => jumpToPage(currentPage - 1)}
-                disabled={currentPage <= 1}
-                className={`inline-flex items-center gap-1 px-3 py-1 rounded-xl text-xs font-semibold border disabled:opacity-40 cursor-pointer ${
+            {!enableAnnotations && totalPages > 1 && (
+              <div
+                className={`shrink-0 inline-flex items-center gap-2 rounded-2xl px-2.5 py-1 border shadow-lg select-none ${
                   effectiveDarkMode
-                    ? 'bg-zinc-900 border-zinc-700 hover:bg-zinc-800'
-                    : 'bg-slate-100 border-slate-200 hover:bg-slate-200'
+                    ? 'bg-zinc-950/95 border-zinc-800 text-zinc-100'
+                    : 'bg-white/95 border-slate-200 text-slate-800'
                 }`}
-                title="Previous Slide (Left Arrow)"
               >
-                <ChevronLeft className="w-4 h-4" />
-                <span>Previous</span>
-              </button>
-
-              <span className="px-2 text-xs font-bold tabular-nums">
-                Slide {currentPage} / {totalPages}
-              </span>
-
-              <button
-                type="button"
-                onClick={() => jumpToPage(currentPage + 1)}
-                disabled={currentPage >= totalPages}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-40 cursor-pointer"
-                title="Next Slide (Right Arrow)"
-              >
-                <span>Next</span>
-                <ChevronRight className="w-4 h-4" />
-              </button>
-
-              {currentSlide.notesText && (
                 <button
                   type="button"
-                  onClick={() => setShowSpeakerNotes((v) => !v)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-semibold border cursor-pointer ${
-                    showSpeakerNotes
-                      ? 'bg-amber-500 border-amber-500 text-slate-950'
-                      : effectiveDarkMode
-                      ? 'bg-zinc-900 border-zinc-800 text-zinc-300'
-                      : 'bg-slate-100 border-slate-200 text-slate-700'
-                  }`}
-                  title="Toggle Presenter Notes"
+                  onClick={() => jumpToPage(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  className="p-1.5 rounded-xl disabled:opacity-40 cursor-pointer"
+                  aria-label="Previous Slide"
                 >
-                  <MessageSquareText className="w-3.5 h-3.5" />
-                  <span>Notes</span>
+                  <ChevronLeft className="w-4 h-4" />
                 </button>
-              )}
-            </div>
-
-            {showSpeakerNotes && currentSlide.notesText && (
-              <div
-                className={`max-w-3xl w-full rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
-                  effectiveDarkMode
-                    ? 'bg-zinc-900 border-zinc-800 text-zinc-200'
-                    : 'bg-amber-50 border-amber-200 text-slate-800'
-                }`}
-              >
-                <span className="font-bold mr-1.5">Speaker Notes:</span>
-                {currentSlide.notesText}
+                <span className="px-1.5 text-xs font-bold tabular-nums">
+                  {currentPage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => jumpToPage(currentPage + 1)}
+                  disabled={currentPage >= totalPages}
+                  className="p-1.5 rounded-xl bg-indigo-600 text-white disabled:opacity-40 cursor-pointer"
+                  aria-label="Next Slide"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
               </div>
             )}
           </div>

@@ -504,6 +504,38 @@ export function AnnotationDockToolbar({
             <Minimize2 className="w-3.5 h-3.5" />
           </button>
         )}
+
+        {totalPages > 1 && (
+          <div className="flex flex-col items-center gap-1 pt-1 border-t border-current/15 w-full">
+            <button
+              type="button"
+              onClick={() => onJumpToPage(currentPage - 1)}
+              disabled={currentPage <= 1}
+              className={`w-8 h-7 rounded-lg flex items-center justify-center border disabled:opacity-35 cursor-pointer ${
+                effectiveDarkMode
+                  ? 'bg-zinc-900 border-zinc-800 text-zinc-200 hover:bg-zinc-800'
+                  : 'bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200'
+              }`}
+              title={`Previous ${pageLabelNoun}`}
+              aria-label={`Previous ${pageLabelNoun}`}
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="text-[9px] font-bold tabular-nums opacity-75">
+              {currentPage}/{totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => onJumpToPage(currentPage + 1)}
+              disabled={currentPage >= totalPages}
+              className="w-8 h-7 rounded-lg flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-35 cursor-pointer"
+              title={`Next ${pageLabelNoun}`}
+              aria-label={`Next ${pageLabelNoun}`}
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     );
   }
