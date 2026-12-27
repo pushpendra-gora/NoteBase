@@ -59,7 +59,6 @@ import {
 } from '../lib/offlineCache';
 import { copyToClipboard } from '../lib/clipboard';
 import { useNoteBaseTheme } from '../lib/theme';
-import { parsePptxBlob, type PptxPresentationData } from '../lib/pptxParser';
 import DarkPdfCanvasViewer from './DarkPdfCanvasViewer';
 import UniversalFileViewer from './UniversalFileViewer';
 
@@ -266,7 +265,6 @@ export default function PdfPreviewModal({
   const [excelSheets, setExcelSheets] = useState<Array<{ name: string; rows: string[][]; truncated?: boolean }> | null>(null);
   const [activeExcelSheetIdx, setActiveExcelSheetIdx] = useState(0);
   const [wordDocData, setWordDocData] = useState<{ html: string; plainText: string; wordCount: number } | null>(null);
-  const [pptxData, setPptxData] = useState<PptxPresentationData | null>(null);
   const [hasOfflineWordCopy, setHasOfflineWordCopy] = useState(false);
   const [textCopied, setTextCopied] = useState(false);
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
@@ -316,19 +314,12 @@ export default function PdfPreviewModal({
   const geminiCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    return () => {
-      pptxData?.dispose();
-    };
-  }, [pptxData]);
-
-  useEffect(() => {
     setImageFallbackStep(0);
     setHtmlContent(null);
     setTextContent(null);
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
     setWordDocData(null);
-    setPptxData(null);
     setHasOfflineWordCopy(false);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
@@ -657,7 +648,6 @@ export default function PdfPreviewModal({
       setExcelSheets(null);
       setActiveExcelSheetIdx(0);
       setWordDocData(null);
-      setPptxData(null);
       setTextCopied(false);
       setIsHtmlOfflineCached(false);
       setPreviewError(null);
@@ -693,7 +683,6 @@ export default function PdfPreviewModal({
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
     setWordDocData(null);
-    setPptxData(null);
     setHasOfflineWordCopy(false);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
@@ -1380,15 +1369,6 @@ export default function PdfPreviewModal({
               return true;
             }
           }
-          if (fileCategory === 'pptx') {
-            const parsedDeck = await parsePptxBlob(sourceBlob);
-            if (parsedDeck && !cancelled) {
-              setPptxData(parsedDeck);
-              setPreviewError(null);
-              setIsIframeLoading(false);
-              return true;
-            }
-          }
           return false;
         };
 
@@ -1799,8 +1779,7 @@ export default function PdfPreviewModal({
       htmlContent !== null ||
       textContent !== null ||
       (excelSheets && excelSheets.length > 0) ||
-      wordDocData !== null ||
-      (pptxData && pptxData.slides.length > 0)
+      wordDocData !== null
   );
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
   const isLabManual = doc.type === 'Lab Manual';
@@ -2010,15 +1989,12 @@ export default function PdfPreviewModal({
     Boolean(offlineBlobUrl) &&
     fileCategory === 'pdf' &&
     !darkPdfCanvasFallback;
-  const showPptxDeck = Boolean(
-    fileCategory === 'pptx' && pptxData && pptxData.slides.length > 0
-  );
   const usesUniversalDockedViewer = Boolean(
     hasPdfSource &&
       !isLecturePreview &&
       !previewError &&
       !useInteractiveDesktopPdfCanvas &&
-      (isDesktopApp || showPptxDeck)
+      isDesktopApp
   );
   const universalViewerCategory: 'pptx' | 'image' | 'word' | 'excel' | 'text' | 'html' | 'other' =
     fileCategory === 'pptx' ||
@@ -2036,7 +2012,7 @@ export default function PdfPreviewModal({
       ? ''
       : universalViewerCategory === 'image' && !usingDriveIframeFallbackForImage
       ? docImageDarkFilter || ''
-      : universalViewerCategory === 'html' || showPptxDeck
+      : universalViewerCategory === 'html'
       ? docHtmlDarkFilter || ''
       : docEmbedDarkFilter || '';
 
@@ -2844,7 +2820,9 @@ export default function PdfPreviewModal({
                           }}
                           style={!usesUniversalDockedViewer && docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
                           className={`h-full border-0 bg-white ${
-                            docDarkActive && !isLecturePreview && fileCategory === 'pdf'
+                            usesUniversalDockedViewer
+                              ? 'w-full flex-1'
+                              : docDarkActive && !isLecturePreview && fileCategory === 'pdf'
                               ? 'w-full max-w-[800px]'
                               : docDarkActive && !isLecturePreview && (fileCategory === 'pptx' || fileCategory === 'excel')
                               ? 'w-full max-w-[1060px]'
@@ -2885,7 +2863,6 @@ export default function PdfPreviewModal({
                       onRequestDarkMode={(nextDark) => setDocDarkOverride(nextDark)}
                       isReaderFullscreen={isReaderFullscreen}
                       onExitReaderFullscreen={exitReaderFullscreen}
-                      pptxData={showPptxDeck ? pptxData : null}
                       imageSrc={
                         fileCategory === 'image' && !usingDriveIframeFallbackForImage
                           ? currentImageSrc
@@ -2895,7 +2872,7 @@ export default function PdfPreviewModal({
                       onImageLoad={handlePreviewImageLoad}
                       onImageError={handlePreviewImageError}
                     >
-                      {showPptxDeck || (fileCategory === 'image' && !usingDriveIframeFallbackForImage && currentImageSrc)
+                      {fileCategory === 'image' && !usingDriveIframeFallbackForImage && currentImageSrc
                         ? null
                         : renderStandardDocumentBody()}
                     </UniversalFileViewer>
