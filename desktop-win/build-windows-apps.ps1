@@ -49,7 +49,6 @@ foreach ($p in $portals) {
     "/win32icon:$iconPath" `
     "/win32manifest:$manifestPath" `
     "/r:System.Core.dll" `
-    "/r:Microsoft.CSharp.dll" `
     "/r:System.Drawing.dll" `
     "/r:System.Management.dll" `
     "/r:System.Windows.Forms.dll" `

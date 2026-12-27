@@ -6,6 +6,7 @@ using System.IO;
 using System.Management;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -13,6 +14,27 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+
+#if PORTAL_COORDINATOR
+[assembly: AssemblyTitle("NoteBase Coordinator")]
+[assembly: AssemblyDescription("NoteBase Coordinator Desktop Portal")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+#elif PORTAL_ADMIN
+[assembly: AssemblyTitle("NoteBase Admin")]
+[assembly: AssemblyDescription("NoteBase Administrator Desktop Portal")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+#else
+[assembly: AssemblyTitle("NoteBase")]
+[assembly: AssemblyDescription("NoteBase Student Study Notes & PDF Reader")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+#endif
+[assembly: AssemblyCompany("NoteBase")]
+[assembly: AssemblyProduct("NoteBase Desktop")]
+[assembly: AssemblyCopyright("Copyright (c) NoteBase")]
+[assembly: ComVisible(false)]
 
 namespace NoteBaseDesktop
 {

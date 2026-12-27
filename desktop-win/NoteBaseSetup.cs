@@ -11,6 +11,27 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+#if PORTAL_COORDINATOR
+[assembly: AssemblyTitle("NoteBase Coordinator Setup")]
+[assembly: AssemblyDescription("Installer for NoteBase Coordinator Desktop App")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+#elif PORTAL_ADMIN
+[assembly: AssemblyTitle("NoteBase Admin Setup")]
+[assembly: AssemblyDescription("Installer for NoteBase Admin Desktop App")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+#else
+[assembly: AssemblyTitle("NoteBase Setup")]
+[assembly: AssemblyDescription("Installer for NoteBase Desktop App")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+#endif
+[assembly: AssemblyCompany("NoteBase")]
+[assembly: AssemblyProduct("NoteBase Desktop Installer")]
+[assembly: AssemblyCopyright("Copyright (c) NoteBase")]
+[assembly: ComVisible(false)]
+
 namespace NoteBaseSetup
 {
     internal static class SetupMeta
@@ -374,9 +395,12 @@ namespace NoteBaseSetup
             catch { }
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
+
         public static void ScheduleSelfCleanup(bool removeProfileData)
         {
-            // Schedule cleanup of Uninstall.exe and installDir after UI confirmation returns and process exits
+            const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x04;
             try
             {
                 string installDir = GetDefaultInstallDir();
@@ -390,23 +414,15 @@ namespace NoteBaseSetup
 
                 if (runningFromInstallDir || Directory.Exists(installDir))
                 {
-                    string systemCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-                    string systemPing = Path.Combine(Environment.SystemDirectory, "PING.EXE");
-                    string pingExe = File.Exists(systemPing) ? ("\"" + systemPing + "\"") : "ping";
                     string targetUninstall = runningFromInstallDir ? selfExe : uninstallExePath;
-                    string appExePath = Path.Combine(installDir, SetupMeta.AppExeName);
-                    string cmdArgs = removeProfileData
-                        ? string.Format("/c {0} 127.0.0.1 -n 4 > nul & if not exist \"{1}\" rmdir /s /q \"{2}\"", pingExe, appExePath, installDir)
-                        : string.Format("/c {0} 127.0.0.1 -n 4 > nul & if not exist \"{1}\" (del /f /q \"{2}\" 2>nul & rmdir \"{3}\" 2>nul)", pingExe, appExePath, targetUninstall, installDir);
-                    Process.Start(new ProcessStartInfo
+                    if (File.Exists(targetUninstall))
                     {
-                        FileName = File.Exists(systemCmd) ? systemCmd : "cmd.exe",
-                        Arguments = cmdArgs,
-                        WorkingDirectory = Environment.SystemDirectory,
-                        WindowStyle = ProcessWindowStyle.Hidden,
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    });
+                        MoveFileEx(targetUninstall, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                    if (removeProfileData && Directory.Exists(installDir))
+                    {
+                        MoveFileEx(installDir, null, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
                 }
             }
             catch { }
@@ -440,16 +456,27 @@ namespace NoteBaseSetup
             {
                 return;
             }
-            dynamic shell = Activator.CreateInstance(shellType);
-            dynamic shortcut = null;
+            object shell = null;
+            object shortcut = null;
             try
             {
-                shortcut = shell.CreateShortcut(shortcutPath);
-                shortcut.TargetPath = targetPath;
-                shortcut.WorkingDirectory = workingDir;
-                shortcut.IconLocation = iconPath + ",0";
-                shortcut.Description = description;
-                shortcut.Save();
+                shell = Activator.CreateInstance(shellType);
+                shortcut = shellType.InvokeMember(
+                    "CreateShortcut",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    shell,
+                    new object[] { shortcutPath }
+                );
+                if (shortcut != null)
+                {
+                    Type scType = shortcut.GetType();
+                    scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
+                    scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workingDir });
+                    scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { iconPath + ",0" });
+                    scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
+                    scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+                }
             }
             catch
             {
