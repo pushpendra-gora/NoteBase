@@ -2023,8 +2023,7 @@ export default function PdfPreviewModal({
   const universalDarkFilter =
     universalViewerCategory === 'word' ||
     universalViewerCategory === 'excel' ||
-    universalViewerCategory === 'text' ||
-    (isStudentDesktopExe && universalViewerCategory === 'pptx')
+    universalViewerCategory === 'text'
       ? ''
       : universalViewerCategory === 'image' && !usingDriveIframeFallbackForImage
       ? docImageDarkFilter || ''
@@ -2730,7 +2729,7 @@ export default function PdfPreviewModal({
                   </div>
                 </div>
               ) : fileCategory === 'html' ? (
-                <div className={`flex-1 w-full h-full flex flex-col ${docDarkActive ? 'bg-black' : '!bg-white'}`}>
+                <div className={`flex-1 w-full h-full flex flex-col ${!usesUniversalDockedViewer && docDarkActive ? 'bg-black' : '!bg-white'}`}>
                   {htmlContent !== null ? (
                     <iframe
                       title={doc.title}
@@ -2823,7 +2822,7 @@ export default function PdfPreviewModal({
                     ) : allowOnlineEmbedFallback && activeFallbackEmbedUrl ? (
                       <div
                         className={`flex-1 w-full h-full flex justify-center overflow-hidden ${
-                          docDarkActive && !isLecturePreview ? 'bg-black' : '!bg-white'
+                          !usesUniversalDockedViewer && docDarkActive && !isLecturePreview ? 'bg-black' : '!bg-white'
                         }`}
                       >
                         <iframe
