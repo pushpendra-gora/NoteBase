@@ -104,12 +104,23 @@ function looksLikeDriveErrorHtml(text: string): boolean {
  */
 export async function GET(req: NextRequest) {
   try {
+    const { searchParams } = new URL(req.url);
+    const docId = (searchParams.get('docId') || '').trim();
+    const queryExpected = (searchParams.get('expected') || '').trim().toLowerCase();
+    const isOfficeViewerFetch = searchParams.get('office') === '1' && queryExpected === 'pptx';
+
+    if (!docId || !/^[a-zA-Z0-9._-]{1,120}$/.test(docId)) {
+      return NextResponse.json({ success: false, error: 'Valid docId is required.' }, { status: 400 });
+    }
+
     const client = getSupabaseClient();
-    const rateKey = `preview-relay:${getClientIp(req)}`;
+    const rateKey = isOfficeViewerFetch
+      ? `preview-relay:${getClientIp(req)}:${docId}`
+      : `preview-relay:${getClientIp(req)}`;
     const rateCheck = await consumePersistentRateLimitSlot(
       client,
       rateKey,
-      RELAY_MAX_REQUESTS,
+      isOfficeViewerFetch ? 30 : RELAY_MAX_REQUESTS,
       RELAY_RATE_WINDOW_MS
     );
     if (!rateCheck.allowed) {
@@ -117,14 +128,6 @@ export async function GET(req: NextRequest) {
         { success: false, error: 'Too many cache requests. Please wait a few minutes.' },
         { status: 429, headers: { 'Retry-After': String(rateCheck.retryAfterSec) } }
       );
-    }
-
-    const { searchParams } = new URL(req.url);
-    const docId = (searchParams.get('docId') || '').trim();
-    const queryExpected = (searchParams.get('expected') || '').trim().toLowerCase();
-
-    if (!docId || !/^[a-zA-Z0-9._-]{1,120}$/.test(docId)) {
-      return NextResponse.json({ success: false, error: 'Valid docId is required.' }, { status: 400 });
     }
 
     if (!client) {
@@ -403,7 +406,11 @@ export async function GET(req: NextRequest) {
           }
 
           let finalCt = rawCt || 'application/octet-stream';
-          if (expectedCategory !== 'text' && expectedCategory !== 'html' && isPdfSignature) {
+          if (expectedCategory === 'pptx') {
+            finalCt = isOlePkg
+              ? 'application/vnd.ms-powerpoint'
+              : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+          } else if (expectedCategory !== 'text' && expectedCategory !== 'html' && isPdfSignature) {
             finalCt = 'application/pdf';
           } else if (finalCt === 'application/octet-stream' || finalCt === 'binary/octet-stream') {
             if (expectedCategory === 'html') finalCt = 'text/html; charset=utf-8';
@@ -418,10 +425,6 @@ export async function GET(req: NextRequest) {
               } else {
                 finalCt = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
               }
-            } else if (expectedCategory === 'pptx') {
-              finalCt = isOlePkg
-                ? 'application/vnd.ms-powerpoint'
-                : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
             } else if (expectedCategory === 'word') {
               finalCt = isOlePkg
                 ? 'application/msword'
@@ -434,10 +437,14 @@ export async function GET(req: NextRequest) {
             'Content-Length': String(merged.byteLength),
             'X-Content-Type-Options': 'nosniff',
             'Content-Security-Policy': "sandbox; default-src 'none'; script-src 'none'",
-            'Cache-Control': 'private, max-age=3600',
+            'Cache-Control': isOfficeViewerFetch ? 'public, max-age=300' : 'private, max-age=3600',
           };
           if (finalCt.includes('html') || finalCt.includes('svg') || finalCt.includes('xml')) {
             responseHeaders['Content-Disposition'] = 'attachment';
+          } else if (expectedCategory === 'pptx' && isOfficeViewerFetch) {
+            responseHeaders['Content-Disposition'] = isOlePkg
+              ? 'inline; filename="presentation.ppt"'
+              : 'inline; filename="presentation.pptx"';
           }
 
           return new NextResponse(merged, {

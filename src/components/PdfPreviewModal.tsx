@@ -276,6 +276,7 @@ export default function PdfPreviewModal({
   const [darkPdfCanvasFallback, setDarkPdfCanvasFallback] = useState(false);
   const [geminiContextCopied, setGeminiContextCopied] = useState(false);
   const [isReaderFullscreen, setIsReaderFullscreen] = useState(false);
+  const [pptxUseOfficeEmbed, setPptxUseOfficeEmbed] = useState(true);
   const [desktopBridgeTick, setDesktopBridgeTick] = useState(0);
   const desktopConfig = useMemo(() => {
     void desktopBridgeTick;
@@ -673,6 +674,7 @@ export default function PdfPreviewModal({
       setPanPosition({ x: 0, y: 0 });
       setDocDarkOverride(null);
       setIsReaderFullscreen(false);
+      setPptxUseOfficeEmbed(true);
       enteredNativeFsRef.current = false;
     }
 
@@ -1976,6 +1978,9 @@ export default function PdfPreviewModal({
   };
 
   const isDesktopApp = Boolean(desktopConfig);
+  const isStudentDesktopExe = Boolean(
+    desktopConfig && (!desktopConfig.portal || desktopConfig.portal === 'student')
+  );
   const isMobileBrowser =
     typeof navigator !== 'undefined' &&
     /android|webos|iphone|ipod|blackberry|iemobile|opera mini/i.test(navigator.userAgent);
@@ -1984,6 +1989,39 @@ export default function PdfPreviewModal({
       !isMobileBrowser &&
       (!desktopConfig?.portal || desktopConfig.portal === 'student')
   );
+
+  // ONLY in Student Desktop .exe: show PPTX via real slide-by-slide full-screen presentation viewer
+  // without altering original slide content; browsers & mobile keep their existing embed behavior.
+  const googleSlidesMatch =
+    rawSourceUrl && rawSourceUrl.includes('docs.google.com/presentation/d/')
+      ? rawSourceUrl.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/)
+      : null;
+  const studentExePptxOrigin =
+    typeof window !== 'undefined' && window.location.protocol === 'https:'
+      ? window.location.origin
+      : '';
+  const canToggleStudentExePptxOfficeView = Boolean(
+    isStudentDesktopExe &&
+      fileCategory === 'pptx' &&
+      !isLecturePreview &&
+      !googleSlidesMatch?.[1] &&
+      studentExePptxOrigin
+  );
+  const activeFallbackEmbedUrl = (() => {
+    if (isStudentDesktopExe && fileCategory === 'pptx' && !isLecturePreview) {
+      if (googleSlidesMatch?.[1]) {
+        return `https://docs.google.com/presentation/d/${googleSlidesMatch[1]}/embed?start=false&loop=false&delayms=60000`;
+      }
+      if (pptxUseOfficeEmbed && studentExePptxOrigin) {
+        const relayUrl = `${studentExePptxOrigin}/api/preview-file?docId=${encodeURIComponent(
+          doc.id
+        )}&office=1&expected=pptx`;
+        return `https://view.officeapps.live.com/op/embed.aspx?src=${encodeURIComponent(relayUrl)}`;
+      }
+    }
+    return trustedFallbackEmbedUrl;
+  })();
+
   const useInteractiveDesktopPdfCanvas =
     !isAndroidStudentApp() &&
     Boolean(offlineBlobUrl) &&
@@ -2008,7 +2046,8 @@ export default function PdfPreviewModal({
   const universalDarkFilter =
     universalViewerCategory === 'word' ||
     universalViewerCategory === 'excel' ||
-    universalViewerCategory === 'text'
+    universalViewerCategory === 'text' ||
+    (isStudentDesktopExe && universalViewerCategory === 'pptx')
       ? ''
       : universalViewerCategory === 'image' && !usingDriveIframeFallbackForImage
       ? docImageDarkFilter || ''
@@ -2147,6 +2186,19 @@ export default function PdfPreviewModal({
           </div>
 
           <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
+            {canToggleStudentExePptxOfficeView && hasPdfSource && !previewError && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsIframeLoading(true);
+                  setPptxUseOfficeEmbed((v) => !v);
+                }}
+                className="hidden md:inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-xl bg-slate-200/80 hover:bg-slate-300 text-slate-800 text-[11px] font-semibold transition-colors cursor-pointer"
+                title={pptxUseOfficeEmbed ? 'Switch to Drive Preview' : 'Switch to Single-Slide Presentation View'}
+              >
+                <span>{pptxUseOfficeEmbed ? 'Drive View' : 'Slide View'}</span>
+              </button>
+            )}
             {canUseDesktopReaderFullscreen && hasPdfSource && !isLecturePreview && !previewError && (
               <button
                 type="button"
@@ -2804,14 +2856,15 @@ export default function PdfPreviewModal({
                         className="w-full h-full flex-1 border-0 bg-white"
                         allow="fullscreen"
                       />
-                    ) : allowOnlineEmbedFallback && trustedFallbackEmbedUrl ? (
+                    ) : allowOnlineEmbedFallback && activeFallbackEmbedUrl ? (
                       <div
                         className={`flex-1 w-full h-full flex justify-center overflow-hidden ${
                           docDarkActive && !isLecturePreview ? 'bg-black' : '!bg-white'
                         }`}
                       >
                         <iframe
-                          src={trustedFallbackEmbedUrl}
+                          key={activeFallbackEmbedUrl}
+                          src={activeFallbackEmbedUrl}
                           title={doc.title}
                           loading="eager"
                           onLoad={() => {
@@ -2832,7 +2885,7 @@ export default function PdfPreviewModal({
                             isLecturePreview
                               ? 'allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox'
                               : fileCategory === 'pptx' || fileCategory === 'excel'
-                              ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms'
+                              ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms allow-presentation'
                               : 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'
                           }
                           allow={
