@@ -271,7 +271,10 @@ public class PdfCacheManager {
     }
 
     public boolean isCached(String docId) {
+        String safeId = sanitizeDocId(docId);
         synchronized (cacheLock) {
+            Integer existingEpoch = cacheEpochs.get(safeId);
+            cacheEpochs.put(safeId, (existingEpoch != null ? existingEpoch : 0) + 1);
             File file = getCachedFile(docId);
             return file.exists() && file.length() > 100 && hasPdfHeader(file);
         }
@@ -279,7 +282,10 @@ public class PdfCacheManager {
 
     public boolean removePdf(String docId) {
         if (docId == null || docId.isEmpty()) return false;
+        String safeId = sanitizeDocId(docId);
         synchronized (cacheLock) {
+            Integer existingEpoch = cacheEpochs.get(safeId);
+            cacheEpochs.put(safeId, (existingEpoch != null ? existingEpoch : 0) + 1);
             File file = getCachedFile(docId);
             File tmpFile = new File(cacheDir, sanitizeDocId(docId) + ".tmp");
             File metaFile = new File(cacheDir, sanitizeDocId(docId) + ".meta");
@@ -451,8 +457,15 @@ public class PdfCacheManager {
         }
     }
 
+    private final ConcurrentHashMap<String, Integer> cacheEpochs = new ConcurrentHashMap<>();
+
     private File downloadToCacheBlocking(String docId, String originalUrl, String primaryUrl, LoadCallback callback) {
         String safeId = sanitizeDocId(docId);
+        int startEpoch;
+        synchronized (cacheLock) {
+            Integer existingEpoch = cacheEpochs.get(safeId);
+            startEpoch = existingEpoch != null ? existingEpoch : 0;
+        }
         File targetFile = new File(cacheDir, safeId + ".pdf");
         File tempFile;
         try {
@@ -471,7 +484,7 @@ public class PdfCacheManager {
 
         try {
             for (String candidateUrl : candidates) {
-                if (tryDownloadUrl(candidateUrl, tempFile, targetFile, driveId, callback)) {
+                if (tryDownloadUrl(safeId, startEpoch, candidateUrl, tempFile, targetFile, driveId, callback)) {
                     return targetFile;
                 }
             }
@@ -485,6 +498,8 @@ public class PdfCacheManager {
     }
 
     private boolean tryDownloadUrl(
+            String safeId,
+            int expectedEpoch,
             String startUrl,
             File tempFile,
             File targetFile,
@@ -608,6 +623,11 @@ public class PdfCacheManager {
 
                     boolean stored = false;
                     synchronized (cacheLock) {
+                        Integer curEpochObj = cacheEpochs.get(safeId);
+                        int curEpoch = curEpochObj != null ? curEpochObj : 0;
+                        if (curEpoch != expectedEpoch) {
+                            return false;
+                        }
                         if (tempFile.renameTo(targetFile)) {
                             //noinspection ResultOfMethodCallIgnored
                             targetFile.setLastModified(System.currentTimeMillis());
@@ -861,7 +881,18 @@ public class PdfCacheManager {
             downloadExecutor.execute(() -> {
                 File tempDl = null;
                 boolean ok = false;
-                String savedName = sanitizeDownloadFilename(desiredFileName, mimeType);
+                String initialDesiredName = desiredFileName;
+                if ((initialDesiredName == null || !initialDesiredName.contains("."))
+                        && resolvedUrl != null) {
+                    if (resolvedUrl.contains("export?format=xlsx")) {
+                        initialDesiredName = (initialDesiredName != null && !initialDesiredName.isEmpty() ? initialDesiredName : "Spreadsheet") + ".xlsx";
+                    } else if (resolvedUrl.contains("export?format=pptx")) {
+                        initialDesiredName = (initialDesiredName != null && !initialDesiredName.isEmpty() ? initialDesiredName : "Presentation") + ".pptx";
+                    } else if (resolvedUrl.contains("export?format=pdf")) {
+                        initialDesiredName = (initialDesiredName != null && !initialDesiredName.isEmpty() ? initialDesiredName : "Document") + ".pdf";
+                    }
+                }
+                String savedName = sanitizeDownloadFilename(initialDesiredName, mimeType);
                 try {
                     tempDl = File.createTempFile("dl_", ".tmp", cacheDir);
                     String[] candidates = driveId != null
@@ -908,7 +939,7 @@ public class PdfCacheManager {
                                 String headerFileName = extractHeaderFilename(conn.getHeaderField("Content-Disposition"));
                                 String effectiveDesiredName = (headerFileName != null && !headerFileName.isEmpty())
                                         ? headerFileName
-                                        : desiredFileName;
+                                        : initialDesiredName;
                                 boolean isPlaceholderDesiredName = effectiveDesiredName == null
                                         || effectiveDesiredName.equalsIgnoreCase("uc.pdf")
                                         || effectiveDesiredName.equalsIgnoreCase("uc.html")
@@ -1590,7 +1621,14 @@ public class PdfCacheManager {
                             if (hasBlockedExecutableMagic(bytes, isPlainTextOrCsv) || hasDangerousPackageInBytes(bytes)) {
                                 break;
                             }
-                            boolean expectsNonHtmlAsset = lowerRaw.contains(".png")
+                            boolean explicitHtmlAsset = lowerRaw.contains(".html")
+                                    || lowerRaw.contains(".htm")
+                                    || lowerHeaderFile.endsWith(".html")
+                                    || lowerHeaderFile.endsWith(".htm");
+                            boolean expectsNonHtmlAsset = !explicitHtmlAsset && (
+                                    driveId != null
+                                    || resolveWorkspaceExportUrl(rawUrl) != null
+                                    || lowerRaw.contains(".png")
                                     || lowerRaw.contains(".jpg")
                                     || lowerRaw.contains(".jpeg")
                                     || lowerRaw.contains(".webp")
@@ -1616,7 +1654,7 @@ public class PdfCacheManager {
                                     || lowerHeaderFile.endsWith(".xls")
                                     || lowerHeaderFile.endsWith(".csv")
                                     || lowerHeaderFile.endsWith(".txt")
-                                    || lowerHeaderFile.endsWith(".pdf");
+                                    || lowerHeaderFile.endsWith(".pdf"));
                             boolean looksLikeHtml = lowerMime.contains("html") || startsWithHtmlTag(bytes);
 
                             if (looksLikeHtml) {

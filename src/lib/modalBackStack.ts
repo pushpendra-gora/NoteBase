@@ -148,8 +148,12 @@ export function useModalBackHandler(
       if (entry.hasHistoryEntry) {
         entry.hasHistoryEntry = false;
         if (window.history.state?.nbModalId === id) {
-          pendingHistoryBackCount += 1;
-          window.history.back();
+          const stepsBack = 1 + (activeStack.length === 0 ? orphanedHistoryCount : 0);
+          if (activeStack.length === 0) orphanedHistoryCount = 0;
+          pendingHistoryBackCount += stepsBack;
+          try {
+            window.history.go(-stepsBack);
+          } catch {}
         } else {
           orphanedHistoryCount += 1;
         }

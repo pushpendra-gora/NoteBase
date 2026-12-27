@@ -659,6 +659,8 @@ export interface Ole2HeaderInfo {
   dirStartSector: number;
   dirByteOffset: number;
   difatSectors: number[];
+  firstExternalDifatSector: number;
+  numDifatSectors: number;
 }
 
 export function parseOle2HeaderInfo(headBytes: Uint8Array): Ole2HeaderInfo | null {
@@ -684,7 +686,16 @@ export function parseOle2HeaderInfo(headBytes: Uint8Array): Ole2HeaderInfo | nul
     if (fatSec === 0xfffffffe || fatSec === 0xffffffff) break;
     difatSectors.push(fatSec);
   }
-  return { sectorSize, dirStartSector, dirByteOffset, difatSectors };
+  const firstExternalDifatSector = readU32(68);
+  const numDifatSectors = readU32(72);
+  return {
+    sectorSize,
+    dirStartSector,
+    dirByteOffset,
+    difatSectors,
+    firstExternalDifatSector,
+    numDifatSectors,
+  };
 }
 
 export async function collectOle2DirectoryBytes(
@@ -694,7 +705,8 @@ export async function collectOle2DirectoryBytes(
 ): Promise<Uint8Array | null> {
   const info = parseOle2HeaderInfo(headBytes);
   if (!info || info.difatSectors.length === 0) return null;
-  const { sectorSize, dirStartSector, difatSectors } = info;
+  const { sectorSize, dirStartSector, firstExternalDifatSector, numDifatSectors } = info;
+  const difatSectors = [...info.difatSectors];
   const fatEntriesPerSector = sectorSize >>> 2;
   const fatSectorCache = new Map<number, Uint8Array>();
 
@@ -712,8 +724,46 @@ export async function collectOle2DirectoryBytes(
     return await readRange(byteOff, endInc);
   };
 
+  let extDifatLoaded = false;
+  const ensureDifatIndex = async (targetIdx: number): Promise<void> => {
+    if (targetIdx < difatSectors.length || extDifatLoaded) return;
+    extDifatLoaded = true;
+    let curExt = firstExternalDifatSector;
+    const seenExt = new Set<number>();
+    const maxExt = Math.min(64, numDifatSectors || 64);
+    const entriesPerDifat = Math.max(1, (sectorSize >>> 2) - 1);
+    while (
+      curExt !== 0xfffffffe &&
+      curExt !== 0xffffffff &&
+      curExt <= 0x0ffffff0 &&
+      !seenExt.has(curExt) &&
+      seenExt.size < maxExt
+    ) {
+      seenExt.add(curExt);
+      const sec = await readSector(curExt);
+      if (!sec || sec.length < sectorSize) break;
+      for (let i = 0; i < entriesPerDifat; i++) {
+        const off = i * 4;
+        const val =
+          (sec[off] | (sec[off + 1] << 8) | (sec[off + 2] << 16) | (sec[off + 3] << 24)) >>> 0;
+        if (val === 0xfffffffe || val === 0xffffffff) {
+          return;
+        }
+        difatSectors.push(val);
+      }
+      const nextOff = entriesPerDifat * 4;
+      curExt =
+        (sec[nextOff] |
+          (sec[nextOff + 1] << 8) |
+          (sec[nextOff + 2] << 16) |
+          (sec[nextOff + 3] << 24)) >>>
+        0;
+    }
+  };
+
   const getNextSector = async (curSector: number): Promise<number> => {
     const difatIdx = Math.floor(curSector / fatEntriesPerSector);
+    await ensureDifatIndex(difatIdx);
     const fatSectorIdx = difatSectors[difatIdx];
     if (fatSectorIdx === undefined) return 0xffffffff;
     let fatSec = fatSectorCache.get(fatSectorIdx);
@@ -1178,7 +1228,19 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
       } else {
         const tailStart = Math.max(0, file.size - 262144);
         const tailBytes = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
-        const entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
+        let entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
+        if (!entries) {
+          const eocd = parseZipEocdMeta(tailBytes);
+          if (eocd && eocd.cdSize > eocd.eocdOffsetInTail && eocd.cdSize <= 2 * 1024 * 1024) {
+            const absCdStart = Math.max(0, tailStart + eocd.eocdOffsetInTail - eocd.cdSize);
+            const absCdEnd = tailStart + eocd.eocdOffsetInTail;
+            const fullCdBytes = new Uint8Array(await file.slice(absCdStart, absCdEnd).arrayBuffer());
+            const fullCdEntries = extractZipCentralDirectoryEntries(fullCdBytes, eocd.totalEntries);
+            if (fullCdEntries) {
+              entries = fullCdEntries.map((entry) => entry.name);
+            }
+          }
+        }
         if (!entries) {
           return {
             valid: false,

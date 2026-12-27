@@ -343,7 +343,7 @@ export async function consumePersistentRateLimitSlot(
     if (!preCheck.allowed) {
       return preCheck;
     }
-    const local = recordFailedLoginAttempt(key, maxAttempts, windowMs);
+    recordFailedLoginAttempt(key, maxAttempts, windowMs);
     if (!client) {
       return {
         allowed: true,
@@ -411,8 +411,8 @@ export async function consumePersistentRateLimitSlot(
     } catch {}
 
     return {
-      allowed: !local.locked || maxAttempts <= 1,
-      retryAfterSec: local.retryAfterSec,
+      allowed: true,
+      retryAfterSec: 0,
     };
   });
 }

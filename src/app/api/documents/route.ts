@@ -317,6 +317,7 @@ export async function GET(req: NextRequest) {
  * Inserts or updates a document (note or pyq) in Supabase
  */
 export async function POST(req: NextRequest) {
+  let releaseConsumedProofs: () => Promise<void> = async () => {};
   try {
     const adminSession = await verifyActiveAdminSession(req);
     const coordSession = adminSession ? null : await verifyActiveCoordinatorSession(req);
@@ -507,7 +508,7 @@ export async function POST(req: NextRequest) {
           ? verifySignedSessionToken(driveProofToken.trim(), 'coordinator')
           : null;
       const consumedProofJtis: string[] = [];
-      const releaseConsumedProofs = async () => {
+      releaseConsumedProofs = async () => {
         for (const jti of consumedProofJtis) {
           await releaseSingleUseTokenPersistent(client, jti);
         }
@@ -640,6 +641,7 @@ export async function POST(req: NextRequest) {
       data = insertRes.data;
       error = insertRes.error;
       if (error && error.code === '23505') {
+        await releaseConsumedProofs();
         return NextResponse.json(
           { success: false, error: 'Document ID already exists.' },
           { status: 409 }
@@ -657,6 +659,7 @@ export async function POST(req: NextRequest) {
       data = updateRes.data;
       error = updateRes.error;
       if (!error && (!data || data.length === 0)) {
+        await releaseConsumedProofs();
         return NextResponse.json(
           { success: false, error: 'Document could not be updated in your assigned scope.' },
           { status: 403 }
@@ -665,6 +668,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (error) {
+      await releaseConsumedProofs();
       console.error(`Error saving document to ${targetTable}:`, error);
       return NextResponse.json(
         { success: false, error: 'Failed to save document metadata to database.' },
@@ -695,6 +699,7 @@ export async function POST(req: NextRequest) {
       data,
     });
   } catch (err: unknown) {
+    await releaseConsumedProofs();
     console.error('API /api/documents POST error:', err);
     return NextResponse.json(
       { success: false, error: 'Internal server error while saving document.' },

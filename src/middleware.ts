@@ -126,9 +126,9 @@ async function isSessionStillActiveInDb(
       ).trim();
   if (!supabaseUrl || !supabaseKey) return 'error';
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2500);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2500);
     const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/coordinators?id=eq.${encodeURIComponent(
       session.id
     )}&select=id,status,active_session_id,session_expires_at&limit=1`;
@@ -141,13 +141,12 @@ async function isSessionStillActiveInDb(
       cache: 'no-store',
       signal: controller.signal,
     });
-    clearTimeout(timeout);
 
     if (!res.ok) {
       if (!serviceKey && process.env.NODE_ENV !== 'production' && (res.status === 401 || res.status === 403)) {
         return 'error';
       }
-      return res.status >= 500 ? 'error' : 'invalid';
+      return res.status >= 500 || res.status === 400 ? 'error' : 'invalid';
     }
     const rows = (await res.json()) as Array<{
       id?: string;
@@ -167,6 +166,8 @@ async function isSessionStillActiveInDb(
     return 'ok';
   } catch {
     return 'error';
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

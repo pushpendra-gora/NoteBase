@@ -455,7 +455,13 @@ export async function uploadPdfToGoogleDrive(
 
       if (!finRes || !finRes.ok || !finData?.success) {
         if (uploadedDriveFileId) {
-          await rollbackOrphanDriveUpload(undefined, `gdrive://${uploadedDriveFileId}`);
+          await rollbackOrphanDriveUpload(
+            undefined,
+            `gdrive://${uploadedDriveFileId}`,
+            finData?.rollbackToken,
+            initData?.orphanRollbackToken,
+            initData?.driveUsedId || driveId
+          );
         }
         throw new Error(
           finData?.error || `Failed to finalize Google Drive sharing permissions${finRes ? ` (Status ${finRes.status})` : ''}.`
@@ -550,14 +556,22 @@ export async function uploadUnifiedPdf(
 export async function rollbackOrphanDriveUpload(
   fileUrl?: string,
   filePath?: string,
-  rollbackToken?: string
+  rollbackToken?: string,
+  orphanRollbackToken?: string,
+  driveId?: string | null
 ): Promise<void> {
   if (!fileUrl && !filePath) return;
   try {
     await fetch('/api/upload-drive', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileUrl, filePath, rollbackToken }),
+      body: JSON.stringify({
+        fileUrl,
+        filePath,
+        rollbackToken,
+        ...(orphanRollbackToken ? { orphanRollbackToken } : {}),
+        ...(driveId ? { driveId } : {}),
+      }),
     });
   } catch {
     // Best-effort cleanup

@@ -143,11 +143,16 @@ public class MainActivity extends AppCompatActivity {
                         if (action != null) action.run();
                     }
                 } else {
+                    boolean askedBefore = false;
+                    try {
+                        askedBefore = getSharedPreferences("nb_prefs", MODE_PRIVATE)
+                                .getBoolean("asked_legacy_storage", false);
+                    } catch (Exception ignored) {}
                     boolean canAskAgain = ActivityCompat.shouldShowRequestPermissionRationale(
                             this,
                             Manifest.permission.WRITE_EXTERNAL_STORAGE
                     );
-                    if (!canAskAgain) {
+                    if (!canAskAgain && askedBefore) {
                         Toast.makeText(
                                 this,
                                 "Storage permission denied. Enable Storage in App Settings to save downloads.",
@@ -169,6 +174,12 @@ public class MainActivity extends AppCompatActivity {
         boolean shouldLaunch = pendingStorageActions.isEmpty();
         pendingStorageActions.add(action);
         if (shouldLaunch) {
+            try {
+                getSharedPreferences("nb_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("asked_legacy_storage", true)
+                        .apply();
+            } catch (Exception ignored) {}
             storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
     }
@@ -1416,8 +1427,10 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
 
-            // Stream Google Drive URLs directly via PdfCacheManager so virus-scan interstitials & real Content-Type resolve properly
-            if (pdfCacheManager != null && PdfCacheManager.extractGoogleDriveFileId(url) != null) {
+            // Stream Google Drive / Google Workspace URLs directly via PdfCacheManager so exports & virus-scan interstitials resolve properly
+            if (pdfCacheManager != null
+                    && (PdfCacheManager.extractGoogleDriveFileId(url) != null
+                    || PdfCacheManager.resolveWorkspaceExportUrl(url) != null)) {
                 final String driveDisplayTarget = explicitName != null
                         ? PdfCacheManager.sanitizeDownloadFilename(explicitName, mimetype)
                         : "NoteBase Document";
@@ -1541,6 +1554,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
         if (splashOverlay != null) {
             splashOverlay.removeCallbacks(splashTimeoutRunnable);
             splashOverlay.animate().cancel();
@@ -1882,7 +1896,7 @@ public class MainActivity extends AppCompatActivity {
                         );
                     }
                 });
-                return false;
+                return true;
             }
             runIoSafe(() -> {
                 boolean ok = false;

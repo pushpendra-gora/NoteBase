@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
 import {
-  checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   getClientIp,
   isSafeCredentialInput,
-  recordPersistentFailedAttempt,
   safeReadJsonBody,
   verifyActiveAdminSession,
   verifyActiveCoordinatorSession,
@@ -182,14 +181,13 @@ export async function POST(req: NextRequest) {
     }
 
     const msgRateKey = `coord-msg:${staff.role}:${staff.id || getClientIp(req)}`;
-    const msgLimit = await checkPersistentRateLimit(client, msgRateKey, 30);
+    const msgLimit = await consumePersistentRateLimitSlot(client, msgRateKey, 30, 5 * 60 * 1000);
     if (!msgLimit.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many messages sent recently. Please wait a few minutes.' },
-        { status: 429 }
+        { status: 429, headers: { 'Retry-After': String(msgLimit.retryAfterSec) } }
       );
     }
-    await recordPersistentFailedAttempt(client, msgRateKey, 30);
 
     let targetYear = '';
     let targetBranch = '';

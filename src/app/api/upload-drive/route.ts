@@ -163,18 +163,26 @@ export async function POST(req: NextRequest) {
 
       // Ask Apps Script (server-to-server) for short-lived OAuth token + destination folder ID
       const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
-      const tokenRes = await fetch(targetScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'getTokenAndFolder',
-          folderId: targetFolderId || '',
-          ...(scriptSecret ? { secret: scriptSecret } : {}),
-        }),
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12_000),
-      });
-      const tokenText = await tokenRes.text();
+      let tokenText = '';
+      try {
+        const tokenRes = await fetch(targetScriptUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'getTokenAndFolder',
+            folderId: targetFolderId || '',
+            ...(scriptSecret ? { secret: scriptSecret } : {}),
+          }),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(12_000),
+        });
+        tokenText = await tokenRes.text();
+      } catch {
+        return NextResponse.json(
+          { success: false, error: 'Timed out contacting Google Drive Web App. Please retry.' },
+          { status: 502 }
+        );
+      }
 
       if (isGoogleLoginHtml(tokenText)) {
         return NextResponse.json(
@@ -320,6 +328,14 @@ export async function POST(req: NextRequest) {
               3600
             )
           : undefined;
+      const orphanRollbackToken =
+        !adminSession && coordSession
+          ? createSignedSessionToken(
+              'coordinator',
+              { id: `orphan-rollback:${coordSession.id}:${selectedDrive?.id || ''}` },
+              3600
+            )
+          : undefined;
 
       // Return ONLY the single-use resumable session URI (never accessToken or webhookUrl!)
       return NextResponse.json({
@@ -328,6 +344,7 @@ export async function POST(req: NextRequest) {
         driveUsedId: selectedDrive?.id || null,
         driveUsedName: selectedDrive?.name || 'Active Drive',
         ...(uploadInitToken ? { uploadInitToken } : {}),
+        ...(orphanRollbackToken ? { orphanRollbackToken } : {}),
       });
     }
 
@@ -732,16 +749,21 @@ export async function POST(req: NextRequest) {
                   entry.name.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === '[content_types].xml'
               );
               if (ctEntry && ctEntry.compressedSize <= 131072 && ctEntry.uncompressedSize <= 524288) {
-                const lfhEnd = ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize - 1;
-                const ctSlice =
-                  typeof driveSize === 'number' && lfhEnd < driveSize
-                    ? ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize <= headBytes.length
-                      ? headBytes.subarray(
-                          ctEntry.localHeaderOffset,
-                          ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize
-                        )
-                      : await fetchDriveRange(ctEntry.localHeaderOffset, lfhEnd)
-                    : null;
+                const canFitMinEntry =
+                  typeof driveSize === 'number' &&
+                  ctEntry.localHeaderOffset >= 0 &&
+                  ctEntry.localHeaderOffset + 30 + ctEntry.compressedSize <= driveSize;
+                const lfhEnd = canFitMinEntry
+                  ? Math.min(
+                      driveSize - 1,
+                      ctEntry.localHeaderOffset + 30 + 512 + ctEntry.compressedSize - 1
+                    )
+                  : -1;
+                const ctSlice = canFitMinEntry
+                  ? lfhEnd + 1 <= headBytes.length
+                    ? headBytes.subarray(ctEntry.localHeaderOffset, lfhEnd + 1)
+                    : await fetchDriveRange(ctEntry.localHeaderOffset, lfhEnd)
+                  : null;
                 if (
                   ctSlice &&
                   ctSlice.length >= 30 &&
@@ -1116,7 +1138,7 @@ export async function DELETE(req: NextRequest) {
         { status: 400 }
       );
     }
-    const { fileUrl, filePath, fileId, scriptUrl, driveId, rollbackToken } = parsed.body;
+    const { fileUrl, filePath, fileId, scriptUrl, driveId, rollbackToken, orphanRollbackToken } = parsed.body;
     const candidate =
       typeof fileUrl === 'string' && fileUrl.trim()
         ? fileUrl
@@ -1138,15 +1160,30 @@ export async function DELETE(req: NextRequest) {
         typeof rollbackToken === 'string' && rollbackToken
           ? verifySignedSessionToken(rollbackToken, 'coordinator')
           : null;
+      const orphanPayload =
+        typeof orphanRollbackToken === 'string' && orphanRollbackToken
+          ? verifySignedSessionToken(orphanRollbackToken, 'coordinator')
+          : null;
       const hasValidRollback = Boolean(
         rollbackPayload && targetId && rollbackPayload.id === `rollback:${coordSession.id}:${targetId}`
       );
+      const hasValidOrphanRollback = Boolean(
+        orphanPayload &&
+          targetId &&
+          typeof orphanPayload.id === 'string' &&
+          orphanPayload.id.startsWith(`orphan-rollback:${coordSession.id}:`)
+      );
+      const activeRollbackPayload = hasValidRollback
+        ? rollbackPayload
+        : hasValidOrphanRollback
+        ? orphanPayload
+        : null;
       let bypassDbOwnershipWithRollback = false;
-      if (hasValidRollback && rollbackPayload?.jti) {
+      if (activeRollbackPayload?.jti) {
         const freshRollback = await consumeSingleUseTokenPersistent(
           client,
-          rollbackPayload.jti,
-          rollbackPayload.exp
+          activeRollbackPayload.jti,
+          activeRollbackPayload.exp
         );
         if (!freshRollback) {
           return NextResponse.json(
@@ -1156,15 +1193,17 @@ export async function DELETE(req: NextRequest) {
         }
         if (targetId && client) {
           const escId = escapeIlikePattern(targetId);
-          const [nExist, pExist, lmExist] = await Promise.all([
+          const [nExist, pExist, lmExist, lExist] = await Promise.all([
             client.from('notes').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
             client.from('pyqs').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
             client.from('lab_manuals').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
+            client.from('lectures').select('id').ilike('link', `%${escId}%`).limit(1),
           ]);
           const alreadyCommitted =
             (nExist.data?.length || 0) > 0 ||
             (pExist.data?.length || 0) > 0 ||
-            (!lmExist.error && (lmExist.data?.length || 0) > 0);
+            (!lmExist.error && (lmExist.data?.length || 0) > 0) ||
+            (lExist.data?.length || 0) > 0;
           bypassDbOwnershipWithRollback = !alreadyCommitted;
         }
       }

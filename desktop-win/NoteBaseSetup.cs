@@ -398,6 +398,44 @@ namespace NoteBaseSetup
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
 
+        public static void CleanupStaleTempUninstallers()
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(Path.GetTempPath(), "nb-uninst-*.exe"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        public static void CleanupInstallFolderFromTemp(string targetDir, bool removeProfileData)
+        {
+            if (string.IsNullOrEmpty(targetDir)) return;
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                try
+                {
+                    string uninstallExe = Path.Combine(targetDir, "Uninstall.exe");
+                    if (File.Exists(uninstallExe)) File.Delete(uninstallExe);
+                    if (Directory.Exists(targetDir))
+                    {
+                        if (removeProfileData || Directory.GetFileSystemEntries(targetDir).Length == 0)
+                        {
+                            Directory.Delete(targetDir, removeProfileData);
+                        }
+                    }
+                    break;
+                }
+                catch
+                {
+                    Thread.Sleep(200);
+                }
+            }
+            ScheduleSelfCleanup(removeProfileData);
+        }
+
         public static void ScheduleSelfCleanup(bool removeProfileData)
         {
             const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x04;
@@ -411,6 +449,29 @@ namespace NoteBaseSetup
                 string selfExe = Assembly.GetExecutingAssembly().Location ?? "";
                 bool runningFromInstallDir = !string.IsNullOrEmpty(selfExe)
                     && selfExe.StartsWith(installDirWithSep, StringComparison.OrdinalIgnoreCase);
+
+                if (runningFromInstallDir && File.Exists(selfExe))
+                {
+                    try
+                    {
+                        string tempHelper = Path.Combine(
+                            Path.GetTempPath(),
+                            "nb-uninst-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".exe"
+                        );
+                        File.Copy(selfExe, tempHelper, true);
+                        string extraFlag = removeProfileData ? " --remove-data" : "";
+                        using (var p = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = tempHelper,
+                            Arguments = "--uninstall-cleanup \"" + installDir + "\"" + extraFlag,
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                        }))
+                        { }
+                        return;
+                    }
+                    catch { }
+                }
 
                 if (runningFromInstallDir || Directory.Exists(installDir))
                 {
@@ -760,15 +821,31 @@ namespace NoteBaseSetup
             bool isUninstall = false;
             bool isVerify = false;
             bool noLaunch = false;
+            string uninstallCleanupDir = null;
+            bool removeDataCleanup = false;
 
-            foreach (string rawArg in args)
+            for (int i = 0; i < args.Length; i++)
             {
-                string a = (rawArg ?? "").Trim().ToLowerInvariant();
+                string rawArg = args[i] ?? "";
+                string a = rawArg.Trim().ToLowerInvariant();
                 if (a == "/s" || a == "--silent" || a == "-s") isSilent = true;
                 else if (a == "--uninstall" || a == "/uninstall") isUninstall = true;
                 else if (a == "--verify" || a == "/verify") isVerify = true;
                 else if (a == "--no-launch") noLaunch = true;
+                else if (a == "--remove-data") removeDataCleanup = true;
+                else if (a == "--uninstall-cleanup" && i + 1 < args.Length)
+                {
+                    uninstallCleanupDir = args[++i];
+                }
             }
+
+            if (!string.IsNullOrEmpty(uninstallCleanupDir))
+            {
+                InstallerCore.CleanupInstallFolderFromTemp(uninstallCleanupDir, removeDataCleanup);
+                return 0;
+            }
+
+            InstallerCore.CleanupStaleTempUninstallers();
 
             if (isVerify)
             {

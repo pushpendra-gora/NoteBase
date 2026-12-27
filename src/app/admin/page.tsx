@@ -822,10 +822,12 @@ export default function AdminPage() {
     nextStatus: 'Open' | 'Resolved',
     replyDrafts: Record<string, string>,
     setBusy: (id: string | null) => void,
-    setList: React.Dispatch<React.SetStateAction<T[]>>
+    setList: React.Dispatch<React.SetStateAction<T[]>>,
+    onClearDraft?: (id: string) => void
   ) => {
-    if (busyIssueIdsRef.current.has(issue.id)) return;
-    busyIssueIdsRef.current.add(issue.id);
+    const busyKey = `${endpoint}:${issue.id}`;
+    if (busyIssueIdsRef.current.has(busyKey)) return;
+    busyIssueIdsRef.current.add(busyKey);
     setBusy(issue.id);
     try {
       const draft = replyDrafts[issue.id];
@@ -839,9 +841,14 @@ export default function AdminPage() {
           admin_reply: finalReply,
         }),
       });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data?.success && data.issue) {
         setList((prev) => prev.map((it) => (it.id === issue.id ? data.issue : it)));
+        onClearDraft?.(issue.id);
         showToast(
           nextStatus === 'Resolved'
             ? `Issue "${issue.subject}" marked as Solved!`
@@ -853,8 +860,11 @@ export default function AdminPage() {
     } catch {
       showToast('Network error while updating issue.', 'error');
     } finally {
-      busyIssueIdsRef.current.delete(issue.id);
-      setBusy(null);
+      busyIssueIdsRef.current.delete(busyKey);
+      const nextRemaining = Array.from(busyIssueIdsRef.current)
+        .find((k) => k.startsWith(`${endpoint}:`))
+        ?.slice(endpoint.length + 1);
+      setBusy(nextRemaining || null);
     }
   };
 
@@ -928,7 +938,21 @@ export default function AdminPage() {
   };
 
   const handleToggleResolveIssue = (issue: CoordinatorIssue, nextStatus: 'Open' | 'Resolved') =>
-    toggleIssueStatusByEndpoint('/api/issues', issue, nextStatus, issueReplyDrafts, setIssueBusyId, setAdminIssues);
+    toggleIssueStatusByEndpoint(
+      '/api/issues',
+      issue,
+      nextStatus,
+      issueReplyDrafts,
+      setIssueBusyId,
+      setAdminIssues,
+      (id) =>
+        setIssueReplyDrafts((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        })
+    );
 
   const handleDeleteSingleIssue = (issue: CoordinatorIssue) =>
     deleteSingleIssueByEndpoint(
@@ -948,7 +972,14 @@ export default function AdminPage() {
       nextStatus,
       studentIssueReplyDrafts,
       setStudentIssueBusyId,
-      setStudentIssues
+      setStudentIssues,
+      (id) =>
+        setStudentIssueReplyDrafts((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        })
     );
 
   const handleDeleteSingleStudentIssue = (issue: StudentIssue) =>
@@ -1129,6 +1160,24 @@ export default function AdminPage() {
   }, [coordForm.year]);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedScriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const adminLoggingOutRef = useRef(false);
+  const adminDeleteInFlightRef = useRef(false);
+  const allMatchedLecturesRef = useRef<AdminMaterial[]>([]);
+  const recentLecturesOffsetRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      if (copiedScriptTimerRef.current) {
+        clearTimeout(copiedScriptTimerRef.current);
+        copiedScriptTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Helper for Floating Toast Notifications
   const showToast = (message: string, type: 'success' | 'info' | 'error' = 'success') => {
@@ -1531,7 +1580,11 @@ export default function AdminPage() {
       (ok) => {
         if (ok) {
           setCopiedScript(true);
-          setTimeout(() => setCopiedScript(false), 3000);
+          if (copiedScriptTimerRef.current) clearTimeout(copiedScriptTimerRef.current);
+          copiedScriptTimerRef.current = setTimeout(() => {
+            setCopiedScript(false);
+            copiedScriptTimerRef.current = null;
+          }, 3000);
         }
       }
     );
@@ -1645,6 +1698,8 @@ export default function AdminPage() {
       const offset = reset ? 0 : (opts?.offsetOverride ?? recentServerOffsetRef.current);
       if (reset) {
         recentServerOffsetRef.current = 0;
+        recentLecturesOffsetRef.current = 0;
+        allMatchedLecturesRef.current = [];
         setRecentMaterials([]);
         setHasMoreRecent(false);
         setIsLoadingRecent(true);
@@ -1791,42 +1846,60 @@ export default function AdminPage() {
           }));
 
           let mappedLectures: AdminMaterial[] = [];
-          if (typeFilter === 'All' && reset && lecRes?.ok && lecData?.success && Array.isArray(lecData.lectures)) {
-            const qStr = searchQuery.trim().toLowerCase();
-            const filteredLectures = (lecData.lectures as LectureRecord[])
-              .filter((l) => {
-                if (!qStr) return true;
-                return (
-                  String(l.title || '').toLowerCase().includes(qStr) ||
-                  String(l.subject || '').toLowerCase().includes(qStr) ||
-                  String(l.faculty || '').toLowerCase().includes(qStr)
-                );
-              })
-              .map((l) => ({
-                id: l.id,
-                fileName: l.title,
-                year: l.year || '2nd Year',
-                branch: l.branch || 'CSE(AI&ML)',
-                semester: l.semester,
-                subject: l.subject,
-                type: 'Lectures' as const,
-                uploadedBy: l.faculty || 'Coordinator',
-                link: l.link,
-              }));
-            mappedLectures = showAllUnfiltered ? filteredLectures : filteredLectures.slice(0, 5);
+          if (typeFilter === 'All') {
+            if (reset && lecRes?.ok && lecData?.success && Array.isArray(lecData.lectures)) {
+              const qStr = searchQuery.trim().toLowerCase();
+              const filteredLectures = (lecData.lectures as LectureRecord[])
+                .filter((l) => {
+                  if (!qStr) return true;
+                  return (
+                    String(l.title || '').toLowerCase().includes(qStr) ||
+                    String(l.subject || '').toLowerCase().includes(qStr) ||
+                    String(l.faculty || '').toLowerCase().includes(qStr)
+                  );
+                })
+                .map((l) => ({
+                  id: l.id,
+                  fileName: l.title,
+                  year: l.year || '2nd Year',
+                  branch: l.branch || 'CSE(AI&ML)',
+                  semester: l.semester,
+                  subject: l.subject,
+                  type: 'Lectures' as const,
+                  uploadedBy: l.faculty || 'Coordinator',
+                  link: l.link,
+                }));
+              allMatchedLecturesRef.current = filteredLectures;
+              if (showAllUnfiltered) {
+                mappedLectures = filteredLectures;
+                recentLecturesOffsetRef.current = filteredLectures.length;
+              } else {
+                mappedLectures = filteredLectures.slice(0, 5);
+                recentLecturesOffsetRef.current = mappedLectures.length;
+              }
+            } else if (!reset && !showAllUnfiltered) {
+              const startLec = recentLecturesOffsetRef.current;
+              mappedLectures = allMatchedLecturesRef.current.slice(startLec, startLec + 5);
+              recentLecturesOffsetRef.current = startLec + mappedLectures.length;
+            }
           }
 
           recentServerOffsetRef.current = offset + mappedDocs.length;
-          setHasMoreRecent(Boolean(data.hasMore));
+          const hasMoreLectures =
+            typeFilter === 'All' &&
+            !showAllUnfiltered &&
+            recentLecturesOffsetRef.current < allMatchedLecturesRef.current.length;
+          setHasMoreRecent(Boolean(data.hasMore) || hasMoreLectures);
           if (reset) {
             setRecentMaterials([...mappedDocs, ...mappedLectures]);
           } else {
             setRecentMaterials((prev) => {
               const seen = new Set(prev.map((p) => p.id));
               const newDocs = mappedDocs.filter((m) => !seen.has(m.id));
+              const newLecs = mappedLectures.filter((m) => !seen.has(m.id));
               const existingDocs = prev.filter((p) => p.type !== 'Lectures');
               const existingLectures = prev.filter((p) => p.type === 'Lectures');
-              return [...existingDocs, ...newDocs, ...existingLectures];
+              return [...existingDocs, ...newDocs, ...existingLectures, ...newLecs];
             });
           }
         } else {
@@ -1862,6 +1935,10 @@ export default function AdminPage() {
     setSelectedMaterialIds([]);
     if (!isLoggedIn || activeNav !== 'All Materials') return;
     if (!canFetchMaterials) {
+      recentMaterialsAbortRef.current?.abort();
+      recentMaterialsSeqRef.current += 1;
+      allMatchedLecturesRef.current = [];
+      recentLecturesOffsetRef.current = 0;
       setRecentMaterials([]);
       setHasMoreRecent(false);
       setIsLoadingRecent(false);
@@ -1871,18 +1948,12 @@ export default function AdminPage() {
       fetchRecentMaterialsPage({ reset: true });
     }, searchQuery.trim() ? 250 : 0);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isLoggedIn,
     activeNav,
     canFetchMaterials,
-    typeFilter,
-    yearFilter,
-    branchFilter,
-    semesterFilter,
-    subjectFilter,
     searchQuery,
-    showAllUnfiltered,
+    fetchRecentMaterialsPage,
   ]);
 
   // All Materials view displays files ONLY after all 4 filters (or Search / explicit recent) are active
@@ -1929,6 +2000,7 @@ export default function AdminPage() {
           } catch {}
         }
         showToast(`Lecture renamed to "${rawNewName}"`, 'success');
+        broadcastCombinationSync(editingMaterial.year, editingMaterial.branch, 'lectures');
         setEditingMaterial(null);
         return;
       }
@@ -1966,6 +2038,10 @@ export default function AdminPage() {
                 : 'Notes',
           }),
         });
+        if (res.status === 401) {
+          unauthorizedLogoutRef.current();
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data?.success) {
           showToast(data?.error || 'Failed to rename document on server.', 'error');
@@ -1991,6 +2067,7 @@ export default function AdminPage() {
       }
 
       showToast(`Material renamed to "${displayFileName}"`, 'success');
+      broadcastCombinationSync(editingMaterial.year, editingMaterial.branch, 'documents');
       setEditingMaterial(null);
     } finally {
       setIsSavingMaterialEdit(false);
@@ -2402,6 +2479,7 @@ export default function AdminPage() {
         setMaterials(prev => [newAdminMat, ...prev]);
         setRecentMaterials(prev => [newAdminMat, ...prev]);
         loadedResourcesRef.current.summary = false;
+        broadcastCombinationSync(uploadYear, uploadBranch, 'lectures');
         showToast(`Lecture "${cleanTitle}" published successfully!`, 'success');
 
         setUploadDisplayTitle('');
@@ -2638,6 +2716,16 @@ export default function AdminPage() {
   const buildAdminDirectDownloadUrl = (m: AdminMaterial): string | null => {
     const raw = m.file_url || m.file_path || m.link;
     if (!raw) return null;
+    if (raw.includes('docs.google.com/spreadsheets/d/')) {
+      const sheetId = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/)?.[1];
+      if (sheetId) return `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=xlsx`;
+    } else if (raw.includes('docs.google.com/presentation/d/')) {
+      const slideId = raw.match(/\/presentation\/d\/([a-zA-Z0-9_-]+)/)?.[1];
+      if (slideId) return `https://docs.google.com/presentation/d/${slideId}/export?format=pptx`;
+    } else if (raw.includes('docs.google.com/document/d/')) {
+      const docId = raw.match(/\/document\/d\/([a-zA-Z0-9_-]+)/)?.[1];
+      if (docId) return `https://docs.google.com/document/d/${docId}/export?format=pdf`;
+    }
     const gdriveMatch = raw.match(/^gdrive:\/\/([a-zA-Z0-9_-]+)/);
     const driveMatch =
       gdriveMatch ||
@@ -2705,6 +2793,7 @@ export default function AdminPage() {
             } catch {}
           }
           showToast(`"${fileName}" deleted from database!`, 'success');
+          if (target) broadcastCombinationSync(target.year, target.branch, 'lectures');
           return;
         }
 
@@ -2740,6 +2829,7 @@ export default function AdminPage() {
         deleteCustomUploadedDocument(id);
         unmarkDocCachedOffline(id);
         void removeOfflineFileBlob(id).catch(() => {});
+        if (target) broadcastCombinationSync(target.year, target.branch, 'documents');
 
         if (res.driveDeleted) {
           showToast(`"${fileName}" deleted from Database & Google Drive!`, 'success');
@@ -2863,6 +2953,16 @@ export default function AdminPage() {
 
           // Recompute single-column counter atomically once after bulk deletion
           await syncDashboardSummary(true, true).catch(() => {});
+          const syncedCombos = new Set<string>();
+          targets.forEach((t) => {
+            if (!deletedIds.has(t.id)) return;
+            const scope = t.type === 'Lectures' ? 'lectures' : 'documents';
+            const k = `${t.year}:::${t.branch}:::${scope}`;
+            if (!syncedCombos.has(k)) {
+              syncedCombos.add(k);
+              broadcastCombinationSync(t.year, t.branch, scope);
+            }
+          });
         }
 
         const driveDeletedCount = results.filter((r) => r.success && r.driveDeleted).length;
@@ -3147,96 +3247,102 @@ export default function AdminPage() {
 
   // Handle Admin Logout (Clears secure server session cookie and resets in-memory admin data)
   const handleAdminLogout = async () => {
-    skipNextOverlayHistoryBackRef.current = true;
-    setIsMobileSidebarOpen(false);
-    setShowProfileMenu(false);
-    setPreviewMaterial(null);
-    setDeleteConfirm(null);
-    setIsDeletingConfirm(false);
-    setIsChangePasswordOpen(false);
-    setIsAddCoordOpen(false);
-    setIsAddDriveModalOpen(false);
-    setEditingAdminSubject(null);
-    setEditingMaterial(null);
-    await popAdminOverlayBeforeLeave();
+    if (adminLoggingOutRef.current) return;
+    adminLoggingOutRef.current = true;
     try {
-      await fetch('/api/admin/auth', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ action: 'logout' }),
-      });
-    } catch {}
-    setIsLoggedIn(false);
-    setAdminId('');
-    setPassword('');
-    setShowLoginPassword(false);
-    setLoginError('');
-    recentMaterialsAbortRef.current?.abort();
-    recentMaterialsSeqRef.current += 1;
-    setMaterials([]);
-    setHasSyncedAllMaterials(false);
-    setRecentMaterials([]);
-    recentServerOffsetRef.current = 0;
-    summarySeqRef.current += 1;
-    setHasMoreRecent(false);
-    setAdminIssues([]);
-    setStudentIssues([]);
-    setCoordinatorLogs([]);
-    setCoordinatorLogsTotalInDb(0);
-    setCoordinatorMessages([]);
-    setCoordinators([]);
-    setDriveList([]);
-    setDashboardSummary(null);
-    if (typeof window !== 'undefined') {
+      setIsLoggedIn(false);
+      skipNextOverlayHistoryBackRef.current = true;
+      setIsMobileSidebarOpen(false);
+      setShowProfileMenu(false);
+      setPreviewMaterial(null);
+      setDeleteConfirm(null);
+      setIsDeletingConfirm(false);
+      setIsChangePasswordOpen(false);
+      setIsAddCoordOpen(false);
+      setIsAddDriveModalOpen(false);
+      setEditingAdminSubject(null);
+      setEditingMaterial(null);
+      await popAdminOverlayBeforeLeave();
       try {
-        localStorage.removeItem('notehub_admin_id');
-        localStorage.removeItem('notehub_coordinators');
-        localStorage.removeItem('notehub_supabase_url');
-        localStorage.removeItem('notehub_supabase_anon_key');
-        localStorage.removeItem('notehub_gdrive_webhook_url');
-        localStorage.removeItem('notehub_gdrive_folder_id');
+        await fetch('/api/admin/auth', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ action: 'logout' }),
+        });
       } catch {}
+      setAdminId('');
+      setPassword('');
+      setShowLoginPassword(false);
+      setLoginError('');
+      recentMaterialsAbortRef.current?.abort();
+      recentMaterialsSeqRef.current += 1;
+      setMaterials([]);
+      setHasSyncedAllMaterials(false);
+      setRecentMaterials([]);
+      recentServerOffsetRef.current = 0;
+      summarySeqRef.current += 1;
+      setHasMoreRecent(false);
+      setAdminIssues([]);
+      setStudentIssues([]);
+      setCoordinatorLogs([]);
+      setCoordinatorLogsTotalInDb(0);
+      setCoordinatorMessages([]);
+      setCoordinators([]);
+      setDriveList([]);
+      setDashboardSummary(null);
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.removeItem('notehub_admin_id');
+          localStorage.removeItem('notehub_coordinators');
+          localStorage.removeItem('notehub_supabase_url');
+          localStorage.removeItem('notehub_supabase_anon_key');
+          localStorage.removeItem('notehub_gdrive_webhook_url');
+          localStorage.removeItem('notehub_gdrive_folder_id');
+        } catch {}
+      }
+      setEditingCoord(null);
+      setShowCoordPassword(false);
+      setCoordModalError(null);
+      setCoordForm({
+        name: '',
+        mobile_number: '',
+        branch: 'CSE(AI&ML)',
+        year: '2nd Year',
+        password: '',
+        status: 'Active',
+      });
+      setSubjYear('');
+      setSubjBranch('');
+      setSubjSemester('');
+      setUploadYear('');
+      setUploadBranch('');
+      setUploadSemester('');
+      setUploadType('');
+      setUploadSubject('');
+      setUploadDisplayTitle('');
+      setUploadLectureLink('');
+      setUploadOwnerName('');
+      setSelectedUploadFile(null);
+      if (uploadFileInputRef.current) {
+        uploadFileInputRef.current.value = '';
+      }
+      loadedResourcesRef.current = {
+        summary: false,
+        materials: false,
+        coordinators: false,
+        issues: false,
+        studentIssues: false,
+        coordinatorLogs: false,
+        coordinatorMessages: false,
+        subjects: false,
+        drives: false,
+        status: false,
+      };
+    } finally {
+      adminLoggingOutRef.current = false;
     }
-    setEditingCoord(null);
-    setShowCoordPassword(false);
-    setCoordModalError(null);
-    setCoordForm({
-      name: '',
-      mobile_number: '',
-      branch: 'CSE(AI&ML)',
-      year: '2nd Year',
-      password: '',
-      status: 'Active',
-    });
-    setSubjYear('');
-    setSubjBranch('');
-    setSubjSemester('');
-    setUploadYear('');
-    setUploadBranch('');
-    setUploadSemester('');
-    setUploadType('');
-    setUploadSubject('');
-    setUploadDisplayTitle('');
-    setUploadLectureLink('');
-    setUploadOwnerName('');
-    setSelectedUploadFile(null);
-    if (uploadFileInputRef.current) {
-      uploadFileInputRef.current.value = '';
-    }
-    loadedResourcesRef.current = {
-      summary: false,
-      materials: false,
-      coordinators: false,
-      issues: false,
-      studentIssues: false,
-      coordinatorLogs: false,
-      coordinatorMessages: false,
-      subjects: false,
-      drives: false,
-      status: false,
-    };
   };
 
   unauthorizedLogoutRef.current = handleAdminLogout;
@@ -3299,6 +3405,13 @@ export default function AdminPage() {
         }
         return;
       }
+      if (isDeletingConfirmRef.current) {
+        if (typeof window !== 'undefined' && window.history.state?.modal !== 'admin-overlay') {
+          window.history.pushState({ modal: 'admin-overlay' }, '');
+          hasPushedAdminOverlayRef.current = true;
+        }
+        return;
+      }
       hasPushedAdminOverlayRef.current = false;
       setShowProfileMenu(false);
       setIsMobileSidebarOpen(false);
@@ -3308,9 +3421,7 @@ export default function AdminPage() {
       setIsAddCoordOpen(false);
       setIsAddDriveModalOpen(false);
       setIsChangePasswordOpen(false);
-      if (!isDeletingConfirmRef.current) {
-        setDeleteConfirm(null);
-      }
+      setDeleteConfirm(null);
     };
     window.addEventListener('popstate', handlePopState);
     return () => {
@@ -4039,6 +4150,7 @@ export default function AdminPage() {
                 {activeNav === 'Manage by Year' && 'Year-wise breakdown of branches, coordinators, subjects, and labs'}
                 {activeNav === 'Manage by Branch' && 'Branch & group-wise breakdown across academic years, coordinators, subjects, and labs'}
                 {activeNav === 'Add Subject' && 'Add, rename, or remove subjects across years, branches, and semesters'}
+                {activeNav === 'Talking Coordinator' && 'Direct encrypted chat and live message history with branch coordinators'}
                 {activeNav !== 'Dashboard' &&
                   activeNav !== 'All Materials' &&
                   activeNav !== 'Coordinators' &&
@@ -4050,6 +4162,7 @@ export default function AdminPage() {
                   activeNav !== 'Manage by Year' &&
                   activeNav !== 'Manage by Branch' &&
                   activeNav !== 'Add Subject' &&
+                  activeNav !== 'Talking Coordinator' &&
                   'Manage your portal preferences and configuration'}
               </p>
             </div>
@@ -4775,13 +4888,15 @@ export default function AdminPage() {
                             className="rounded border-slate-300 text-indigo-600 cursor-pointer w-4 h-4" 
                           />
                         </td>
-                        <td className="py-3.5 px-3 font-semibold text-slate-800 flex items-center space-x-2.5">
-                          <div className={`w-7 h-7 rounded-lg font-bold text-[9px] flex items-center justify-center shrink-0 border ${badgeClasses}`}>
-                            {badgeLabel}
+                        <td className="py-3.5 px-3 font-semibold text-slate-800">
+                          <div className="flex items-center space-x-2.5">
+                            <div className={`w-7 h-7 rounded-lg font-bold text-[9px] flex items-center justify-center shrink-0 border ${badgeClasses}`}>
+                              {badgeLabel}
+                            </div>
+                            <span className="truncate max-w-[200px]" title={m.fileName}>
+                              {m.fileName}
+                            </span>
                           </div>
-                          <span className="truncate max-w-[200px]" title={m.fileName}>
-                            {m.fileName}
-                          </span>
                         </td>
                         <td className="py-3.5 px-3 text-slate-700 whitespace-nowrap">
                           <span>{m.year}</span>
@@ -5518,7 +5633,7 @@ export default function AdminPage() {
                     <p className="text-xs text-slate-500 font-medium">Total Documents</p>
                     <div className="flex items-baseline space-x-2 mt-0.5">
                       <span className="text-2xl font-black text-slate-900">
-                        {materials.filter(m => m.type !== 'Lectures').length}
+                        {isLoadingMaterials && materials.length === 0 ? '...' : materials.filter(m => m.type !== 'Lectures').length}
                       </span>
                       <span className="text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full">
                         Notes, PYQs &amp; Lab Manuals
@@ -5538,7 +5653,7 @@ export default function AdminPage() {
                     <p className="text-xs text-slate-500 font-medium">Video Lectures</p>
                     <div className="flex items-baseline space-x-2 mt-0.5">
                       <span className="text-2xl font-black text-slate-900">
-                        {materials.filter(m => m.type === 'Lectures').length}
+                        {isLoadingMaterials && materials.length === 0 ? '...' : materials.filter(m => m.type === 'Lectures').length}
                       </span>
                       <span className="text-[10px] font-bold text-purple-600 bg-purple-50 px-2 py-0.5 rounded-full">
                         Links
@@ -6750,9 +6865,9 @@ export default function AdminPage() {
 
                       {semSubjs.length > 0 && (
                         <div className="flex flex-wrap gap-1.5 pt-1">
-                          {semSubjs.slice(0, 6).map((s) => (
+                          {semSubjs.slice(0, 6).map((s, sIdx) => (
                             <span
-                              key={`${s.title}-${s.code}`}
+                              key={`${yr}-${s.title}-${s.code}-${sIdx}`}
                               className={`text-[10px] font-semibold px-2 py-0.5 rounded-lg ${
                                 s.category === 'Lab'
                                   ? 'bg-emerald-50 text-emerald-700'
@@ -8397,12 +8512,15 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                 type="button"
                 disabled={isDeletingConfirm}
                 onClick={async () => {
+                  if (adminDeleteInFlightRef.current) return;
+                  adminDeleteInFlightRef.current = true;
                   setIsDeletingConfirm(true);
                   try {
                     await deleteConfirm.onConfirm();
                   } catch (err: unknown) {
                     showToast(err instanceof Error && err.message ? err.message : 'Action failed. Please check your connection and try again.', 'error');
                   } finally {
+                    adminDeleteInFlightRef.current = false;
                     setIsDeletingConfirm(false);
                     setDeleteConfirm(null);
                   }

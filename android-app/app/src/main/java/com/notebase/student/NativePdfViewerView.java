@@ -423,33 +423,33 @@ public class NativePdfViewerView extends View {
     }
 
     private void closeDocumentInternal(boolean invalidateView) {
-        documentGeneration++;
+        final PdfRenderer rendererToClose;
+        final ParcelFileDescriptor pfdToClose;
+        synchronized (rendererLock) {
+            documentGeneration++;
+            rendererToClose = this.pdfRenderer;
+            pfdToClose = this.fileDescriptor;
+            this.pdfRenderer = null;
+            this.fileDescriptor = null;
+            this.pageCount = 0;
+            this.pageNaturalWidths = new int[0];
+            this.pageNaturalHeights = new int[0];
+            this.pageTops = new float[0];
+            this.pageHeights = new float[0];
+            this.scaleFactor = 1.0f;
+            this.offsetX = 0f;
+            this.offsetY = 0f;
+            this.cachePressureRetries = 0;
+            this.downgradeTierOnSmallCache = false;
+            this.currentDesiredTier = 1;
+            this.renderGeneration++;
+            this.inFlightKeys.clear();
+        }
         mainHandler.removeCallbacks(hideHudRunnable);
         mainHandler.removeCallbacks(settledRerenderRunnable);
         mainHandler.removeCallbacks(cachePressureRetryRunnable);
         cachePressureRetryScheduled = false;
-        cachePressureRetries = 0;
-        downgradeTierOnSmallCache = false;
         scroller.forceFinished(true);
-
-        final PdfRenderer rendererToClose = this.pdfRenderer;
-        final ParcelFileDescriptor pfdToClose = this.fileDescriptor;
-
-        this.pdfRenderer = null;
-        this.fileDescriptor = null;
-        this.pageCount = 0;
-        this.pageNaturalWidths = new int[0];
-        this.pageNaturalHeights = new int[0];
-        this.pageTops = new float[0];
-        this.pageHeights = new float[0];
-        this.scaleFactor = 1.0f;
-        this.offsetX = 0f;
-        this.offsetY = 0f;
-        this.cachePressureRetries = 0;
-        this.downgradeTierOnSmallCache = false;
-        this.currentDesiredTier = 1;
-        this.renderGeneration++;
-        this.inFlightKeys.clear();
         evictAllCacheQuietly();
 
         closeQuietlyOnExecutor(rendererToClose, pfdToClose);
@@ -862,9 +862,14 @@ public class NativePdfViewerView extends View {
                 }
                 if (gen == documentGeneration && rGen == renderGeneration && rendered != null && !rendered.isRecycled()) {
                     if (shouldRelayout && pageIndex < pageNaturalWidths.length && pageIndex < pageNaturalHeights.length) {
+                        float prevPageTop = pageIndex < pageTops.length ? pageTops[pageIndex] : 0f;
                         pageNaturalWidths[pageIndex] = finalUpdatedW;
                         pageNaturalHeights[pageIndex] = finalUpdatedH;
                         recomputePageLayout(getWidth());
+                        float nextPageTop = pageIndex < pageTops.length ? pageTops[pageIndex] : prevPageTop;
+                        if (prevPageTop * scaleFactor < offsetY) {
+                            offsetY += (nextPageTop - prevPageTop) * scaleFactor;
+                        }
                         clampOffsets();
                     }
                     bitmapCache.put(key, rendered);

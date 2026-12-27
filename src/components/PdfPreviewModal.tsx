@@ -59,7 +59,9 @@ import {
 } from '../lib/offlineCache';
 import { copyToClipboard } from '../lib/clipboard';
 import { useNoteBaseTheme } from '../lib/theme';
+import { parsePptxBlob, type PptxPresentationData } from '../lib/pptxParser';
 import DarkPdfCanvasViewer from './DarkPdfCanvasViewer';
+import UniversalFileViewer from './UniversalFileViewer';
 
 export interface PdfPreviewDoc {
   id: string;
@@ -157,15 +159,18 @@ function looksLikeDriveInterstitialHtml(text: string): boolean {
 
 function getDocExtension(doc?: PdfPreviewDoc | null): string {
   if (!doc) return '';
+  for (const raw of [doc.file_url, doc.file_path, doc.title]) {
+    if (!raw) continue;
+    const lower = raw.toLowerCase();
+    if (lower.includes('docs.google.com/spreadsheets/d/')) return 'xlsx';
+    if (lower.includes('docs.google.com/presentation/d/')) return 'pptx';
+    if (lower.includes('docs.google.com/document/d/')) return 'pdf';
+  }
   for (const raw of [doc.title, doc.file_url, doc.file_path]) {
     if (!raw) continue;
     const clean = raw.split('#')[0].split('?')[0];
     const ext = getFileExtension(clean);
     if (ext && isAllowedExtension(ext)) return ext;
-    const lower = raw.toLowerCase();
-    if (lower.includes('docs.google.com/spreadsheets/d/')) return 'xlsx';
-    if (lower.includes('docs.google.com/presentation/d/')) return 'pptx';
-    if (lower.includes('docs.google.com/document/d/')) return 'pdf';
   }
   return '';
 }
@@ -250,6 +255,7 @@ export default function PdfPreviewModal({
   onWebLoaded,
 }: PdfPreviewModalProps) {
   const [useWebPdfFallback, setUseWebPdfFallback] = useState(false);
+  const [allowOnlineEmbedFallback, setAllowOnlineEmbedFallback] = useState(false);
   const [isIframeLoading, setIsIframeLoading] = useState(true);
   const [nativePdfProgress, setNativePdfProgress] = useState(0);
   const [zoomLevel, setZoomLevel] = useState(100);
@@ -260,6 +266,7 @@ export default function PdfPreviewModal({
   const [excelSheets, setExcelSheets] = useState<Array<{ name: string; rows: string[][]; truncated?: boolean }> | null>(null);
   const [activeExcelSheetIdx, setActiveExcelSheetIdx] = useState(0);
   const [wordDocData, setWordDocData] = useState<{ html: string; plainText: string; wordCount: number } | null>(null);
+  const [pptxData, setPptxData] = useState<PptxPresentationData | null>(null);
   const [hasOfflineWordCopy, setHasOfflineWordCopy] = useState(false);
   const [textCopied, setTextCopied] = useState(false);
   const [isHtmlOfflineCached, setIsHtmlOfflineCached] = useState(false);
@@ -282,6 +289,9 @@ export default function PdfPreviewModal({
   docDarkActiveRef.current = docDarkActive;
   const modalRootRef = useRef<HTMLDivElement>(null);
   const enteredNativeFsRef = useRef(false);
+  const lastLoadedDocIdRef = useRef<string | null>(null);
+  const docRef = useRef(doc);
+  docRef.current = doc;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -306,12 +316,19 @@ export default function PdfPreviewModal({
   const geminiCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    return () => {
+      pptxData?.dispose();
+    };
+  }, [pptxData]);
+
+  useEffect(() => {
     setImageFallbackStep(0);
     setHtmlContent(null);
     setTextContent(null);
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
     setWordDocData(null);
+    setPptxData(null);
     setHasOfflineWordCopy(false);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
@@ -623,12 +640,14 @@ export default function PdfPreviewModal({
   }, [doc]);
 
   useEffect(() => {
-    if (!doc) {
+    const currentDoc = docRef.current;
+    if (!currentDoc) {
+      lastLoadedDocIdRef.current = null;
       if (!isCachedMimeResolved) {
-      return;
-    }
+        return;
+      }
 
-    zoomLevelFloatRef.current = 100;
+      zoomLevelFloatRef.current = 100;
       setZoomLevel(100);
       setPanPosition({ x: 0, y: 0 });
       setNativePdfProgress(0);
@@ -638,12 +657,14 @@ export default function PdfPreviewModal({
       setExcelSheets(null);
       setActiveExcelSheetIdx(0);
       setWordDocData(null);
+      setPptxData(null);
       setTextCopied(false);
       setIsHtmlOfflineCached(false);
       setPreviewError(null);
       setOfflineBlobUrl(null);
       setOfflinePdfBlob(null);
       setUseWebPdfFallback(false);
+      setAllowOnlineEmbedFallback(false);
       setIsIframeLoading(false);
       return;
     }
@@ -652,9 +673,19 @@ export default function PdfPreviewModal({
       return;
     }
 
-    zoomLevelFloatRef.current = 100;
-    setZoomLevel(100);
-    setPanPosition({ x: 0, y: 0 });
+    const doc = currentDoc;
+    const docIdChanged = lastLoadedDocIdRef.current !== doc.id;
+    lastLoadedDocIdRef.current = doc.id;
+
+    if (docIdChanged) {
+      zoomLevelFloatRef.current = 100;
+      setZoomLevel(100);
+      setPanPosition({ x: 0, y: 0 });
+      setDocDarkOverride(null);
+      setIsReaderFullscreen(false);
+      enteredNativeFsRef.current = false;
+    }
+
     setNativePdfProgress(0);
     setImageFallbackStep(0);
     setHtmlContent(null);
@@ -662,17 +693,16 @@ export default function PdfPreviewModal({
     setExcelSheets(null);
     setActiveExcelSheetIdx(0);
     setWordDocData(null);
+    setPptxData(null);
     setHasOfflineWordCopy(false);
     setTextCopied(false);
     setIsHtmlOfflineCached(false);
     setPreviewError(null);
     setUseWebPdfFallback(false);
+    setAllowOnlineEmbedFallback(false);
     setIsIframeLoading(false);
-    setDocDarkOverride(null);
     setDarkPdfCanvasFallback(false);
     setGeminiContextCopied(false);
-    setIsReaderFullscreen(false);
-    enteredNativeFsRef.current = false;
 
     let cancelled = false;
     let activeObjectUrl: string | null = null;
@@ -1053,14 +1083,16 @@ export default function PdfPreviewModal({
               direct.mimeType || 'image/png',
               doc.title
             );
-            if (saved && !cancelled) {
-              markDocAsCachedOffline(doc.id);
+            if (!cancelled) {
+              if (saved) {
+                markDocAsCachedOffline(doc.id);
+              }
               const objUrl = URL.createObjectURL(direct.blob);
               activeObjectUrl = objUrl;
               setOfflineBlobUrl(objUrl);
               setPreviewError(null);
               setIsIframeLoading(false);
-              onWebLoadedRef.current?.(doc.id, true);
+              onWebLoadedRef.current?.(doc.id, Boolean(saved));
             }
           }
           return;
@@ -1180,8 +1212,12 @@ export default function PdfPreviewModal({
             }
           }
         }
-        if (!cancelled && !htmlEmbedCheck) {
-          setIsIframeLoading(false);
+        if (!cancelled) {
+          if (htmlEmbedCheck) {
+            setAllowOnlineEmbedFallback(true);
+          } else {
+            setIsIframeLoading(false);
+          }
         }
       })();
 
@@ -1284,11 +1320,15 @@ export default function PdfPreviewModal({
           }
         }
 
-        if (!embedCheck && !cancelled) {
-          setIsIframeLoading(false);
-          setPreviewError(
-            'Inline preview is restricted for this external URL. Use Download or Open externally.'
-          );
+        if (!cancelled) {
+          if (embedCheck) {
+            setAllowOnlineEmbedFallback(true);
+          } else {
+            setIsIframeLoading(false);
+            setPreviewError(
+              'Inline preview is restricted for this external URL. Use Download or Open externally.'
+            );
+          }
         }
       })();
 
@@ -1335,6 +1375,15 @@ export default function PdfPreviewModal({
             const parsedWord = await parseWordBlob(sourceBlob);
             if (parsedWord && !cancelled) {
               setWordDocData(parsedWord);
+              setPreviewError(null);
+              setIsIframeLoading(false);
+              return true;
+            }
+          }
+          if (fileCategory === 'pptx') {
+            const parsedDeck = await parsePptxBlob(sourceBlob);
+            if (parsedDeck && !cancelled) {
+              setPptxData(parsedDeck);
               setPreviewError(null);
               setIsIframeLoading(false);
               return true;
@@ -1393,6 +1442,7 @@ export default function PdfPreviewModal({
           if (direct && !cancelled && direct.blob.size > 0) {
             const resolvedDirectMime =
               direct.mimeType &&
+              direct.mimeType !== 'application/zip' &&
               direct.mimeType !== 'application/octet-stream' &&
               direct.mimeType !== 'binary/octet-stream'
                 ? direct.mimeType
@@ -1414,11 +1464,15 @@ export default function PdfPreviewModal({
             }
           }
         }
-        if (!officeEmbedCheck && rawUrl && !parsedOfficeInline && !cancelled) {
-          setIsIframeLoading(false);
-          setPreviewError(
-            'Inline preview is unavailable for this external URL. Use Download or Open externally.'
-          );
+        if (!cancelled && !parsedOfficeInline) {
+          if (officeEmbedCheck) {
+            setAllowOnlineEmbedFallback(true);
+          } else if (rawUrl) {
+            setIsIframeLoading(false);
+            setPreviewError(
+              'Inline preview is unavailable for this external URL. Use Download or Open externally.'
+            );
+          }
         }
       })();
 
@@ -1449,6 +1503,8 @@ export default function PdfPreviewModal({
           } else if (rawUrl && !trustedEmbedUrl) {
             setIsIframeLoading(false);
             setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+          } else if (trustedEmbedUrl) {
+            setAllowOnlineEmbedFallback(true);
           }
           return;
         }
@@ -1484,6 +1540,7 @@ export default function PdfPreviewModal({
             setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
             return;
           }
+          setAllowOnlineEmbedFallback(true);
           return;
         }
         if (!isApp && rawUrl && desktopBridgeActive) {
@@ -1547,13 +1604,20 @@ export default function PdfPreviewModal({
               }
               onWebLoadedRef.current?.(doc.id, true);
             }
-          } else if (!trustedEmbedUrl && !cancelled) {
-            setIsIframeLoading(false);
-            setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+          } else if (!cancelled) {
+            if (trustedEmbedUrl) {
+              setAllowOnlineEmbedFallback(true);
+            } else {
+              setIsIframeLoading(false);
+              setPreviewError('Inline preview is restricted for this external URL. Use Download or Open in new tab.');
+            }
           }
           return;
         }
         // Fallback offline PDF cache inside app via direct Google Drive download (zero Vercel traffic)
+        if (!cancelled && trustedEmbedUrl) {
+          setAllowOnlineEmbedFallback(true);
+        }
         if (rawUrl && activeBridge?.fetchDirectDriveBase64) {
           const direct = await fetchViaAndroidDirectDrive(cacheFetchUrl);
           if (direct && !cancelled && direct.blob.size > 0) {
@@ -1628,6 +1692,7 @@ export default function PdfPreviewModal({
           setPreviewError('Inline preview is restricted for this external URL. Use Download or Open externally.');
           return;
         }
+        setAllowOnlineEmbedFallback(true);
         setIsIframeLoading(true);
       };
 
@@ -1676,7 +1741,7 @@ export default function PdfPreviewModal({
       cleanupEffect();
       cleanupNativeListeners?.();
     };
-  }, [doc, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved, docExtension, desktopBridgeActive]);
+  }, [doc?.id, doc?.file_url, doc?.file_path, doc?.title, doc?.type, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved, docExtension, desktopBridgeActive]);
 
   // Sync client-side native Android PDF dark mode whenever doc or reader toggle changes
   useEffect(() => {
@@ -1734,7 +1799,8 @@ export default function PdfPreviewModal({
       htmlContent !== null ||
       textContent !== null ||
       (excelSheets && excelSheets.length > 0) ||
-      wordDocData !== null
+      wordDocData !== null ||
+      (pptxData && pptxData.slides.length > 0)
   );
   const isPyq = doc.type === 'PYQ' || doc.type === 'PYQs';
   const isLabManual = doc.type === 'Lab Manual';
@@ -1790,6 +1856,35 @@ export default function PdfPreviewModal({
       setPanPosition((p) => (next <= 100 ? { x: 0, y: 0 } : clampPan(p.x, p.y, next)));
       return next;
     });
+  };
+
+  const handlePreviewImageLoad = () => {
+    setIsIframeLoading(false);
+    onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
+  };
+
+  const handlePreviewImageError = () => {
+    if (offlineBlobUrl) {
+      URL.revokeObjectURL(offlineBlobUrl);
+      setOfflineBlobUrl(null);
+      unmarkDocCachedOffline(doc.id);
+      removeOfflineFileBlob(doc.id).catch(() => {});
+      if (!isDeviceOffline() && imageCandidates.length > 0) {
+        setImageFallbackStep(0);
+        return;
+      }
+      setIsIframeLoading(false);
+      setPreviewError('Cached image could not be decoded offline.');
+      return;
+    }
+    if (imageFallbackStep < imageCandidates.length - 1) {
+      setImageFallbackStep((s) => s + 1);
+    } else if (driveFileId && trustedFallbackEmbedUrl) {
+      setImageFallbackStep(imageCandidates.length);
+    } else {
+      setIsIframeLoading(false);
+      setPreviewError('Image could not be loaded for inline preview.');
+    }
   };
 
   const buildGeminiContextText = (): string => {
@@ -1915,6 +2010,35 @@ export default function PdfPreviewModal({
     Boolean(offlineBlobUrl) &&
     fileCategory === 'pdf' &&
     !darkPdfCanvasFallback;
+  const showPptxDeck = Boolean(
+    fileCategory === 'pptx' && pptxData && pptxData.slides.length > 0
+  );
+  const usesUniversalDockedViewer = Boolean(
+    hasPdfSource &&
+      !isLecturePreview &&
+      !previewError &&
+      !useInteractiveDesktopPdfCanvas &&
+      (isDesktopApp || showPptxDeck)
+  );
+  const universalViewerCategory: 'pptx' | 'image' | 'word' | 'excel' | 'text' | 'html' | 'other' =
+    fileCategory === 'pptx' ||
+    fileCategory === 'image' ||
+    fileCategory === 'word' ||
+    fileCategory === 'excel' ||
+    fileCategory === 'text' ||
+    fileCategory === 'html'
+      ? fileCategory
+      : 'other';
+  const universalDarkFilter =
+    universalViewerCategory === 'word' ||
+    universalViewerCategory === 'excel' ||
+    universalViewerCategory === 'text'
+      ? ''
+      : universalViewerCategory === 'image' && !usingDriveIframeFallbackForImage
+      ? docImageDarkFilter || ''
+      : universalViewerCategory === 'html' || showPptxDeck
+      ? docHtmlDarkFilter || ''
+      : docEmbedDarkFilter || '';
 
   return (
     <div
@@ -1924,13 +2048,13 @@ export default function PdfPreviewModal({
           ? 'p-0'
           : 'pt-[max(env(safe-area-inset-top),0.75rem)] pb-[max(env(safe-area-inset-bottom),0.75rem)] px-2.5 sm:p-4 md:p-0'
       } animate-in fade-in duration-200 overflow-hidden ${
-        fileCategory === 'html' || fileCategory === 'text' || fileCategory === 'word' || isCsvDoc || (isDesktopApp && fileCategory === 'pdf') ? '' : 'select-none'
+        fileCategory === 'html' || fileCategory === 'text' || fileCategory === 'word' || isCsvDoc || (isDesktopApp && hasPdfSource && !isLecturePreview) ? '' : 'select-none'
       }`}
     >
       {/* Framed Container: Card overlay on mobile/tablet, full-screen edge-to-edge reader on Laptop/PC */}
       <div className="w-full h-full max-h-full max-w-5xl md:max-w-none rounded-2xl sm:rounded-3xl md:rounded-none border-2 sm:border-[3px] md:border-0 border-slate-700 bg-white shadow-2xl overflow-hidden flex flex-col relative z-10">
-        {/* Compact Top Bar when in Desktop Fullscreen without interactive PDF canvas toolbar */}
-        {isReaderFullscreen && !(useInteractiveDesktopPdfCanvas && isDesktopApp) && (
+        {/* Compact Top Bar when in Desktop Fullscreen without interactive docked viewer toolbar */}
+        {isReaderFullscreen && !(isDesktopApp && (useInteractiveDesktopPdfCanvas || usesUniversalDockedViewer)) && (
           <div
             className={`px-4 py-1.5 border-b flex items-center justify-between gap-2 shrink-0 z-30 select-none ${
               docDarkActive ? 'bg-zinc-950 border-zinc-800 text-zinc-100' : 'bg-white border-slate-200 text-slate-800'
@@ -1952,7 +2076,7 @@ export default function PdfPreviewModal({
                   <span>{docDarkActive ? 'White' : 'Dark'}</span>
                 </button>
               )}
-              {fileCategory === 'image' && hasPdfSource && (
+              {fileCategory === 'image' && hasPdfSource && !usesUniversalDockedViewer && (
                 <div
                   className={`inline-flex items-center rounded-xl p-0.5 ${
                     docDarkActive ? 'bg-zinc-900 border border-zinc-800' : 'bg-slate-100 border border-slate-200'
@@ -2090,7 +2214,7 @@ export default function PdfPreviewModal({
                 <span className="hidden sm:inline">{docDarkActive ? 'White' : 'Dark'}</span>
               </button>
             )}
-            {fileCategory === 'image' && hasPdfSource && (
+            {fileCategory === 'image' && hasPdfSource && !usesUniversalDockedViewer && (
               <div className="hidden md:inline-flex items-center bg-slate-200/70 rounded-xl p-0.5 mr-1">
                 <button
                   type="button"
@@ -2171,15 +2295,15 @@ export default function PdfPreviewModal({
         {/* FILE VIEWER BODY */}
         <div
           ref={pdfContainerRef}
-          onTouchStart={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchStart : undefined}
-          onTouchMove={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchMove : undefined}
-          onTouchEnd={fileCategory === 'image' && !usingDriveIframeFallbackForImage ? handlePdfTouchEnd : undefined}
+          onTouchStart={fileCategory === 'image' && !usingDriveIframeFallbackForImage && !usesUniversalDockedViewer ? handlePdfTouchStart : undefined}
+          onTouchMove={fileCategory === 'image' && !usingDriveIframeFallbackForImage && !usesUniversalDockedViewer ? handlePdfTouchMove : undefined}
+          onTouchEnd={fileCategory === 'image' && !usingDriveIframeFallbackForImage && !usesUniversalDockedViewer ? handlePdfTouchEnd : undefined}
           className={`flex-1 w-full h-full relative flex flex-col ${
             docDarkActive && !isLecturePreview ? 'bg-black' : 'bg-slate-100'
           } ${
-            fileCategory === 'image' && !usingDriveIframeFallbackForImage
+            fileCategory === 'image' && !usingDriveIframeFallbackForImage && !usesUniversalDockedViewer
               ? 'overflow-hidden select-none'
-              : useInteractiveDesktopPdfCanvas
+              : useInteractiveDesktopPdfCanvas || usesUniversalDockedViewer
               ? isDesktopApp
                 ? 'overflow-hidden select-text'
                 : 'overflow-hidden select-none'
@@ -2187,7 +2311,7 @@ export default function PdfPreviewModal({
           }`}
           style={{
             touchAction:
-              fileCategory === 'image' && !usingDriveIframeFallbackForImage ? 'none' : 'auto',
+              fileCategory === 'image' && !usingDriveIframeFallbackForImage && !usesUniversalDockedViewer ? 'none' : 'auto',
           }}
         >
           {hasPdfSource ? (
@@ -2241,15 +2365,29 @@ export default function PdfPreviewModal({
               )}
 
               {previewError ? (
-                <div className="flex-1 p-6 sm:p-14 flex flex-col items-center justify-center text-center space-y-4 bg-slate-50">
-                  <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center shadow-sm">
+                <div
+                  className={`flex-1 p-6 sm:p-14 flex flex-col items-center justify-center text-center space-y-4 ${
+                    docDarkActive ? 'bg-zinc-950 text-zinc-100' : 'bg-slate-50 text-slate-900'
+                  }`}
+                >
+                  <div
+                    className={`w-12 h-12 rounded-2xl flex items-center justify-center shadow-sm ${
+                      docDarkActive ? 'bg-amber-950/60 text-amber-400' : 'bg-amber-100 text-amber-600'
+                    }`}
+                  >
                     <AlertCircle className="w-6 h-6" />
                   </div>
                   <div className="space-y-1.5 max-w-md">
-                    <h4 className="text-sm sm:text-base font-bold text-slate-900">
+                    <h4
+                      className={`text-sm sm:text-base font-bold ${
+                        docDarkActive ? 'text-zinc-100' : 'text-slate-900'
+                      }`}
+                    >
                       Could Not Render Preview Inline
                     </h4>
-                    <p className="text-xs text-slate-500 leading-relaxed">{previewError}</p>
+                    <p className={`text-xs leading-relaxed ${docDarkActive ? 'text-zinc-400' : 'text-slate-500'}`}>
+                      {previewError}
+                    </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2.5">
                     {onDownload && (
@@ -2266,7 +2404,11 @@ export default function PdfPreviewModal({
                       <button
                         type="button"
                         onClick={() => openSafeExternalUrl(rawSourceUrl)}
-                        className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                        className={`inline-flex items-center space-x-2 px-4 py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
+                          docDarkActive
+                            ? 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200'
+                            : 'bg-white hover:bg-slate-100 border-slate-200 text-slate-700'
+                        }`}
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
                         <span>Open in External App</span>
@@ -2274,101 +2416,78 @@ export default function PdfPreviewModal({
                     )}
                   </div>
                 </div>
-              ) : fileCategory === 'image' ? (
-                <>
-                  <div
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel / 100})`,
-                      transformOrigin: 'center center',
-                      transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
-                    }}
-                    className={`flex-1 w-full h-full flex items-center justify-center p-2 sm:p-6 ${
-                      docDarkActive ? 'bg-black' : 'bg-slate-900/95'
-                    }`}
-                  >
-                    {usingDriveIframeFallbackForImage ? (
-                      <iframe
-                        src={trustedFallbackEmbedUrl || undefined}
-                        title={doc.title}
-                        loading="eager"
-                        sandbox="allow-scripts allow-same-origin allow-popups"
-                        referrerPolicy="no-referrer"
-                        onLoad={() => {
-                          setIsIframeLoading(false);
-                          onWebLoaded?.(doc.id, false);
+              ) : (() => {
+                const renderStandardDocumentBody = () =>
+                  fileCategory === 'image' ? (
+                    <>
+                      <div
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel / 100})`,
+                          transformOrigin: 'center center',
+                          transition: isDraggingPan ? 'none' : 'transform 0.08s ease-out',
                         }}
-                        style={docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
-                        className="w-full h-full flex-1 border-0 bg-white rounded-lg"
-                      />
-                    ) : currentImageSrc ? (
-                      <Image
-                        src={currentImageSrc}
-                        alt={doc.title}
-                        width={1200}
-                        height={1600}
-                        unoptimized
-                        draggable={false}
-                        style={docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
-                        onLoad={() => {
-                          setIsIframeLoading(false);
-                          onWebLoaded?.(doc.id, Boolean(offlineBlobUrl));
-                        }}
-                        onError={() => {
-                          if (offlineBlobUrl) {
-                            URL.revokeObjectURL(offlineBlobUrl);
-                            setOfflineBlobUrl(null);
-                            unmarkDocCachedOffline(doc.id);
-                            removeOfflineFileBlob(doc.id).catch(() => {});
-                            if (!isDeviceOffline() && imageCandidates.length > 0) {
-                              setImageFallbackStep(0);
-                              return;
-                            }
-                            setIsIframeLoading(false);
-                            setPreviewError('Cached image could not be decoded offline.');
-                            return;
-                          }
-                          if (imageFallbackStep < imageCandidates.length - 1) {
-                            setImageFallbackStep((s) => s + 1);
-                          } else if (driveFileId && trustedFallbackEmbedUrl) {
-                            setImageFallbackStep(imageCandidates.length);
-                          } else {
-                            setIsIframeLoading(false);
-                            setPreviewError('Image could not be loaded for inline preview.');
-                          }
-                        }}
-                        className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg shadow-xl select-none"
-                      />
-                    ) : null}
-                  </div>
+                        className={`flex-1 w-full h-full flex items-center justify-center p-2 sm:p-6 ${
+                          docDarkActive ? 'bg-black' : 'bg-slate-900/95'
+                        }`}
+                      >
+                        {usingDriveIframeFallbackForImage ? (
+                          <iframe
+                            src={trustedFallbackEmbedUrl || undefined}
+                            title={doc.title}
+                            loading="eager"
+                            sandbox="allow-scripts allow-same-origin allow-popups"
+                            referrerPolicy="no-referrer"
+                            onLoad={() => {
+                              setIsIframeLoading(false);
+                              onWebLoaded?.(doc.id, false);
+                            }}
+                            style={!usesUniversalDockedViewer && docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
+                            className="w-full h-full flex-1 border-0 bg-white rounded-lg"
+                          />
+                        ) : currentImageSrc ? (
+                          <Image
+                            src={currentImageSrc}
+                            alt={doc.title}
+                            width={1200}
+                            height={1600}
+                            unoptimized
+                            draggable={false}
+                            style={!usesUniversalDockedViewer && docImageDarkFilter ? { filter: docImageDarkFilter } : undefined}
+                            onLoad={handlePreviewImageLoad}
+                            onError={handlePreviewImageError}
+                            className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg shadow-xl select-none"
+                          />
+                        ) : null}
+                      </div>
 
-                  {!usingDriveIframeFallbackForImage && (
-                    <div
-                      onMouseDown={handleImageMouseDown}
-                      onMouseMove={handleImageMouseMove}
-                      onMouseUp={handleImageMouseUp}
-                      onMouseLeave={handleImageMouseUp}
-                      onTouchStart={(e) => {
-                        e.stopPropagation();
-                        handlePdfTouchStart(e);
-                      }}
-                      onTouchMove={(e) => {
-                        e.stopPropagation();
-                        handlePdfTouchMove(e);
-                      }}
-                      onTouchEnd={(e) => {
-                        e.stopPropagation();
-                        handlePdfTouchEnd(e);
-                      }}
-                      className={`absolute inset-0 z-20 ${
-                        zoomLevel > 100 ? 'cursor-grab active:cursor-grabbing' : ''
-                      }`}
-                      style={{ touchAction: zoomLevel > 100 ? 'none' : 'pinch-zoom pan-y' }}
-                    />
-                  )}
-                </>
-              ) : activeSpreadsheet !== null ? (() => {
+                      {!usingDriveIframeFallbackForImage && (
+                        <div
+                          onMouseDown={handleImageMouseDown}
+                          onMouseMove={handleImageMouseMove}
+                          onMouseUp={handleImageMouseUp}
+                          onMouseLeave={handleImageMouseUp}
+                          onTouchStart={(e) => {
+                            e.stopPropagation();
+                            handlePdfTouchStart(e);
+                          }}
+                          onTouchMove={(e) => {
+                            e.stopPropagation();
+                            handlePdfTouchMove(e);
+                          }}
+                          onTouchEnd={(e) => {
+                            e.stopPropagation();
+                            handlePdfTouchEnd(e);
+                          }}
+                          className={`absolute inset-0 z-20 ${
+                            zoomLevel > 100 ? 'cursor-grab active:cursor-grabbing' : ''
+                          }`}
+                          style={{ touchAction: zoomLevel > 100 ? 'none' : 'pan-y' }}
+                        />
+                      )}
+                    </>
+                  ) : activeSpreadsheet !== null ? (() => {
                 const currentSheet =
                   activeSpreadsheet.sheets[activeSpreadsheet.activeIdx] || activeSpreadsheet.sheets[0];
                 const sheetRows = currentSheet?.rows || [];
@@ -2630,10 +2749,10 @@ export default function PdfPreviewModal({
                         setIsIframeLoading(false);
                         onWebLoadedRef.current?.(doc.id, isHtmlOfflineCached);
                       }}
-                      style={docHtmlDarkFilter ? { filter: docHtmlDarkFilter } : undefined}
+                      style={!usesUniversalDockedViewer && docHtmlDarkFilter ? { filter: docHtmlDarkFilter } : undefined}
                       className="w-full h-full flex-1 border-0 bg-white"
                     />
-                  ) : trustedHtmlEmbedUrl ? (
+                  ) : allowOnlineEmbedFallback && trustedHtmlEmbedUrl ? (
                     <iframe
                       title={doc.title}
                       src={trustedHtmlEmbedUrl}
@@ -2647,7 +2766,7 @@ export default function PdfPreviewModal({
                         setIsIframeLoading(false);
                         onWebLoadedRef.current?.(doc.id, false);
                       }}
-                      style={docHtmlDarkFilter ? { filter: docHtmlDarkFilter } : undefined}
+                      style={!usesUniversalDockedViewer && docHtmlDarkFilter ? { filter: docHtmlDarkFilter } : undefined}
                       className="w-full h-full flex-1 border-0 bg-white"
                       allow="fullscreen"
                     />
@@ -2705,11 +2824,11 @@ export default function PdfPreviewModal({
                           setIsIframeLoading(false);
                           onWebLoadedRef.current?.(doc.id, true);
                         }}
-                        style={docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
+                        style={!usesUniversalDockedViewer && docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
                         className="w-full h-full flex-1 border-0 bg-white"
                         allow="fullscreen"
                       />
-                    ) : trustedFallbackEmbedUrl ? (
+                    ) : allowOnlineEmbedFallback && trustedFallbackEmbedUrl ? (
                       <div
                         className={`flex-1 w-full h-full flex justify-center overflow-hidden ${
                           docDarkActive && !isLecturePreview ? 'bg-black' : '!bg-white'
@@ -2723,7 +2842,7 @@ export default function PdfPreviewModal({
                             setIsIframeLoading(false);
                             onWebLoadedRef.current?.(doc.id, false);
                           }}
-                          style={docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
+                          style={!usesUniversalDockedViewer && docEmbedDarkFilter ? { filter: docEmbedDarkFilter } : undefined}
                           className={`h-full border-0 bg-white ${
                             docDarkActive && !isLecturePreview && fileCategory === 'pdf'
                               ? 'w-full max-w-[800px]'
@@ -2752,18 +2871,62 @@ export default function PdfPreviewModal({
                     )}
                   </div>
                 </>
-              ) : null}
+                  ) : null;
+
+                if (usesUniversalDockedViewer) {
+                  return (
+                    <UniversalFileViewer
+                      docId={doc.id}
+                      docTitle={doc.title}
+                      fileCategory={universalViewerCategory}
+                      enableAnnotations={isDesktopApp}
+                      darkMode={docDarkActive}
+                      darkFilter={universalDarkFilter}
+                      onRequestDarkMode={(nextDark) => setDocDarkOverride(nextDark)}
+                      isReaderFullscreen={isReaderFullscreen}
+                      onExitReaderFullscreen={exitReaderFullscreen}
+                      pptxData={showPptxDeck ? pptxData : null}
+                      imageSrc={
+                        fileCategory === 'image' && !usingDriveIframeFallbackForImage
+                          ? currentImageSrc
+                          : null
+                      }
+                      imageAlt={doc.title}
+                      onImageLoad={handlePreviewImageLoad}
+                      onImageError={handlePreviewImageError}
+                    >
+                      {showPptxDeck || (fileCategory === 'image' && !usingDriveIframeFallbackForImage && currentImageSrc)
+                        ? null
+                        : renderStandardDocumentBody()}
+                    </UniversalFileViewer>
+                  );
+                }
+
+                return renderStandardDocumentBody();
+              })()}
             </>
           ) : (
-            <div className="flex-1 p-6 sm:p-16 flex flex-col items-center justify-center text-center space-y-4 bg-slate-50">
-              <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center shadow-sm">
+            <div
+              className={`flex-1 p-6 sm:p-16 flex flex-col items-center justify-center text-center space-y-4 ${
+                docDarkActive ? 'bg-zinc-950 text-zinc-100' : 'bg-slate-50 text-slate-900'
+              }`}
+            >
+              <div
+                className={`w-12 h-12 sm:w-14 sm:h-14 rounded-2xl flex items-center justify-center shadow-sm ${
+                  docDarkActive ? 'bg-amber-950/60 text-amber-400' : 'bg-amber-100 text-amber-600'
+                }`}
+              >
                 <AlertCircle className="w-6 h-6 sm:w-7 sm:h-7" />
               </div>
               <div className="space-y-1.5 max-w-md">
-                <h4 className="text-sm sm:text-lg font-bold text-slate-900">
+                <h4
+                  className={`text-sm sm:text-lg font-bold ${
+                    docDarkActive ? 'text-zinc-100' : 'text-slate-900'
+                  }`}
+                >
                   Actual File Not Uploaded Yet
                 </h4>
-                <p className="text-xs text-slate-500 leading-relaxed">
+                <p className={`text-xs leading-relaxed ${docDarkActive ? 'text-zinc-400' : 'text-slate-500'}`}>
                   {doc.missingAttachmentMessage ||
                     `The document for "${doc.title}" has not been attached or uploaded to Google Drive yet.`}
                 </p>

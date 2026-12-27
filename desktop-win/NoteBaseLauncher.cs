@@ -69,8 +69,14 @@ namespace NoteBaseDesktop
         private static readonly object CacheLock = new object();
         private static readonly object ExchangeCodeLock = new object();
         private static readonly Dictionary<string, long> PendingExchangeCodes = new Dictionary<string, long>(StringComparer.Ordinal);
-        private static readonly object DownloadLockMapSync = new object();
-        private static readonly Dictionary<string, object> DocDownloadLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object[] DocLockStripes = CreateDocLockStripes();
+
+        private static object[] CreateDocLockStripes()
+        {
+            var stripes = new object[64];
+            for (int i = 0; i < stripes.Length; i++) stripes[i] = new object();
+            return stripes;
+        }
         private static readonly SemaphoreSlim ClientConcurrency = new SemaphoreSlim(MAX_CONCURRENT_CLIENTS, MAX_CONCURRENT_CLIENTS);
 
         private static string _cacheDir;
@@ -101,20 +107,8 @@ namespace NoteBaseDesktop
 
         private static object GetDocDownloadLock(string safeId)
         {
-            lock (DownloadLockMapSync)
-            {
-                if (DocDownloadLocks.Count > 256)
-                {
-                    DocDownloadLocks.Clear();
-                }
-                object docLock;
-                if (!DocDownloadLocks.TryGetValue(safeId, out docLock))
-                {
-                    docLock = new object();
-                    DocDownloadLocks[safeId] = docLock;
-                }
-                return docLock;
-            }
+            int idx = (StringComparer.OrdinalIgnoreCase.GetHashCode(safeId ?? "") & 0x7FFFFFFF) % DocLockStripes.Length;
+            return DocLockStripes[idx];
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -610,6 +604,11 @@ namespace NoteBaseDesktop
 
                     if (method == "GET" && path == "/cache/check")
                     {
+                        if (string.IsNullOrEmpty(docId))
+                        {
+                            WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Missing docId\"}");
+                            return;
+                        }
                         string binPath = Path.Combine(_cacheDir, safeId + ".bin");
                         string metaPath = Path.Combine(_cacheDir, safeId + ".meta");
                         bool exists = false;
@@ -637,6 +636,11 @@ namespace NoteBaseDesktop
 
                     if (method == "POST" && path == "/cache/remove")
                     {
+                        if (string.IsNullOrEmpty(docId))
+                        {
+                            WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Missing docId\"}");
+                            return;
+                        }
                         RemoveFromCache(safeId);
                         WriteJsonResponse(stream, 200, allowedOrigin, "{\"ok\":true}");
                         return;
@@ -885,23 +889,31 @@ namespace NoteBaseDesktop
                     {
                         try
                         {
-                            File.Replace(tmpPath, targetPath, null);
+                            File.Replace(tmpPath, targetPath, null, true);
                             return;
                         }
-                        catch { }
-                        File.Delete(targetPath);
+                        catch (IOException)
+                        {
+                            if (attempt < 4) { Thread.Sleep(120); continue; }
+                            throw;
+                        }
+                        catch (UnauthorizedAccessException)
+                        {
+                            if (attempt < 4) { Thread.Sleep(120); continue; }
+                            throw;
+                        }
                     }
                     File.Move(tmpPath, targetPath);
                     return;
                 }
                 catch (UnauthorizedAccessException)
                 {
-                    if (attempt < 4) { Thread.Sleep(100); continue; }
+                    if (attempt < 4) { Thread.Sleep(120); continue; }
                     throw;
                 }
                 catch (IOException)
                 {
-                    if (attempt < 4) { Thread.Sleep(100); continue; }
+                    if (attempt < 4) { Thread.Sleep(120); continue; }
                     throw;
                 }
             }
@@ -1240,8 +1252,11 @@ namespace NoteBaseDesktop
                         UseShellExecute = false,
                         WorkingDirectory = Path.GetDirectoryName(_browserPath) ?? Environment.CurrentDirectory
                     };
-                    Process spawned = Process.Start(psi);
-                    uint spawnedPid = (spawned != null && !spawned.HasExited) ? (uint)spawned.Id : 0;
+                    uint spawnedPid = 0;
+                    using (Process spawned = Process.Start(psi))
+                    {
+                        spawnedPid = (spawned != null && !spawned.HasExited) ? (uint)spawned.Id : 0;
+                    }
                     if (spawnedPid > 0) _lastGeminiPid = (int)spawnedPid;
 
                     ThreadPool.QueueUserWorkItem(_ =>
@@ -1249,7 +1264,6 @@ namespace NoteBaseDesktop
                         for (int attempt = 0; attempt < 20; attempt++)
                         {
                             Thread.Sleep(220);
-                            if (noteBasePid == 0 && spawnedPid == 0) break;
                             IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, spawnedPid, null, "Gemini", "Google Gemini", "Sign in - Google");
                             if (gHwnd != IntPtr.Zero)
                             {
@@ -1337,12 +1351,12 @@ namespace NoteBaseDesktop
                                 }
                             }
                         }
-                        if (eocdOffset < 0) return false;
+                        if (eocdOffset < 0) return true;
                         uint cdSize = BitConverter.ToUInt32(tail, eocdOffset + 12);
                         uint cdOffset = BitConverter.ToUInt32(tail, eocdOffset + 16);
                         if (cdSize == 0xFFFFFFFFU || cdOffset == 0xFFFFFFFFU || cdSize == 0 || cdSize > 16U * 1024U * 1024U || cdOffset + (long)cdSize > fileLength)
                         {
-                            return false;
+                            return true;
                         }
                         byte[] cd = new byte[cdSize];
                         fs.Seek(cdOffset, SeekOrigin.Begin);
@@ -1540,7 +1554,7 @@ namespace NoteBaseDesktop
                     var fi = new FileInfo(binPath);
                     if (fi.Length <= 0) return false;
 
-                    var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536);
+                    var fs = new FileStream(binPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
                     try
                     {
                         int headCap = (int)Math.Min(4096L, fs.Length);
@@ -2108,50 +2122,53 @@ namespace NoteBaseDesktop
                         Process.Start(new ProcessStartInfo(PortalConfig.PortalUrl) { UseShellExecute = true });
                     }
 
-                    // Keep the native disk cache server alive while the desktop app window is open
-                    if (createdNew && cachePort > 0)
+                    using (browserProc)
                     {
-                        bool usedChromiumApp = !string.IsNullOrEmpty(browserPath);
-                        string profileLock = Path.Combine(profileDir, "lockfile");
-                        Thread.Sleep(4000);
-                        int staleLockChecks = 0;
-                        while (true)
+                        // Keep the native disk cache server alive while the desktop app window is open
+                        if (createdNew && cachePort > 0)
                         {
-                            if (usedChromiumApp)
+                            bool usedChromiumApp = !string.IsNullOrEmpty(browserPath);
+                            string profileLock = Path.Combine(profileDir, "lockfile");
+                            Thread.Sleep(4000);
+                            int staleLockChecks = 0;
+                            while (true)
                             {
-                                bool procAlive = browserProc != null && !browserProc.HasExited;
-                                bool lockExists = File.Exists(profileLock);
-                                if (!procAlive)
+                                if (usedChromiumApp)
                                 {
-                                    bool profileBrowserAlive = IsProfileBrowserProcessAlive(profileDir);
-                                    if (!profileBrowserAlive && (!lockExists || staleLockChecks >= 2))
+                                    bool procAlive = browserProc != null && !browserProc.HasExited;
+                                    bool lockExists = File.Exists(profileLock);
+                                    if (!procAlive)
                                     {
-                                        break;
+                                        bool profileBrowserAlive = IsProfileBrowserProcessAlive(profileDir);
+                                        if (!profileBrowserAlive && (!lockExists || staleLockChecks >= 2))
+                                        {
+                                            break;
+                                        }
+                                        staleLockChecks = profileBrowserAlive ? 0 : (staleLockChecks + 1);
                                     }
-                                    staleLockChecks = profileBrowserAlive ? 0 : (staleLockChecks + 1);
+                                    else
+                                    {
+                                        staleLockChecks = 0;
+                                    }
                                 }
                                 else
                                 {
-                                    staleLockChecks = 0;
+                                    // Non-Chromium default browser fallback: stay alive until 20 minutes of inactivity
+                                    DateTime lastAct = new DateTime(DesktopCacheServer.LastActivityUtcTicks, DateTimeKind.Utc);
+                                    if ((DateTime.UtcNow - lastAct).TotalMinutes >= 20.0)
+                                    {
+                                        break;
+                                    }
                                 }
+                                Thread.Sleep(2500);
                             }
-                            else
+                            DesktopCacheServer.Stop();
+                            try
                             {
-                                // Non-Chromium default browser fallback: stay alive until 20 minutes of inactivity
-                                DateTime lastAct = new DateTime(DesktopCacheServer.LastActivityUtcTicks, DateTimeKind.Utc);
-                                if ((DateTime.UtcNow - lastAct).TotalMinutes >= 20.0)
-                                {
-                                    break;
-                                }
+                                if (File.Exists(bridgeMetaPath)) File.Delete(bridgeMetaPath);
                             }
-                            Thread.Sleep(2500);
+                            catch { }
                         }
-                        DesktopCacheServer.Stop();
-                        try
-                        {
-                            if (File.Exists(bridgeMetaPath)) File.Delete(bridgeMetaPath);
-                        }
-                        catch { }
                     }
 
                     return 0;

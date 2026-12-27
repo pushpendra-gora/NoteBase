@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import {
-  checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   getClientIp,
-  recordPersistentFailedAttempt,
 } from '@/lib/serverAuth';
 import type { YouTubePlaylistVideo } from '@/lib/youtube';
 
@@ -245,14 +244,18 @@ export async function GET(req: NextRequest) {
   try {
     const client = getSupabaseClient();
     const rateKey = `yt-playlist:${getClientIp(req)}`;
-    const rateCheck = await checkPersistentRateLimit(client, rateKey, YT_MAX_REQUESTS);
+    const rateCheck = await consumePersistentRateLimitSlot(
+      client,
+      rateKey,
+      YT_MAX_REQUESTS,
+      YT_RATE_WINDOW_MS
+    );
     if (!rateCheck.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many playlist requests. Please wait a few minutes.' },
         { status: 429, headers: { 'Retry-After': String(rateCheck.retryAfterSec) } }
       );
     }
-    await recordPersistentFailedAttempt(client, rateKey, YT_MAX_REQUESTS, YT_RATE_WINDOW_MS);
 
     const { searchParams } = new URL(req.url);
     const listId = (searchParams.get('list') || '').trim();

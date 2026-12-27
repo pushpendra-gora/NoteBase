@@ -98,14 +98,11 @@ function readSavedDesktopBridgeConfig(): DesktopCacheBridgeConfig | null {
 
 export async function initDesktopBridgeFromHashAsync(): Promise<DesktopCacheBridgeConfig | null> {
   if (typeof window === 'undefined') return null;
-  const existing = readSavedDesktopBridgeConfig();
-  if (existing) return existing;
-  if (bridgeInitPromise) return bridgeInitPromise;
-
   const rawHash = window.location.hash || '';
   if (!rawHash.includes('nbDesktopPort=') || !rawHash.includes('nbDesktopCode=')) {
-    return null;
+    return readSavedDesktopBridgeConfig();
   }
+  if (bridgeInitPromise) return bridgeInitPromise;
 
   const origin = window.location.origin;
   const isOfficialHost =
@@ -218,6 +215,10 @@ export async function fetchViaDesktopCache(
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const rawBlob = await res.blob();
     if (!rawBlob || rawBlob.size <= 0) return null;
+    const usableCt =
+      ct && ct !== 'application/zip' && ct !== 'application/octet-stream' && ct !== 'binary/octet-stream'
+        ? ct
+        : '';
     const expectedMimeHint =
       options?.expectedCategory === 'pdf'
         ? 'application/pdf'
@@ -226,12 +227,12 @@ export async function fetchViaDesktopCache(
         : options?.expectedCategory === 'text'
         ? 'text/plain'
         : options?.expectedCategory === 'excel'
-        ? ct || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        ? usableCt || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         : options?.expectedCategory === 'pptx'
-        ? ct || 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+        ? usableCt || 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
         : options?.expectedCategory === 'word'
-        ? ct || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-        : ct;
+        ? usableCt || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : usableCt || ct;
     const normalized = await sanitizeAndNormalizeBlob(rawBlob, expectedMimeHint);
     if (!normalized) return null;
     return normalized;
@@ -317,7 +318,7 @@ export interface NoteBaseAndroidBridge {
   openYouTubeVideo?: (url: string) => void;
   saveBase64ToDownloads?: (base64: string, filename: string, mimeType: string) => boolean;
   downloadPdf?: (docId: string, url: string, filename: string) => void;
-  fetchDirectDriveBase64?: (url: string, requestId: string) => void;
+  fetchDirectDriveBase64?: (requestId: string, url: string) => void;
 }
 
 export interface NoteBaseWindow extends Window {
@@ -460,8 +461,8 @@ async function sanitizeAndNormalizeBlob(
       return null;
     }
     const hasPdfBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
-    const startsPdf =
-      asciiHead.startsWith('%PDF-') || (hasPdfBom && asciiHead.slice(3).startsWith('%PDF-'));
+    const pdfCandidate = (hasPdfBom ? asciiHead.slice(3) : asciiHead).trimStart();
+    const startsPdf = pdfCandidate.startsWith('%PDF-');
     if (
       startsPdf &&
       normalizedExpected !== 'text/plain' &&
@@ -683,7 +684,7 @@ export async function getOfflineFileBlob(
     expectedMime || rawRecord.mimeType
   );
   if (!normalized) {
-    removeOfflineFileBlob(docId).catch(() => {});
+    unmarkDocCachedOffline(docId);
     return null;
   }
 
@@ -1054,8 +1055,16 @@ async function loadAnnotationRecordFromIdb(docId: string): Promise<StoredAnnotat
   });
 }
 
+const pendingWorkspaceWrites = new Map<string, Promise<boolean>>();
+
 export async function loadLocalPdfWorkspace(docId: string): Promise<PdfWorkspaceData> {
   if (!docId) return { strokes: [] };
+  const inflightWrite = pendingWorkspaceWrites.get(docId);
+  if (inflightWrite) {
+    try {
+      await inflightWrite;
+    } catch {}
+  }
   const [idbRec, diskData] = await Promise.all([
     loadAnnotationRecordFromIdb(docId),
     (async () => {
@@ -1101,44 +1110,54 @@ export async function loadLocalPdfWorkspace(docId: string): Promise<PdfWorkspace
     : { strokes: [] };
 }
 
-export async function saveLocalPdfWorkspace(
+export function saveLocalPdfWorkspace(
   docId: string,
   strokes: PdfInkStroke[],
   prefs?: PdfViewerCustomPrefs
 ): Promise<boolean> {
-  if (!docId) return false;
-  const clean = sanitizeAnnotationStrokes(strokes);
-  const cleanPrefs = sanitizePdfViewerPrefs(prefs);
-  const now = Date.now();
-  const idbSaved = await saveAnnotationsToIdb(docId, clean, now, cleanPrefs);
-  let diskSaved = false;
-  const cfg = getDesktopCacheConfig();
-  if (cfg) {
-    try {
-      const payload =
-        clean.length === 0 && !cleanPrefs
-          ? JSON.stringify({ clear: true, updatedAt: now })
-          : JSON.stringify({
-              ok: true,
-              docId,
-              updatedAt: now,
-              strokes: clean,
-              ...(cleanPrefs ? { prefs: cleanPrefs } : {}),
-            });
-      const res = await fetch(
-        `http://127.0.0.1:${cfg.port}/annotations/save?docId=${encodeURIComponent(docId)}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-NoteBase-Token': cfg.token,
-          },
-          body: payload,
-          signal: AbortSignal.timeout(4000),
-        }
-      );
-      diskSaved = res.ok;
-    } catch {}
-  }
-  return diskSaved || idbSaved;
+  if (!docId) return Promise.resolve(false);
+  const prevWrite = pendingWorkspaceWrites.get(docId) ?? Promise.resolve(false);
+  const runWrite = prevWrite.catch(() => false).then(async () => {
+    const clean = sanitizeAnnotationStrokes(strokes);
+    const cleanPrefs = sanitizePdfViewerPrefs(prefs);
+    const now = Date.now();
+    const idbSaved = await saveAnnotationsToIdb(docId, clean, now, cleanPrefs);
+    let diskSaved = false;
+    const cfg = getDesktopCacheConfig();
+    if (cfg) {
+      try {
+        const payload =
+          clean.length === 0 && !cleanPrefs
+            ? JSON.stringify({ clear: true, updatedAt: now })
+            : JSON.stringify({
+                ok: true,
+                docId,
+                updatedAt: now,
+                strokes: clean,
+                ...(cleanPrefs ? { prefs: cleanPrefs } : {}),
+              });
+        const res = await fetch(
+          `http://127.0.0.1:${cfg.port}/annotations/save?docId=${encodeURIComponent(docId)}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-NoteBase-Token': cfg.token,
+            },
+            body: payload,
+            signal: AbortSignal.timeout(4000),
+          }
+        );
+        diskSaved = res.ok;
+      } catch {}
+    }
+    return diskSaved || idbSaved;
+  });
+  const tracked = runWrite.finally(() => {
+    if (pendingWorkspaceWrites.get(docId) === tracked) {
+      pendingWorkspaceWrites.delete(docId);
+    }
+  });
+  pendingWorkspaceWrites.set(docId, tracked);
+  return tracked;
 }

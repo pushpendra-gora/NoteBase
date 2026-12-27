@@ -1,12 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import {
-  checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   getClientIp,
-  recordPersistentFailedAttempt,
 } from '@/lib/serverAuth';
 import { extractGoogleDriveFileId } from '@/lib/serverDrive';
-import { detectPreviewFileCategory, getFileExtension } from '@/lib/fileValidation';
+import { detectPreviewFileCategory, getFileExtension, isAllowedExtension } from '@/lib/fileValidation';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -52,6 +51,7 @@ function extractDriveConfirmUrl(html: string, driveId: string): string | null {
   const valRegex = /\bvalue\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i;
   let confirm = '';
   let uuid = '';
+  let atToken = '';
   let m: RegExpExecArray | null;
   while ((m = inputRegex.exec(html)) !== null) {
     const attrs = m[1] || '';
@@ -62,10 +62,24 @@ function extractDriveConfirmUrl(html: string, driveId: string): string | null {
     const val = (vm[1] || vm[2] || '').trim();
     if (name === 'confirm') confirm = val;
     else if (name === 'uuid') uuid = val;
+    else if (name === 'at') atToken = val;
   }
-  if (!confirm) return null;
+  if (!confirm) {
+    const linkMatch = html.match(/href\s*=\s*["']([^"']*confirm=[^"']+)["']/i);
+    if (linkMatch?.[1]) {
+      const decodedHref = linkMatch[1].replace(/&amp;/g, '&');
+      try {
+        const resolved = new URL(decodedHref, 'https://drive.usercontent.google.com');
+        if (resolved.hostname.toLowerCase().endsWith('google.com')) {
+          return resolved.toString();
+        }
+      } catch {}
+    }
+    return null;
+  }
   let url = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=${encodeURIComponent(confirm)}`;
   if (uuid) url += `&uuid=${encodeURIComponent(uuid)}`;
+  if (atToken) url += `&at=${encodeURIComponent(atToken)}`;
   return url;
 }
 
@@ -92,14 +106,18 @@ export async function GET(req: NextRequest) {
   try {
     const client = getSupabaseClient();
     const rateKey = `preview-relay:${getClientIp(req)}`;
-    const rateCheck = await checkPersistentRateLimit(client, rateKey, RELAY_MAX_REQUESTS);
+    const rateCheck = await consumePersistentRateLimitSlot(
+      client,
+      rateKey,
+      RELAY_MAX_REQUESTS,
+      RELAY_RATE_WINDOW_MS
+    );
     if (!rateCheck.allowed) {
       return NextResponse.json(
         { success: false, error: 'Too many cache requests. Please wait a few minutes.' },
         { status: 429, headers: { 'Retry-After': String(rateCheck.retryAfterSec) } }
       );
     }
-    await recordPersistentFailedAttempt(client, rateKey, RELAY_MAX_REQUESTS, RELAY_RATE_WINDOW_MS);
 
     const { searchParams } = new URL(req.url);
     const docId = (searchParams.get('docId') || '').trim();
@@ -136,11 +154,17 @@ export async function GET(req: NextRequest) {
     }
 
     const dbCategory = detectPreviewFileCategory(docTitle, sourceUrl, docPath);
-    const dbExt = getFileExtension(docTitle) || getFileExtension(sourceUrl) || getFileExtension(docPath);
+    const titleExt = getFileExtension(docTitle);
+    const urlExt = getFileExtension(sourceUrl);
+    const pathExt = getFileExtension(docPath);
+    const dbExt =
+      (titleExt && isAllowedExtension(titleExt) ? titleExt : '') ||
+      (urlExt && isAllowedExtension(urlExt) ? urlExt : '') ||
+      (pathExt && isAllowedExtension(pathExt) ? pathExt : '');
     const expectedCategory =
       dbCategory === 'excel' && dbExt === 'csv'
         ? 'csv'
-        : dbExt || queryExpected === 'pdf'
+        : dbExt
         ? dbCategory
         : queryExpected || dbCategory;
 
@@ -203,6 +227,7 @@ export async function GET(req: NextRequest) {
             upstream.status === 308
           ) {
             const loc = upstream.headers.get('location');
+            await upstream.body?.cancel().catch(() => {});
             if (!loc) break;
             const nextUrl = new URL(loc, currentUrl).toString();
             if (!isAllowedUpstreamUrl(nextUrl)) break;
@@ -210,10 +235,14 @@ export async function GET(req: NextRequest) {
             continue;
           }
 
-          if (!upstream.ok) break;
+          if (!upstream.ok) {
+            await upstream.body?.cancel().catch(() => {});
+            break;
+          }
 
           const declaredLen = Number(upstream.headers.get('content-length') || 0);
           if (Number.isFinite(declaredLen) && declaredLen > MAX_RELAY_BYTES) {
+            await upstream.body?.cancel().catch(() => {});
             return NextResponse.json(
               { success: false, error: 'File exceeds 25 MB browser cache relay limit.' },
               { status: 413 }
@@ -225,18 +254,27 @@ export async function GET(req: NextRequest) {
           const chunks: Uint8Array[] = [];
           let totalBytes = 0;
           let tooLarge = false;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              totalBytes += value.byteLength;
-              if (totalBytes > MAX_RELAY_BYTES) {
-                tooLarge = true;
-                await reader.cancel().catch(() => {});
-                break;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_RELAY_BYTES) {
+                  tooLarge = true;
+                  await reader.cancel().catch(() => {});
+                  break;
+                }
+                chunks.push(value);
               }
-              chunks.push(value);
             }
+          } catch (readErr) {
+            await reader.cancel().catch(() => {});
+            throw readErr;
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {}
           }
           if (tooLarge) {
             return NextResponse.json(
@@ -300,7 +338,7 @@ export async function GET(req: NextRequest) {
           const hasPeHeader = (() => {
             if (merged.byteLength < 64 || merged[0] !== 0x4d || merged[1] !== 0x5a) return false;
             const peOffset =
-              merged[60] | (merged[61] << 8) | (merged[62] << 16) | ((merged[63] << 24) >>> 0);
+              (merged[60] | (merged[61] << 8) | (merged[62] << 16) | (merged[63] << 24)) >>> 0;
             return (
               peOffset >= 0 &&
               peOffset + 4 <= merged.byteLength &&

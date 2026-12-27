@@ -151,9 +151,13 @@ function DashboardContent() {
   const [authChecked, setAuthChecked] = useState(false);
   const uploadedWatermarkedBlobsRef = useRef<Map<string, { blob: Blob; mime: string; title: string }>>(new Map());
   const openingPreviewIdRef = useRef<string | null>(null);
+  const coordLoggingOutRef = useRef(false);
+  const deleteConfirmInFlightRef = useRef(false);
 
   const performCoordinatorLogout = useCallback(
     async (timedOut = false) => {
+      if (coordLoggingOutRef.current) return;
+      coordLoggingOutRef.current = true;
       uploadedWatermarkedBlobsRef.current.clear();
       skipNextCoordHistoryBackRef.current = true;
       setIsMobileSidebarOpen(false);
@@ -190,7 +194,10 @@ function DashboardContent() {
   const verifyServerSession = useCallback(async (isMountedCheck?: () => boolean) => {
     try {
       const res = await fetch('/api/coordinator/auth', { cache: 'no-store' });
-      const data = await res.json();
+      if (!res.ok && res.status !== 401) {
+        return;
+      }
+      const data = await res.json().catch(() => null);
       if (isMountedCheck && !isMountedCheck()) return;
 
       if (!data?.authenticated || !data?.coordinator?.year || !data?.coordinator?.branch) {
@@ -220,7 +227,15 @@ function DashboardContent() {
         year: data.coordinator.year as YearOption,
         branch: data.coordinator.branch as BranchOption,
       };
-      setVerifiedSession(sess);
+      setVerifiedSession((prev) =>
+        prev &&
+        prev.id === sess.id &&
+        prev.name === sess.name &&
+        prev.year === sess.year &&
+        prev.branch === sess.branch
+          ? prev
+          : sess
+      );
       setAuthChecked(true);
 
       // Keep URL strictly clean with zero query parameters
@@ -228,11 +243,7 @@ function DashboardContent() {
         router.replace('/coordinator/dashboard');
       }
     } catch {
-      if (!isMountedCheck || isMountedCheck()) {
-        setVerifiedSession(null);
-        setAuthChecked(false);
-        router.replace('/coordinator');
-      }
+      // Preserve session on transient network blips; middleware/polling will catch true expiry
     }
   }, [router, performCoordinatorLogout]);
 
@@ -241,8 +252,10 @@ function DashboardContent() {
     verifyServerSession(() => active);
 
     // Re-verify immediately if restored from browser back/forward cache (bfcache) after logout
-    const handlePageShow = () => {
-      verifyServerSession(() => active);
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        verifyServerSession(() => active);
+      }
     };
     window.addEventListener('pageshow', handlePageShow);
 
@@ -297,9 +310,9 @@ function DashboardContent() {
         lastServerTouchAt = now;
         try {
           const res = await fetch('/api/coordinator/auth', { cache: 'no-store' });
-          if (!res.ok) {
+          if (res.status === 401) {
             await performCoordinatorLogout(true);
-          } else {
+          } else if (res.ok) {
             const data = await res.json().catch(() => null);
             if (data && data.authenticated === false) {
               await performCoordinatorLogout(true);
@@ -659,6 +672,15 @@ function DashboardContent() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showToast = (msg: string) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToastMessage(msg);
@@ -950,6 +972,13 @@ function DashboardContent() {
         }
         return;
       }
+      if (isDeletingConfirmRef.current) {
+        if (typeof window !== 'undefined' && window.history.state?.modal !== 'coord-overlay') {
+          window.history.pushState({ modal: 'coord-overlay' }, '');
+          hasPushedCoordOverlayRef.current = true;
+        }
+        return;
+      }
       hasPushedCoordOverlayRef.current = false;
       setIsMobileSidebarOpen(false);
       setShowUserMenu(false);
@@ -959,9 +988,7 @@ function DashboardContent() {
       setEditingLecture(null);
       setPreviewFile(null);
       setEditingFile(null);
-      if (!isDeletingConfirmRef.current) {
-        setDeleteConfirm(null);
-      }
+      setDeleteConfirm(null);
     };
 
     window.addEventListener('popstate', handlePopState);
@@ -1287,7 +1314,11 @@ function DashboardContent() {
                 f.id === mappedFiles[idx].id &&
                 f.name === mappedFiles[idx].name &&
                 f.subject === mappedFiles[idx].subject &&
-                f.semester === mappedFiles[idx].semester
+                f.semester === mappedFiles[idx].semester &&
+                f.file_url === mappedFiles[idx].file_url &&
+                f.file_path === mappedFiles[idx].file_path &&
+                f.owner === mappedFiles[idx].owner &&
+                f.size === mappedFiles[idx].size
             );
           if (sameSlice) return prev;
           return [...mappedFiles, ...prev.filter((f) => f.type !== docType)];
@@ -1369,7 +1400,10 @@ function DashboardContent() {
                 l.id === formattedCloud[idx].id &&
                 l.title === formattedCloud[idx].title &&
                 l.subject === formattedCloud[idx].subject &&
-                l.link === formattedCloud[idx].link
+                l.semester === formattedCloud[idx].semester &&
+                l.faculty === formattedCloud[idx].faculty &&
+                l.link === formattedCloud[idx].link &&
+                l.date === formattedCloud[idx].date
             );
           return sameLecs ? prev : formattedCloud;
         });
@@ -1541,9 +1575,16 @@ function DashboardContent() {
       branchParam,
       (scope: CombinationSyncScope) => {
         if (scope === 'subjects' || scope === 'all') {
+          if (activeNav !== 'Upload' && activeNav !== 'Lectures' && activeNav !== 'Add Subject') {
+            loadedSectionsRef.current.subjects = false;
+          }
           syncCoordinatorSubjects(true);
         }
         if (scope === 'documents' || scope === 'all') {
+          if (activeNav !== 'Dashboard') loadedSectionsRef.current.counts = false;
+          if (activeNav !== 'Notes') loadedSectionsRef.current.notes = false;
+          if (activeNav !== 'PYQs') loadedSectionsRef.current.pyqs = false;
+          if (activeNav !== 'Lab Manual') loadedSectionsRef.current.labManuals = false;
           syncDashboardCounts(true, true);
           setLoadedFlags((prev) => ({
             ...prev,
@@ -1555,14 +1596,26 @@ function DashboardContent() {
           if (activeNav === 'PYQs') syncDocumentsByType('PYQ', true, true);
           if (activeNav === 'Lab Manual') syncDocumentsByType('Lab Manual', true, true);
         }
-        if ((scope === 'lectures' || scope === 'all') && activeNav === 'Lectures') {
-          syncCoordinatorLectures(true, true);
+        if (scope === 'lectures' || scope === 'all') {
+          if (activeNav === 'Lectures') {
+            syncCoordinatorLectures(true, true);
+          } else {
+            loadedSectionsRef.current.lectures = false;
+          }
         }
-        if ((scope === 'issues' || scope === 'all') && activeNav === 'Issues') {
-          fetchMyIssues(true, true);
+        if (scope === 'issues' || scope === 'all') {
+          if (activeNav === 'Issues') {
+            fetchMyIssues(true, true);
+          } else {
+            loadedSectionsRef.current.issues = false;
+          }
         }
         if (scope === 'messages' || scope === 'all') {
-          fetchAdminMessages(true, true);
+          if (activeNav === 'Talking Admin') {
+            fetchAdminMessages(true, true);
+          } else {
+            loadedSectionsRef.current.adminMessages = false;
+          }
         }
       }
     );
@@ -1593,6 +1646,9 @@ function DashboardContent() {
     [adminMessages]
   );
 
+  const adminMessagesRef = useRef(adminMessages);
+  adminMessagesRef.current = adminMessages;
+
   // Automatically mark unseen Admin messages as Seen in DB when Coordinator views "Talk to Admin"
   useEffect(() => {
     if (!authChecked || !verifiedSession || activeNav !== 'Talking Admin') return;
@@ -1612,14 +1668,14 @@ function DashboardContent() {
 
     const handleTabReturn = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const unseenIds = adminMessages
+      const unseenIds = adminMessagesRef.current
         .filter((m) => m.sender_role === 'admin' && !m.is_seen && !autoMarkingSeenRef.current.has(m.id))
         .map((m) => m.id);
       if (unseenIds.length > 0) {
         autoMarkAdminMessagesSeen(unseenIds);
       }
       const now = Date.now();
-      if (now - lastMessagesRefreshRef.current >= 4000) {
+      if (now - lastMessagesRefreshRef.current >= 12_000 && now - lastLiveSyncRef.current >= 2000) {
         lastMessagesRefreshRef.current = now;
         fetchAdminMessages(true, true);
       }
@@ -1631,7 +1687,7 @@ function DashboardContent() {
       document.removeEventListener('visibilitychange', handleTabReturn);
       window.removeEventListener('focus', handleTabReturn);
     };
-  }, [authChecked, verifiedSession, activeNav, adminMessages, autoMarkAdminMessagesSeen, fetchAdminMessages]);
+  }, [authChecked, verifiedSession, activeNav, autoMarkAdminMessagesSeen, fetchAdminMessages]);
 
   // Statistics (uses lightweight server counts until full tab list is loaded, then stays exact)
   const notesCount = loadedFlags.notes
@@ -2088,7 +2144,7 @@ function DashboardContent() {
         : pdfSafeTitle
       : resolveDocumentFilename(
           formatted,
-          editingFile.file_url || editingFile.file_path || editingFile.name
+          editingFile.name || editingFile.file_url || editingFile.file_path
         );
 
     setIsSavingEdit(true);
@@ -2098,6 +2154,10 @@ function DashboardContent() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: targetId, title: finalEditedName, type: targetType }),
       });
+      if (res.status === 401) {
+        await performCoordinatorLogout(true);
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         showToast(`⚠️ ${data?.error || 'Failed to rename document on server.'}`);
@@ -4997,12 +5057,15 @@ function DashboardContent() {
                 type="button"
                 disabled={isDeletingConfirm}
                 onClick={async () => {
+                  if (deleteConfirmInFlightRef.current) return;
+                  deleteConfirmInFlightRef.current = true;
                   setIsDeletingConfirm(true);
                   try {
                     await deleteConfirm.onConfirm();
                   } catch (err: unknown) {
                     showToast(`⚠️ ${err instanceof Error && err.message ? err.message : 'Action failed. Please try again.'}`);
                   } finally {
+                    deleteConfirmInFlightRef.current = false;
                     setIsDeletingConfirm(false);
                     setDeleteConfirm(null);
                   }
