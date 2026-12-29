@@ -38,7 +38,6 @@ import {
   NoteBaseAndroidBridge,
   NoteBaseWindow,
   fetchViaDesktopCache,
-  getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
   getAllOfflineFileMimes,
   getDesktopCachedDocIds,
@@ -564,55 +563,77 @@ function ResultsContent() {
     };
     window.addEventListener('notebase-native-pdf-evicted', handleNativePdfEvicted);
 
-    Promise.all([
-      getAllOfflineBlobIds().catch(() => [] as string[]),
-      getDesktopCachedDocIds().catch(() => [] as string[]),
-      getAllOfflineFileMimes().catch(() => ({} as Record<string, string>)),
-    ])
-      .then(([idbIds, desktopIds, mimeMap]) => {
-        if (active && mimeMap && Object.keys(mimeMap).length > 0) {
-          setOfflineMimeMap((prev) => ({ ...prev, ...mimeMap }));
-        }
-        const mergedIds = Array.from(new Set([...idbIds, ...desktopIds]));
-        const idbSet = new Set(idbIds);
-        const bridge = appMode && isAndroidBridgeReady() ? getAndroidBridge() : null;
-        if (!active) return;
+    const syncLocalIndicators = () => {
+      Promise.all([
+        getAllOfflineBlobIdsSafe().catch(() => ({ ok: false, ids: [] as string[] })),
+        getDesktopCachedDocIds().catch(() => [] as string[]),
+        getAllOfflineFileMimes().catch(() => ({} as Record<string, string>)),
+      ])
+        .then(([idbRes, desktopIds, mimeMap]) => {
+          if (!active) return;
+          if (mimeMap && Object.keys(mimeMap).length > 0) {
+            setOfflineMimeMap((prev) => ({ ...prev, ...mimeMap }));
+          }
+          const idbIds = idbRes.ok ? idbRes.ids : [];
+          const mergedIds = Array.from(new Set([...idbIds, ...desktopIds]));
+          const idbSet = new Set(idbIds);
+          const desktopSet = new Set(desktopIds);
+          const bridge = appMode && isAndroidBridgeReady() ? getAndroidBridge() : null;
 
-        setCachedPdfIds((prev) => {
-          const next = new Set(prev);
-          let changed = false;
-          if (bridge && typeof bridge.isPdfCachedOnDisk === 'function') {
-            for (const existingId of Array.from(next)) {
-              if (!idbSet.has(existingId)) {
+          let currentSet: Set<string> = new Set();
+          try {
+            const rawSaved = localStorage.getItem('notebase_cached_pdf_ids');
+            if (rawSaved) currentSet = new Set(JSON.parse(rawSaved));
+          } catch {}
+
+          const toPrune: string[] = [];
+          if (idbRes.ok && bridge && typeof bridge.isPdfCachedOnDisk === 'function') {
+            for (const existingId of Array.from(currentSet)) {
+              if (!idbSet.has(existingId) && !desktopSet.has(existingId)) {
                 try {
                   if (!bridge.isPdfCachedOnDisk?.(existingId)) {
-                    next.delete(existingId);
-                    unmarkDocCachedOffline(existingId);
-                    changed = true;
+                    toPrune.push(existingId);
                   }
                 } catch {}
               }
             }
           }
-          for (const id of mergedIds) {
-            if (!next.has(id)) {
-              next.add(id);
-              changed = true;
+          for (const pruneId of toPrune) {
+            unmarkDocCachedOffline(pruneId);
+          }
+
+          setCachedPdfIds((prev) => {
+            const next = new Set(prev);
+            let changed = false;
+            for (const pruneId of toPrune) {
+              if (next.delete(pruneId)) changed = true;
             }
-          }
-          if (changed) {
-            try {
-              localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
-            } catch {}
-            return next;
-          }
-          return prev;
-        });
-      })
-      .catch(() => {});
+            for (const id of mergedIds) {
+              if (!next.has(id)) {
+                next.add(id);
+                changed = true;
+              }
+            }
+            if (changed) {
+              try {
+                localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+              } catch {}
+              return next;
+            }
+            return prev;
+          });
+        })
+        .catch(() => {});
+    };
+
+    const handleDesktopBridgeReady = () => syncLocalIndicators();
+    window.addEventListener('notebase-desktop-bridge-ready', handleDesktopBridgeReady);
+    syncLocalIndicators();
+
     return () => {
       active = false;
       window.removeEventListener('notebase-native-pdf-evicted', handleNativePdfEvicted);
+      window.removeEventListener('notebase-desktop-bridge-ready', handleDesktopBridgeReady);
     };
   }, []);
 
@@ -622,33 +643,47 @@ function ResultsContent() {
     const bridge = getAndroidBridge();
     if (!bridge || typeof bridge.isPdfCachedOnDisk !== 'function') return;
     let active = true;
-    getAllOfflineBlobIds()
-      .catch(() => [] as string[])
-      .then((idbIds) => {
-        if (!active) return;
-        const idbSet = new Set(idbIds);
-        setCachedPdfIds((prev) => {
-          const next = new Set(prev);
-          let changed = false;
-          for (const existingId of Array.from(next)) {
-            if (!idbSet.has(existingId)) {
-              try {
-                if (!bridge.isPdfCachedOnDisk?.(existingId)) {
-                  next.delete(existingId);
-                  unmarkDocCachedOffline(existingId);
-                  changed = true;
-                }
-              } catch {}
-            }
-          }
-          if (changed) {
+    getAllOfflineBlobIdsSafe()
+      .catch(() => ({ ok: false, ids: [] as string[] }))
+      .then((idbRes) => {
+        if (!active || !idbRes.ok) return;
+        const idbSet = new Set(idbRes.ids);
+        let currentSet: Set<string> = new Set();
+        try {
+          const rawSaved = localStorage.getItem('notebase_cached_pdf_ids');
+          if (rawSaved) currentSet = new Set(JSON.parse(rawSaved));
+        } catch {}
+
+        const toPrune: string[] = [];
+        for (const existingId of Array.from(currentSet)) {
+          if (!idbSet.has(existingId)) {
             try {
-              localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+              if (!bridge.isPdfCachedOnDisk?.(existingId)) {
+                toPrune.push(existingId);
+              }
             } catch {}
-            return next;
           }
-          return prev;
-        });
+        }
+        for (const pruneId of toPrune) {
+          unmarkDocCachedOffline(pruneId);
+        }
+
+        if (toPrune.length > 0) {
+          setCachedPdfIds((prev) => {
+            const next = new Set(prev);
+            let changed = false;
+            for (const pruneId of toPrune) {
+              if (next.delete(pruneId)) changed = true;
+            }
+            if (changed) {
+              try {
+                localStorage.setItem('notebase_cached_pdf_ids', JSON.stringify(Array.from(next)));
+              } catch {}
+              return next;
+            }
+            return prev;
+          });
+        }
       })
       .catch(() => {});
     return () => {

@@ -192,32 +192,37 @@ namespace NoteBaseSetup
                     if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)) return true;
                     uint wPid = 0;
                     GetWindowThreadProcessId(hWnd, out wPid);
-                    if (portalPids.Count > 0 && wPid > 0 && portalPids.Contains(wPid))
+                    if (portalPids.Count > 0)
                     {
-                        PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                        closedAny = true;
-                        return true;
-                    }
-                    if (portalPids.Count == 0 || includeCompanionWindows)
-                    {
-                        int len = GetWindowTextLength(hWnd);
-                        if (len <= 0) return true;
-                        var sb = new StringBuilder(len + 1);
-                        GetWindowText(hWnd, sb, sb.Capacity);
-                        string title = sb.ToString();
-                        if (!string.IsNullOrEmpty(SetupMeta.AppTitle)
-                            && title.IndexOf(SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (wPid > 0 && portalPids.Contains(wPid))
                         {
                             PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                             closedAny = true;
                         }
+                        return true;
+                    }
+                    if (!includeCompanionWindows)
+                    {
+                        return true;
+                    }
+                    int len = GetWindowTextLength(hWnd);
+                    if (len <= 0) return true;
+                    var sb = new StringBuilder(len + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    if (!string.IsNullOrEmpty(SetupMeta.AppTitle)
+                        && string.Equals(title, SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        closedAny = true;
                     }
                     return true;
                 }, IntPtr.Zero);
 
-                if (closedAny)
+                if (closedAny || portalPids.Count > 0)
                 {
-                    for (int wait = 0; wait < 12; wait++)
+                    int waitLoops = closedAny ? 12 : 4;
+                    for (int wait = 0; wait < waitLoops; wait++)
                     {
                         Thread.Sleep(350);
                         if (FindPortalBrowserPids(webProfileDir).Count == 0) break;
@@ -396,9 +401,6 @@ namespace NoteBaseSetup
             catch { }
         }
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
-
         public static void CleanupStaleTempUninstallers()
         {
             try
@@ -439,14 +441,12 @@ namespace NoteBaseSetup
 
         public static void ScheduleSelfCleanup(bool removeProfileData)
         {
-            const int MOVEFILE_DELAY_UNTIL_REBOOT = 0x04;
             try
             {
                 string installDir = GetDefaultInstallDir();
                 string installDirWithSep = installDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
                     ? installDir
                     : (installDir + Path.DirectorySeparatorChar);
-                string uninstallExePath = Path.Combine(installDir, "Uninstall.exe");
                 string selfExe = Assembly.GetExecutingAssembly().Location ?? "";
                 bool runningFromInstallDir = !string.IsNullOrEmpty(selfExe)
                     && selfExe.StartsWith(installDirWithSep, StringComparison.OrdinalIgnoreCase);
@@ -472,19 +472,6 @@ namespace NoteBaseSetup
                         return;
                     }
                     catch { }
-                }
-
-                if (runningFromInstallDir || Directory.Exists(installDir))
-                {
-                    string targetUninstall = runningFromInstallDir ? selfExe : uninstallExePath;
-                    if (File.Exists(targetUninstall))
-                    {
-                        MoveFileEx(targetUninstall, null, MOVEFILE_DELAY_UNTIL_REBOOT);
-                    }
-                    if (removeProfileData && Directory.Exists(installDir))
-                    {
-                        MoveFileEx(installDir, null, MOVEFILE_DELAY_UNTIL_REBOOT);
-                    }
                 }
             }
             catch { }

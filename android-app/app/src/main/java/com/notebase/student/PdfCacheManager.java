@@ -280,6 +280,9 @@ public class PdfCacheManager {
     public boolean removePdf(String docId) {
         if (docId == null || docId.isEmpty()) return false;
         String safeId = sanitizeDocId(docId);
+        synchronized (pendingDownloads) {
+            pendingDownloads.remove(safeId);
+        }
         synchronized (cacheLock) {
             Integer existingEpoch = cacheEpochs.get(safeId);
             cacheEpochs.put(safeId, (existingEpoch != null ? existingEpoch : 0) + 1);
@@ -426,23 +429,23 @@ public class PdfCacheManager {
                     File result = downloadToCacheBlocking(docId, rawUrl, resolvedUrl, fanoutCallback);
                     if (result != null && result.exists() && hasPdfHeader(result)) {
                         synchronized (pendingDownloads) {
-                            pendingDownloads.remove(cacheKey);
+                            pendingDownloads.remove(cacheKey, docListeners);
                         }
                         postSuccess(fanoutCallback, result, false);
                     } else {
                         synchronized (pendingDownloads) {
-                            pendingDownloads.remove(cacheKey);
+                            pendingDownloads.remove(cacheKey, docListeners);
                         }
                         postFallback(fanoutCallback, "Remote response was not a direct PDF binary");
                     }
                 } catch (Exception e) {
                     synchronized (pendingDownloads) {
-                        pendingDownloads.remove(cacheKey);
+                        pendingDownloads.remove(cacheKey, docListeners);
                     }
                     postFallback(fanoutCallback, e.getMessage() != null ? e.getMessage() : "Download error");
                 } finally {
                     synchronized (pendingDownloads) {
-                        pendingDownloads.remove(cacheKey);
+                        pendingDownloads.remove(cacheKey, docListeners);
                     }
                 }
             });
@@ -973,7 +976,7 @@ public class PdfCacheManager {
 
                                     boolean looksHtml = (contentType != null && contentType.toLowerCase(Locale.US).contains("html"))
                                             || startsWithHtmlTag(headerSlice);
-                                    if (looksHtml && driveId != null) {
+                                    if (looksHtml) {
                                         ByteArrayOutputStream htmlOut = new ByteArrayOutputStream();
                                         htmlOut.write(headerBuf, 0, firstRead);
                                         byte[] restBuf = new byte[8192];
@@ -989,12 +992,14 @@ public class PdfCacheManager {
                                             }
                                         }
                                         String html = htmlOut.toString(StandardCharsets.UTF_8.name());
-                                        String confirmUrl = extractDriveConfirmUrl(html, driveId);
-                                        if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
-                                            conn.disconnect();
-                                            conn = null;
-                                            currentUrl = confirmUrl;
-                                            continue;
+                                        if (driveId != null) {
+                                            String confirmUrl = extractDriveConfirmUrl(html, driveId);
+                                            if (confirmUrl != null && !confirmUrl.equals(currentUrl) && isAllowedDownloadSourceUrl(confirmUrl)) {
+                                                conn.disconnect();
+                                                conn = null;
+                                                currentUrl = confirmUrl;
+                                                continue;
+                                            }
                                         }
                                         String lowerHtml = html.toLowerCase(Locale.US);
                                         boolean isDriveInterstitial = lowerHtml.contains("virus scan warning")

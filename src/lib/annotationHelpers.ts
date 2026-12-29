@@ -356,12 +356,19 @@ function pointToSegmentDistSq(
   return rx * rx + ry * ry;
 }
 
-export function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number): boolean {
+export function strokeHitTest(
+  stroke: PdfInkStroke,
+  xNorm: number,
+  yNorm: number,
+  rotation = 0
+): boolean {
   const pts = stroke.points;
   if (pts.length === 0) return false;
 
   if (stroke.tool === 'text') {
-    const p = pts[0];
+    const rotDeg = ((rotation % 360) + 360) % 360;
+    const screenAnchor = rotDeg !== 0 ? rotateNormPoint(pts[0], rotDeg) : pts[0];
+    const screenPt = rotDeg !== 0 ? rotateNormPoint({ x: xNorm, y: yNorm }, rotDeg) : { x: xNorm, y: yNorm };
     const rawLines = (stroke.text || 'Note').split('\n');
     let estLines = 0;
     let maxLineChars = 4;
@@ -371,13 +378,13 @@ export function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number
     }
     const w = Math.min(0.48, Math.max(0.14, maxLineChars * 0.015 + 0.03));
     const h = Math.max(0.055, estLines * stroke.widthNorm * 1.55 + 0.028);
-    const clampedX = Math.max(0.004, Math.min(1 - w - 0.004, p.x));
-    const clampedY = Math.max(0.004, Math.min(1 - h - 0.004, p.y));
+    const clampedX = Math.max(0.004, Math.min(1 - w - 0.004, screenAnchor.x));
+    const clampedY = Math.max(0.004, Math.min(1 - h - 0.004, screenAnchor.y));
     return (
-      xNorm >= Math.min(p.x, clampedX) - 0.015 &&
-      xNorm <= Math.max(p.x, clampedX) + w + 0.01 &&
-      yNorm >= Math.min(p.y, clampedY) - 0.015 &&
-      yNorm <= Math.max(p.y, clampedY) + h + 0.01
+      screenPt.x >= Math.min(screenAnchor.x, clampedX) - 0.015 &&
+      screenPt.x <= Math.max(screenAnchor.x, clampedX) + w + 0.01 &&
+      screenPt.y >= Math.min(screenAnchor.y, clampedY) - 0.015 &&
+      screenPt.y <= Math.max(screenAnchor.y, clampedY) + h + 0.01
     );
   }
 

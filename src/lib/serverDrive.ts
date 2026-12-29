@@ -24,6 +24,7 @@ export interface MultiDriveState {
   nextEnvSlotNumber: number;
   schemaNeedsMigration: boolean;
   resolvedAdminRowId: string | null;
+  rowUpdatedAt?: string | null;
 }
 
 export function extractGoogleDriveFileId(rawUrl?: string | null): string | null {
@@ -193,12 +194,13 @@ export async function loadMultiDriveState(
   let activeDriveId: string | null = null;
   let schemaNeedsMigration = false;
   let resolvedAdminRowId: string | null = null;
+  let rowUpdatedAt: string | null = null;
 
   if (client) {
     try {
       const { data, error } = await queryAdminDriveRow(
         client,
-        'id, active_drive_id, gdrive_drives, gdrive_webhook, gdrive_folder_id',
+        'id, active_drive_id, gdrive_drives, gdrive_webhook, gdrive_folder_id, updated_at',
         targetAdminId
       );
 
@@ -210,11 +212,14 @@ export async function loadMultiDriveState(
         // Fallback read of legacy columns only
         const legacy = await queryAdminDriveRow(
           client,
-          'id, gdrive_webhook, gdrive_folder_id',
+          'id, gdrive_webhook, gdrive_folder_id, updated_at',
           targetAdminId
         );
         if (legacy.data?.id) {
           resolvedAdminRowId = String(legacy.data.id);
+        }
+        if (typeof legacy.data?.updated_at === 'string') {
+          rowUpdatedAt = legacy.data.updated_at;
         }
         const legacyUrl = normalizeValidWebhook(
           typeof legacy.data?.gdrive_webhook === 'string' ? legacy.data.gdrive_webhook : null
@@ -234,6 +239,9 @@ export async function loadMultiDriveState(
       } else if (data) {
         if (data.id) {
           resolvedAdminRowId = String(data.id);
+        }
+        if (typeof data.updated_at === 'string') {
+          rowUpdatedAt = data.updated_at;
         }
         if (typeof data.active_drive_id === 'string' && data.active_drive_id.trim()) {
           activeDriveId = data.active_drive_id.trim();
@@ -288,6 +296,7 @@ export async function loadMultiDriveState(
     nextEnvSlotNumber: Math.max(maxSlotNumber + 1, drives.length + 1),
     schemaNeedsMigration,
     resolvedAdminRowId,
+    rowUpdatedAt,
   };
 }
 

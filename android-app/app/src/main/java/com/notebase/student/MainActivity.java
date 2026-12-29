@@ -62,6 +62,8 @@ import java.io.File;
 import java.net.URI;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -111,6 +113,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean isActivityResumed = false;
     private volatile boolean isEvaluatingBackPress = false;
     private Boolean lastReportedOnlineState = null;
+    private final Set<WebView> activeTempWebViews = Collections.synchronizedSet(new HashSet<>());
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable deferredOfflineRunnable = () -> {
         if (!isActivityResumed || isFinishing() || isDestroyed() || isDeviceOnline()) return;
@@ -621,11 +624,13 @@ public class MainActivity extends AppCompatActivity {
                     return false;
                 }
                 final WebView tempWebView = new WebView(view.getContext());
+                activeTempWebViews.add(tempWebView);
                 WebSettings tempSettings = tempWebView.getSettings();
                 tempSettings.setJavaScriptEnabled(false);
                 tempSettings.setAllowFileAccess(false);
                 tempSettings.setAllowContentAccess(false);
                 final Runnable cleanupTemp = () -> {
+                    activeTempWebViews.remove(tempWebView);
                     try {
                         tempWebView.stopLoading();
                         tempWebView.destroy();
@@ -636,6 +641,7 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                         mainHandler.removeCallbacks(cleanupTemp);
+                        activeTempWebViews.remove(tempWebView);
                         if (req != null && req.getUrl() != null) {
                             String targetUrl = req.getUrl().toString();
                             String targetPath = req.getUrl().getPath();
@@ -1554,6 +1560,17 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        List<WebView> danglingTempViews;
+        synchronized (activeTempWebViews) {
+            danglingTempViews = new ArrayList<>(activeTempWebViews);
+            activeTempWebViews.clear();
+        }
+        for (WebView tv : danglingTempViews) {
+            try {
+                tv.stopLoading();
+                tv.destroy();
+            } catch (Exception ignored) {}
+        }
         mainHandler.removeCallbacksAndMessages(null);
         if (splashOverlay != null) {
             splashOverlay.removeCallbacks(splashTimeoutRunnable);
@@ -1892,31 +1909,29 @@ public class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         enqueueStoragePermissionAndRun(
-                                () -> saveBase64ToDownloadsInternal(base64Data, filename, mimeType)
+                                () -> runIoSafe(() -> saveBase64ToDownloadsInternal(base64Data, filename, mimeType))
                         );
                     }
                 });
                 return false;
             }
-            runIoSafe(() -> {
-                boolean ok = false;
-                try {
-                    byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
-                    if (PdfCacheManager.isSafeBytesForDownload(decoded, isPlainTextMime)) {
-                        ok = pdfCacheManager.saveBytesToDownloads(decoded, safeName, mimeType);
-                    }
-                } catch (Throwable ignored) {}
-                final boolean saved = ok;
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    Toast.makeText(
-                            MainActivity.this,
-                            saved ? ("Saved " + safeName + " to Downloads") : ("Unable to save " + safeName),
-                            Toast.LENGTH_LONG
-                    ).show();
-                });
+            boolean ok = false;
+            try {
+                byte[] decoded = Base64.decode(base64Data, Base64.DEFAULT);
+                if (PdfCacheManager.isSafeBytesForDownload(decoded, isPlainTextMime)) {
+                    ok = pdfCacheManager.saveBytesToDownloads(decoded, safeName, mimeType);
+                }
+            } catch (Throwable ignored) {}
+            final boolean saved = ok;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                Toast.makeText(
+                        MainActivity.this,
+                        saved ? ("Saved " + safeName + " to Downloads") : ("Unable to save " + safeName),
+                        Toast.LENGTH_LONG
+                ).show();
             });
-            return true;
+            return saved;
         }
 
         @JavascriptInterface

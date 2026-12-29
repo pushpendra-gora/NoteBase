@@ -242,7 +242,7 @@ export async function fetchViaDesktopCache(
 }
 
 export async function getDesktopCachedDocIds(): Promise<string[]> {
-  const cfg = getDesktopCacheConfig();
+  const cfg = getDesktopCacheConfig() || (await initDesktopBridgeFromHashAsync());
   if (!cfg) return [];
   try {
     const res = await fetch(`http://127.0.0.1:${cfg.port}/cache/list`, {

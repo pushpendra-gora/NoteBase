@@ -120,7 +120,22 @@ namespace NoteBaseDesktop
             public int Bottom;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
         [DllImport("user32.dll")]
         private static extern bool SystemParametersInfo(int uiAction, int uiParam, ref RECT pvParam, int fWinIni);
@@ -1109,6 +1124,64 @@ namespace NoteBaseDesktop
             return r;
         }
 
+        private static RECT GetWorkAreaForWindow(IntPtr hwnd)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    IntPtr hMon = MonitorFromWindow(hwnd, 2);
+                    if (hMon != IntPtr.Zero)
+                    {
+                        var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                        if (GetMonitorInfo(hMon, ref mi)
+                            && mi.rcWork.Right - mi.rcWork.Left >= 400
+                            && mi.rcWork.Bottom - mi.rcWork.Top >= 300)
+                        {
+                            return mi.rcWork;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return GetPrimaryWorkArea();
+        }
+
+        private static HashSet<uint> FindProfileBrowserPids(string profileDir)
+        {
+            var pids = new HashSet<uint>();
+            if (string.IsNullOrEmpty(profileDir)) return pids;
+            string normalizedProfile = Path.GetFullPath(profileDir).TrimEnd(Path.DirectorySeparatorChar);
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='msedge.exe' OR Name='chrome.exe' OR Name='brave.exe'"))
+                using (ManagementObjectCollection results = searcher.Get())
+                {
+                    foreach (ManagementObject obj in results)
+                    {
+                        try
+                        {
+                            string cmd = obj["CommandLine"] as string;
+                            if (!string.IsNullOrEmpty(cmd)
+                                && cmd.IndexOf(normalizedProfile, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                object pidObj = obj["ProcessId"];
+                                if (pidObj != null)
+                                {
+                                    pids.Add(Convert.ToUInt32(pidObj));
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { try { obj.Dispose(); } catch { } }
+                    }
+                }
+            }
+            catch { }
+            return pids;
+        }
+
         private static bool IsChromiumTopLevelWindow(IntPtr hWnd)
         {
             try
@@ -1125,7 +1198,14 @@ namespace NoteBaseDesktop
             }
         }
 
-        private static IntPtr FindVisibleWindowByTitleContains(IntPtr excludeHwnd, bool chromiumOnly, uint requiredPidA, uint requiredPidB, string[] excludeKeywords, params string[] keywords)
+        private static IntPtr FindVisibleWindowByTitleContains(
+            IntPtr excludeHwnd,
+            bool chromiumOnly,
+            uint requiredPidA,
+            uint requiredPidB,
+            HashSet<uint> allowedPids,
+            string[] excludeKeywords,
+            params string[] keywords)
         {
             IntPtr found = IntPtr.Zero;
             try
@@ -1134,11 +1214,13 @@ namespace NoteBaseDesktop
                 {
                     if (hWnd == excludeHwnd || !IsWindowVisible(hWnd)) return true;
                     if (chromiumOnly && !IsChromiumTopLevelWindow(hWnd)) return true;
-                    if (requiredPidA > 0 || requiredPidB > 0)
+                    if (requiredPidA > 0 || requiredPidB > 0 || allowedPids != null)
                     {
                         uint wPid = 0;
                         GetWindowThreadProcessId(hWnd, out wPid);
-                        if (wPid == 0 || (wPid != requiredPidA && wPid != requiredPidB)) return true;
+                        bool matchesSingle = (requiredPidA > 0 && wPid == requiredPidA) || (requiredPidB > 0 && wPid == requiredPidB);
+                        bool matchesSet = allowedPids != null && allowedPids.Contains(wPid);
+                        if (wPid == 0 || (!matchesSingle && !matchesSet)) return true;
                     }
                     int len = GetWindowTextLength(hWnd);
                     if (len <= 0) return true;
@@ -1197,22 +1279,23 @@ namespace NoteBaseDesktop
                     return false;
                 }
 
-                RECT work = GetPrimaryWorkArea();
+                uint preferredMainPid = _mainBrowserPid > 0 ? (uint)_mainBrowserPid : 0;
+                string[] geminiTitles = { "Gemini", "Google Gemini", "Google AI Studio", "AI Studio", "Sign in - Google" };
+                HashSet<uint> profilePids = FindProfileBrowserPids(_profileDir);
+                IntPtr noteBaseHwnd = preferredMainPid > 0
+                    ? FindVisibleWindowByTitleContains(IntPtr.Zero, true, preferredMainPid, 0, null, geminiTitles, PortalConfig.AppTitle, "NoteBase")
+                    : IntPtr.Zero;
+                if (noteBaseHwnd == IntPtr.Zero && profilePids.Count > 0)
+                {
+                    noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, 0, 0, profilePids, geminiTitles, PortalConfig.AppTitle, "NoteBase");
+                }
+                RECT work = GetWorkAreaForWindow(noteBaseHwnd);
                 int workW = work.Right - work.Left;
                 int workH = work.Bottom - work.Top;
                 int leftW = workW / 2;
                 int rightX = work.Left + leftW;
                 int rightW = workW - leftW;
 
-                uint preferredMainPid = _mainBrowserPid > 0 ? (uint)_mainBrowserPid : 0;
-                string[] geminiExclude = { "Gemini", "Google Gemini", "Sign in - Google" };
-                IntPtr noteBaseHwnd = preferredMainPid > 0
-                    ? FindVisibleWindowByTitleContains(IntPtr.Zero, true, preferredMainPid, 0, geminiExclude, PortalConfig.AppTitle, "NoteBase")
-                    : IntPtr.Zero;
-                if (noteBaseHwnd == IntPtr.Zero)
-                {
-                    noteBaseHwnd = FindVisibleWindowByTitleContains(IntPtr.Zero, true, 0, 0, geminiExclude, PortalConfig.AppTitle, "NoteBase");
-                }
                 uint noteBasePid = 0;
                 if (noteBaseHwnd != IntPtr.Zero)
                 {
@@ -1221,9 +1304,9 @@ namespace NoteBaseDesktop
                 }
 
                 uint geminiPid = _lastGeminiPid > 0 ? (uint)_lastGeminiPid : 0;
-                if (noteBasePid > 0 || geminiPid > 0)
+                if (noteBasePid > 0 || geminiPid > 0 || profilePids.Count > 0)
                 {
-                    IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, geminiPid, null, "Gemini", "Google Gemini", "Sign in - Google");
+                    IntPtr existingGemini = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, geminiPid, profilePids, null, geminiTitles);
                     if (existingGemini != IntPtr.Zero)
                     {
                         SnapWindowToRect(existingGemini, rightX, work.Top, rightW, workH);
@@ -1264,7 +1347,8 @@ namespace NoteBaseDesktop
                         for (int attempt = 0; attempt < 20; attempt++)
                         {
                             Thread.Sleep(220);
-                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, spawnedPid, null, "Gemini", "Google Gemini", "Sign in - Google");
+                            HashSet<uint> liveProfilePids = FindProfileBrowserPids(_profileDir);
+                            IntPtr gHwnd = FindVisibleWindowByTitleContains(noteBaseHwnd, true, noteBasePid, spawnedPid, liveProfilePids, null, geminiTitles);
                             if (gHwnd != IntPtr.Zero)
                             {
                                 SnapWindowToRect(gHwnd, rightX, work.Top, rightW, workH);
@@ -2011,8 +2095,10 @@ namespace NoteBaseDesktop
             catch { }
 
             bool createdNew;
+            bool ownsMutex = false;
             using (var singleInstanceMutex = new Mutex(true, "Local\\NoteBaseDesktop_" + PortalConfig.PortalKey, out createdNew))
             {
+                ownsMutex = createdNew;
                 try
                 {
                     string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -2027,28 +2113,9 @@ namespace NoteBaseDesktop
                     int cachePort = 0;
                     string sessionToken = "";
 
-                    if (createdNew)
+                    if (!createdNew)
                     {
-                        cachePort = DesktopCacheServer.Start(cacheDir, out sessionToken);
-                        try
-                        {
-                            string metaJson = new JavaScriptSerializer().Serialize(new { port = cachePort, token = sessionToken });
-                            string tmpBridge = bridgeMetaPath + ".tmp";
-                            File.WriteAllText(tmpBridge, metaJson, Encoding.UTF8);
-                            if (File.Exists(bridgeMetaPath))
-                            {
-                                try { File.Replace(tmpBridge, bridgeMetaPath, null); } catch { File.Delete(bridgeMetaPath); File.Move(tmpBridge, bridgeMetaPath); }
-                            }
-                            else
-                            {
-                                File.Move(tmpBridge, bridgeMetaPath);
-                            }
-                        }
-                        catch { }
-                    }
-                    else
-                    {
-                        for (int waitAttempt = 0; waitAttempt < 20; waitAttempt++)
+                        for (int waitAttempt = 0; waitAttempt < 14; waitAttempt++)
                         {
                             try
                             {
@@ -2071,6 +2138,23 @@ namespace NoteBaseDesktop
                             catch { }
                             Thread.Sleep(250);
                         }
+                        if (cachePort <= 0)
+                        {
+                            try
+                            {
+                                if (singleInstanceMutex.WaitOne(3500))
+                                {
+                                    ownsMutex = true;
+                                    createdNew = true;
+                                }
+                            }
+                            catch (AbandonedMutexException)
+                            {
+                                ownsMutex = true;
+                                createdNew = true;
+                            }
+                            catch { }
+                        }
                     }
 
                     bool isEdge;
@@ -2080,18 +2164,56 @@ namespace NoteBaseDesktop
                     if (!string.IsNullOrEmpty(browserPath))
                     {
                         string launchUrl = PortalConfig.PortalUrl;
-                        if (cachePort > 0 && !string.IsNullOrEmpty(sessionToken))
+                        string exchangeCode = "";
+                        if (!createdNew && cachePort > 0 && !string.IsNullOrEmpty(sessionToken))
                         {
-                            string exchangeCode = createdNew
-                                ? DesktopCacheServer.IssueExchangeCode()
-                                : DesktopCacheServer.RequestExchangeCode(cachePort, sessionToken);
-                            if (!string.IsNullOrEmpty(exchangeCode))
+                            exchangeCode = DesktopCacheServer.RequestExchangeCode(cachePort, sessionToken);
+                            if (string.IsNullOrEmpty(exchangeCode))
                             {
-                                launchUrl = PortalConfig.PortalUrl
-                                    + "#nbDesktopPort=" + cachePort
-                                    + "&nbDesktopCode=" + Uri.EscapeDataString(exchangeCode)
-                                    + "&nbDesktopPortal=" + Uri.EscapeDataString(PortalConfig.PortalKey.ToLowerInvariant());
+                                try
+                                {
+                                    if (singleInstanceMutex.WaitOne(3500))
+                                    {
+                                        ownsMutex = true;
+                                        createdNew = true;
+                                    }
+                                }
+                                catch (AbandonedMutexException)
+                                {
+                                    ownsMutex = true;
+                                    createdNew = true;
+                                }
+                                catch { }
                             }
+                        }
+
+                        if (createdNew)
+                        {
+                            cachePort = DesktopCacheServer.Start(cacheDir, out sessionToken);
+                            try
+                            {
+                                string metaJson = new JavaScriptSerializer().Serialize(new { port = cachePort, token = sessionToken });
+                                string tmpBridge = bridgeMetaPath + ".tmp";
+                                File.WriteAllText(tmpBridge, metaJson, Encoding.UTF8);
+                                if (File.Exists(bridgeMetaPath))
+                                {
+                                    try { File.Replace(tmpBridge, bridgeMetaPath, null); } catch { File.Delete(bridgeMetaPath); File.Move(tmpBridge, bridgeMetaPath); }
+                                }
+                                else
+                                {
+                                    File.Move(tmpBridge, bridgeMetaPath);
+                                }
+                            }
+                            catch { }
+                            exchangeCode = DesktopCacheServer.IssueExchangeCode();
+                        }
+
+                        if (cachePort > 0 && !string.IsNullOrEmpty(sessionToken) && !string.IsNullOrEmpty(exchangeCode))
+                        {
+                            launchUrl = PortalConfig.PortalUrl
+                                + "#nbDesktopPort=" + cachePort
+                                + "&nbDesktopCode=" + Uri.EscapeDataString(exchangeCode)
+                                + "&nbDesktopPortal=" + Uri.EscapeDataString(PortalConfig.PortalKey.ToLowerInvariant());
                         }
 
                         string extraEdgeFlags = isEdge ? " --disable-features=msEdgeSidebarV2" : "";
@@ -2140,11 +2262,12 @@ namespace NoteBaseDesktop
                                     if (!procAlive)
                                     {
                                         bool profileBrowserAlive = IsProfileBrowserProcessAlive(profileDir);
-                                        if (!profileBrowserAlive && (!lockExists || staleLockChecks >= 2))
+                                        bool recentBridgeActivity = (DateTime.UtcNow - new DateTime(DesktopCacheServer.LastActivityUtcTicks, DateTimeKind.Utc)).TotalSeconds < 4.0;
+                                        if (!profileBrowserAlive && !recentBridgeActivity && (!lockExists || staleLockChecks >= 2))
                                         {
                                             break;
                                         }
-                                        staleLockChecks = profileBrowserAlive ? 0 : (staleLockChecks + 1);
+                                        staleLockChecks = (profileBrowserAlive || recentBridgeActivity) ? 0 : (staleLockChecks + 1);
                                     }
                                     else
                                     {
@@ -2162,12 +2285,12 @@ namespace NoteBaseDesktop
                                 }
                                 Thread.Sleep(2500);
                             }
-                            DesktopCacheServer.Stop();
                             try
                             {
                                 if (File.Exists(bridgeMetaPath)) File.Delete(bridgeMetaPath);
                             }
                             catch { }
+                            DesktopCacheServer.Stop();
                         }
                     }
 
@@ -2182,6 +2305,13 @@ namespace NoteBaseDesktop
                         MessageBoxIcon.Error
                     );
                     return 1;
+                }
+                finally
+                {
+                    if (ownsMutex)
+                    {
+                        try { singleInstanceMutex.ReleaseMutex(); } catch { }
+                    }
                 }
             }
         }

@@ -95,7 +95,6 @@ import { addNoteBaseLogoWatermark } from '../../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl } from '../../../lib/urlSafety';
 import {
   NoteBaseWindow,
-  getAllOfflineBlobIds,
   getAllOfflineBlobIdsSafe,
   getDesktopCachedDocIds,
   getOfflineFileBlob,
@@ -776,30 +775,38 @@ function DashboardContent() {
     };
 
     const syncCachedIndicators = () => {
-      getAllOfflineBlobIds()
-        .catch(() => [] as string[])
-        .then((idbIds) => {
-          if (!active) return;
+      getAllOfflineBlobIdsSafe()
+        .catch(() => ({ ok: false, ids: [] as string[] }))
+        .then((idbRes) => {
+          if (!active || !idbRes.ok) return;
+          const idbIds = idbRes.ids;
           const idbSet = new Set(idbIds);
           const bridge =
             typeof window !== 'undefined' && isAndroidStudentApp() && isAndroidBridgeReady()
               ? (window as NoteBaseWindow).NoteBaseAndroid || null
               : null;
+
+          const toPrune: string[] = [];
+          if (bridge && typeof bridge.isPdfCachedOnDisk === 'function') {
+            for (const existingId of Array.from(getSavedCachedIdSet())) {
+              if (!idbSet.has(existingId)) {
+                try {
+                  if (!bridge.isPdfCachedOnDisk(existingId)) {
+                    toPrune.push(existingId);
+                  }
+                } catch {}
+              }
+            }
+          }
+          for (const pruneId of toPrune) {
+            unmarkDocCachedOffline(pruneId);
+          }
+
           setCachedPdfIds((prev) => {
             const next = new Set(prev);
             let changed = false;
-            if (bridge && typeof bridge.isPdfCachedOnDisk === 'function') {
-              for (const existingId of Array.from(next)) {
-                if (!idbSet.has(existingId)) {
-                  try {
-                    if (!bridge.isPdfCachedOnDisk(existingId)) {
-                      next.delete(existingId);
-                      unmarkDocCachedOffline(existingId);
-                      changed = true;
-                    }
-                  } catch {}
-                }
-              }
+            for (const pruneId of toPrune) {
+              if (next.delete(pruneId)) changed = true;
             }
             for (const id of idbIds) {
               if (!next.has(id)) {

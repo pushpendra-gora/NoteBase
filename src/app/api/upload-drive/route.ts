@@ -1234,7 +1234,7 @@ export async function DELETE(req: NextRequest) {
           const multiState = await loadMultiDriveState(client);
           const boundDrive = boundDriveId
             ? multiState.drives.find((d) => d.id === boundDriveId) || null
-            : multiState.activeDrive;
+            : null;
           if (!boundDrive) {
             return NextResponse.json(
               { success: false, error: 'Forbidden. Unable to resolve bound Google Drive for rollback.' },
@@ -1244,7 +1244,8 @@ export async function DELETE(req: NextRequest) {
           preferredWebhook = boundDrive.webhookUrl;
           strictWebhookOnly = true;
 
-          // Verify file metadata (created inside upload window + inside target folder) before deleting
+          // Fail closed: require verified Drive metadata (created inside upload window + inside target folder) before deleting
+          let metadataVerified = false;
           try {
             const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
             const tokRes = await fetch(boundDrive.webhookUrl, {
@@ -1279,15 +1280,18 @@ export async function DELETE(req: NextRequest) {
                 const tokMs = typeof orphanPayload?.iat === 'number' ? orphanPayload.iat * 1000 : NaN;
                 const fParents = Array.isArray(fMeta?.parents) ? fMeta.parents : [];
                 const folderOk = !boundFolderId || fParents.includes(boundFolderId);
-                if (!Number.isFinite(cMs) || !Number.isFinite(tokMs) || cMs < tokMs - 30_000 || !folderOk) {
-                  return NextResponse.json(
-                    { success: false, error: 'Forbidden. Rollback denied for file outside this upload session.' },
-                    { status: 403 }
-                  );
+                if (Number.isFinite(cMs) && Number.isFinite(tokMs) && cMs >= tokMs - 30_000 && folderOk) {
+                  metadataVerified = true;
                 }
               }
             }
           } catch {}
+          if (!metadataVerified) {
+            return NextResponse.json(
+              { success: false, error: 'Forbidden. Unable to verify file metadata within this upload session.' },
+              { status: 403 }
+            );
+          }
         }
       }
 

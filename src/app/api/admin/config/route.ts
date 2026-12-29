@@ -108,14 +108,17 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const { data: updatedRows, error } = await client
+      let setActiveQuery = client
         .from('admin_credentials')
         .update({
           active_drive_id: target.id,
           updated_at: new Date().toISOString(),
         })
-        .eq('id', targetAdminRowId)
-        .select('id');
+        .eq('id', targetAdminRowId);
+      if (state.rowUpdatedAt) {
+        setActiveQuery = setActiveQuery.eq('updated_at', state.rowUpdatedAt);
+      }
+      const { data: updatedRows, error } = await setActiveQuery.select('id');
 
       if (error) {
         if (isMissingMultiDriveColumnError(error)) {
@@ -133,8 +136,13 @@ export async function POST(req: NextRequest) {
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
-          { success: false, error: 'Could not update active drive in admin_credentials.' },
-          { status: 404 }
+          {
+            success: false,
+            error: state.rowUpdatedAt
+              ? 'Drives were modified concurrently. Refresh and try again.'
+              : 'Could not update active drive in admin_credentials.',
+          },
+          { status: state.rowUpdatedAt ? 409 : 404 }
         );
       }
 
@@ -221,13 +229,7 @@ export async function POST(req: NextRequest) {
         updatePayload.active_drive_id = newId;
       }
 
-      const prevSnapshotRow = await client
-        .from('admin_credentials')
-        .select('updated_at')
-        .eq('id', targetAdminRowId)
-        .limit(1)
-        .maybeSingle();
-      const prevUpdatedAt = (prevSnapshotRow.data as { updated_at?: string | null } | null)?.updated_at ?? null;
+      const prevUpdatedAt = state.rowUpdatedAt ?? null;
 
       let updateQuery = client
         .from('admin_credentials')
@@ -254,8 +256,13 @@ export async function POST(req: NextRequest) {
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
-          { success: false, error: 'Could not save new drive to admin_credentials.' },
-          { status: 404 }
+          {
+            success: false,
+            error: prevUpdatedAt
+              ? 'Drives were modified concurrently. Refresh and try again.'
+              : 'Could not save new drive to admin_credentials.',
+          },
+          { status: prevUpdatedAt ? 409 : 404 }
         );
       }
 
@@ -306,13 +313,7 @@ export async function POST(req: NextRequest) {
         updatePayload.gdrive_folder_id = null;
       }
 
-      const prevSnapshotRow = await client
-        .from('admin_credentials')
-        .select('updated_at')
-        .eq('id', targetAdminRowId)
-        .limit(1)
-        .maybeSingle();
-      const prevUpdatedAt = (prevSnapshotRow.data as { updated_at?: string | null } | null)?.updated_at ?? null;
+      const prevUpdatedAt = state.rowUpdatedAt ?? null;
 
       let updateQuery = client
         .from('admin_credentials')
@@ -339,8 +340,13 @@ export async function POST(req: NextRequest) {
       }
       if (!updatedRows || updatedRows.length === 0) {
         return NextResponse.json(
-          { success: false, error: 'Could not update drives in admin_credentials.' },
-          { status: 404 }
+          {
+            success: false,
+            error: prevUpdatedAt
+              ? 'Drives were modified concurrently. Refresh and try again.'
+              : 'Could not update drives in admin_credentials.',
+          },
+          { status: prevUpdatedAt ? 409 : 404 }
         );
       }
 

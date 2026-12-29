@@ -196,10 +196,10 @@ public class NativePdfViewerView extends View {
                 float prevScale = scaleFactor;
                 float nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prevScale * factor));
                 if (nextScale >= MAX_SCALE - 0.01f && prevScale >= MAX_SCALE - 0.01f && factor >= 0.985f) {
-                    return true;
+                    return false;
                 }
                 if (Math.abs(nextScale - prevScale) < 0.003f) {
-                    return true;
+                    return false;
                 }
 
                 float focusX = detector.getFocusX();

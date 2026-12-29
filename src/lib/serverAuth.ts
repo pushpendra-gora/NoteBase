@@ -231,7 +231,11 @@ export async function checkPersistentRateLimit(
     }
     if (lockedUntilMs > 0 && lockedUntilMs <= now) {
       loginAttempts.delete(key);
-      await client.from('auth_rate_limits').delete().eq('key', key);
+      await client
+        .from('auth_rate_limits')
+        .delete()
+        .eq('key', key)
+        .eq('locked_until', data.locked_until);
       return { allowed: true, retryAfterSec: 0 };
     }
     return isLoginRateLimited(key, maxAttempts);
@@ -302,7 +306,7 @@ export async function recordPersistentFailedAttempt(
             ? existingLockedUntil
             : now + lockoutMs;
 
-        const { data: casRows, error: casErr } = await client
+        let casQuery = client
           .from('auth_rate_limits')
           .update({
             attempts: nextAttempts,
@@ -310,8 +314,12 @@ export async function recordPersistentFailedAttempt(
             updated_at: new Date(now).toISOString(),
           })
           .eq('key', key)
-          .eq('attempts', data.attempts)
-          .select('key');
+          .eq('attempts', data.attempts);
+        casQuery =
+          data.locked_until != null
+            ? casQuery.eq('locked_until', data.locked_until)
+            : casQuery.is('locked_until', null);
+        const { data: casRows, error: casErr } = await casQuery.select('key');
 
         if (casErr) return local;
 
@@ -391,7 +399,7 @@ export async function consumePersistentRateLimitSlot(
 
         const nextAttempts = isWindowActive ? prevAttempts + 1 : 1;
         const nextResetAt = isWindowActive ? existingLockedUntil : now + windowMs;
-        const { data: casRows, error: casErr } = await client
+        let casQuery = client
           .from('auth_rate_limits')
           .update({
             attempts: nextAttempts,
@@ -399,8 +407,12 @@ export async function consumePersistentRateLimitSlot(
             updated_at: new Date(now).toISOString(),
           })
           .eq('key', key)
-          .eq('attempts', data.attempts)
-          .select('key');
+          .eq('attempts', data.attempts);
+        casQuery =
+          data.locked_until != null
+            ? casQuery.eq('locked_until', data.locked_until)
+            : casQuery.is('locked_until', null);
+        const { data: casRows, error: casErr } = await casQuery.select('key');
 
         if (casErr) break;
         if (Array.isArray(casRows) && casRows.length > 0) {

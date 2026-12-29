@@ -98,7 +98,21 @@ export function useAnnotationWorkspace({
       if (currentDocIdRef.current === targetDocId) {
         setSaveState('saving');
       }
-      const ok = await saveLocalPdfWorkspace(targetDocId, targetStrokes, targetPrefs);
+      let strokesToPersist = targetStrokes;
+      if (
+        currentDocIdRef.current === targetDocId &&
+        !initialLoadDoneRef.current &&
+        !hasUserEditedStrokesRef.current &&
+        !userClearedBeforeLoadRef.current
+      ) {
+        try {
+          const existing = await loadLocalPdfWorkspace(targetDocId);
+          if (existing.strokes.length > 0 && !userClearedBeforeLoadRef.current) {
+            strokesToPersist = existing.strokes;
+          }
+        } catch {}
+      }
+      const ok = await saveLocalPdfWorkspace(targetDocId, strokesToPersist, targetPrefs);
       if (currentDocIdRef.current !== targetDocId) return;
       if (ok) {
         savedRevisionRef.current = Math.max(savedRevisionRef.current, revisionAtStart);
@@ -280,7 +294,18 @@ export function useAnnotationWorkspace({
         saveTimerRef.current = null;
       }
       if (strokeRevisionRef.current > savedRevisionRef.current) {
-        void saveLocalPdfWorkspace(targetDocId, strokesRef.current, customPrefsRef.current);
+        const shouldPreserveDiskStrokes =
+          !initialLoadDoneRef.current &&
+          !hasUserEditedStrokesRef.current &&
+          !userClearedBeforeLoadRef.current;
+        if (shouldPreserveDiskStrokes) {
+          const latestPrefs = customPrefsRef.current;
+          void loadLocalPdfWorkspace(targetDocId)
+            .then((existing) => saveLocalPdfWorkspace(targetDocId, existing.strokes, latestPrefs))
+            .catch(() => {});
+        } else {
+          void saveLocalPdfWorkspace(targetDocId, strokesRef.current, customPrefsRef.current);
+        }
       }
     };
   }, [docId, enableAnnotations]);
@@ -400,11 +425,12 @@ export function useAnnotationWorkspace({
     pageNumber: number,
     xNorm: number,
     yNorm: number,
-    onRepaint: (pageNumber: number) => void
+    onRepaint: (pageNumber: number) => void,
+    rotation = 0
   ) => {
     const current = strokesRef.current;
     const filtered = current.filter(
-      (s) => s.pageNumber !== pageNumber || !strokeHitTest(s, xNorm, yNorm)
+      (s) => s.pageNumber !== pageNumber || !strokeHitTest(s, xNorm, yNorm, rotation)
     );
     if (filtered.length !== current.length) {
       const pushSnapshot = !erasedInGestureRef.current;
@@ -468,7 +494,7 @@ export function useAnnotationWorkspace({
     if (activeTool === 'text') {
       const existingNote = [...strokesRef.current]
         .reverse()
-        .find((s) => s.pageNumber === pageNumber && s.tool === 'text' && strokeHitTest(s, pt.x, pt.y));
+        .find((s) => s.pageNumber === pageNumber && s.tool === 'text' && strokeHitTest(s, pt.x, pt.y, activeRotation));
       if (existingNote) {
         setPenColor(existingNote.color);
         setTextFontSize(
@@ -503,7 +529,7 @@ export function useAnnotationWorkspace({
     if (activeTool === 'eraser') {
       isErasingRef.current = true;
       erasedInGestureRef.current = false;
-      eraseAtPoint(pageNumber, pt.x, pt.y, onRepaint);
+      eraseAtPoint(pageNumber, pt.x, pt.y, onRepaint, activeRotation);
       return;
     }
 
@@ -539,7 +565,7 @@ export function useAnnotationWorkspace({
     const pt = unrotateNormPoint(getNormalizedCanvasPoint(canvas, e.clientX, e.clientY), activeRotation);
 
     if (activeTool === 'eraser' && isErasingRef.current) {
-      eraseAtPoint(pageNumber, pt.x, pt.y, onRepaint);
+      eraseAtPoint(pageNumber, pt.x, pt.y, onRepaint, activeRotation);
       return;
     }
 

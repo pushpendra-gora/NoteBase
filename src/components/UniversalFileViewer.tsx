@@ -145,13 +145,8 @@ export default function UniversalFileViewer({
   const effectiveDarkMode = visualTheme.isDarkSurface;
 
   const repaintCurrentCanvas = useCallback(() => {
-    paintCanvasOverlay(
-      annCanvasRef.current,
-      currentPage,
-      effectiveDarkMode,
-      fileCategory === 'image'
-    );
-  }, [paintCanvasOverlay, currentPage, effectiveDarkMode, fileCategory]);
+    paintCanvasOverlay(annCanvasRef.current, currentPage, effectiveDarkMode, true);
+  }, [paintCanvasOverlay, currentPage, effectiveDarkMode]);
 
   useEffect(() => {
     repaintCurrentCanvas();
@@ -248,6 +243,9 @@ export default function UniversalFileViewer({
           if (extraRot !== 0) {
             ctx.rotate((extraRot * Math.PI) / 180);
           }
+          if (visualTheme.filter) {
+            ctx.filter = visualTheme.filter;
+          }
           ctx.drawImage(loadedImg, -dw / 2, -dh / 2, dw, dh);
           ctx.restore();
         }
@@ -296,7 +294,7 @@ export default function UniversalFileViewer({
     } finally {
       setIsExportingPdf(false);
     }
-  }, [isExportingPdf, effectiveDarkMode, fileCategory, imageSrc, imgNaturalSize, currentPage, docTitle, strokesRef, customPrefsRef]);
+  }, [isExportingPdf, effectiveDarkMode, visualTheme.filter, fileCategory, imageSrc, imgNaturalSize, currentPage, docTitle, strokesRef, customPrefsRef]);
 
   const dockLeft = sideDocked && dockSide === 'left';
   const dockRight = sideDocked && dockSide === 'right';
@@ -496,57 +494,78 @@ export default function UniversalFileViewer({
             </div>
           </div>
         ) : (
-          <div className="relative flex-1 w-full h-full flex flex-col overflow-auto">
+          <div className="relative flex-1 w-full h-full flex overflow-auto">
             <div
               style={{
-                ...(visualTheme.filter ? { filter: visualTheme.filter } : {}),
-                ...(customPrefs.rotation !== 0 ? { transform: `rotate(${customPrefs.rotation}deg)` } : {}),
                 zoom: zoomPercent !== 100 ? zoomPercent / 100 : undefined,
               }}
-              className={`flex-1 w-full flex flex-col ${
-                zoomPercent !== 100 ? 'min-w-max min-h-full' : 'h-full overflow-hidden'
+              className={`relative flex-1 w-full h-full flex flex-col shrink-0 ${
+                zoomPercent === 100 && rotationDeg === 0 ? 'overflow-hidden' : ''
               }`}
             >
-              {children}
-            </div>
+              <div
+                style={{
+                  ...(visualTheme.filter ? { filter: visualTheme.filter } : {}),
+                  ...(isQuarterTurn && stageSize.width > 0 && stageSize.height > 0
+                    ? {
+                        width: `${stageSize.height}px`,
+                        height: `${stageSize.width}px`,
+                        position: 'absolute',
+                        left: '50%',
+                        top: '50%',
+                        transform: `translate(-50%, -50%) rotate(${rotationDeg}deg)`,
+                      }
+                    : rotationDeg !== 0
+                    ? { transform: `rotate(${rotationDeg}deg)` }
+                    : {}),
+                }}
+                className={`${
+                  isQuarterTurn && stageSize.width > 0 && stageSize.height > 0
+                    ? 'flex flex-col overflow-hidden'
+                    : 'flex-1 w-full h-full flex flex-col overflow-hidden'
+                }`}
+              >
+                {children}
+              </div>
 
-            {enableAnnotations && (
-              <>
-                <canvas
-                  ref={annCanvasRef}
-                  onPointerDown={(e) =>
-                    handleAnnotationPointerDown(1, e, () => repaintCurrentCanvas(), false)
-                  }
-                  onPointerMove={(e) =>
-                    handleAnnotationPointerMove(1, e, () => repaintCurrentCanvas(), false)
-                  }
-                  onPointerUp={(e) => finishActiveStroke(1, e, () => repaintCurrentCanvas())}
-                  onPointerCancel={(e) => cancelActiveStroke(1, e, () => repaintCurrentCanvas())}
-                  style={{ touchAction: activeTool === 'scroll' ? 'auto' : 'none' }}
-                  className={`absolute inset-0 w-full h-full z-20 ${
-                    activeTool === 'scroll'
-                      ? 'pointer-events-none'
-                      : activeTool === 'eraser'
-                      ? 'cursor-cell'
-                      : activeTool === 'text'
-                      ? 'cursor-text'
-                      : 'cursor-crosshair'
-                  }`}
-                />
-                {textEditor && (
-                  <FloatingTextNoteEditor
-                    textEditor={textEditor}
-                    rotation={0}
-                    effectiveDarkMode={effectiveDarkMode}
-                    onChangeValue={(val) =>
-                      setTextEditor((prev) => (prev ? { ...prev, value: val } : null))
+              {enableAnnotations && (
+                <>
+                  <canvas
+                    ref={annCanvasRef}
+                    onPointerDown={(e) =>
+                      handleAnnotationPointerDown(1, e, () => repaintCurrentCanvas(), true)
                     }
-                    onCancel={() => setTextEditor(null)}
-                    onCommit={() => commitTextNote(() => repaintCurrentCanvas())}
+                    onPointerMove={(e) =>
+                      handleAnnotationPointerMove(1, e, () => repaintCurrentCanvas(), true)
+                    }
+                    onPointerUp={(e) => finishActiveStroke(1, e, () => repaintCurrentCanvas())}
+                    onPointerCancel={(e) => cancelActiveStroke(1, e, () => repaintCurrentCanvas())}
+                    style={{ touchAction: activeTool === 'scroll' ? 'auto' : 'none' }}
+                    className={`absolute inset-0 w-full h-full z-20 ${
+                      activeTool === 'scroll'
+                        ? 'pointer-events-none'
+                        : activeTool === 'eraser'
+                        ? 'cursor-cell'
+                        : activeTool === 'text'
+                        ? 'cursor-text'
+                        : 'cursor-crosshair'
+                    }`}
                   />
-                )}
-              </>
-            )}
+                  {textEditor && (
+                    <FloatingTextNoteEditor
+                      textEditor={textEditor}
+                      rotation={rotationDeg}
+                      effectiveDarkMode={effectiveDarkMode}
+                      onChangeValue={(val) =>
+                        setTextEditor((prev) => (prev ? { ...prev, value: val } : null))
+                      }
+                      onCancel={() => setTextEditor(null)}
+                      onCommit={() => commitTextNote(() => repaintCurrentCanvas())}
+                    />
+                  )}
+                </>
+              )}
+            </div>
           </div>
         )}
       </div>

@@ -83,8 +83,25 @@ function extractDriveConfirmUrl(html: string, driveId: string): string | null {
   return url;
 }
 
-function looksLikeDriveErrorHtml(text: string): boolean {
+function looksLikeDriveErrorHtml(text: string, isHtmlDoc = false): boolean {
   const lower = text.toLowerCase();
+  const hasGoogleAuthOrPortalMarker =
+    lower.includes('accounts.google.com/servicelogin') ||
+    lower.includes('sign in - google accounts') ||
+    lower.includes('<title>google drive') ||
+    lower.includes('drive.google.com');
+  if (isHtmlDoc) {
+    return (
+      hasGoogleAuthOrPortalMarker &&
+      (lower.includes('servicelogin') ||
+        lower.includes('sign in - google accounts') ||
+        lower.includes('virus scan warning') ||
+        lower.includes('quota exceeded') ||
+        lower.includes('you need access') ||
+        lower.includes('request access') ||
+        lower.includes('file you have requested does not exist'))
+    );
+  }
   return (
     lower.includes('accounts.google.com') ||
     lower.includes('servicelogin') ||
@@ -161,12 +178,16 @@ export async function GET(req: NextRequest) {
       (titleExt && isAllowedExtension(titleExt) ? titleExt : '') ||
       (urlExt && isAllowedExtension(urlExt) ? urlExt : '') ||
       (pathExt && isAllowedExtension(pathExt) ? pathExt : '');
+    const safeQueryFallback =
+      queryExpected && queryExpected !== 'csv' && queryExpected !== 'excel'
+        ? queryExpected
+        : dbCategory;
     const expectedCategory =
       dbCategory === 'excel' && dbExt === 'csv'
         ? 'csv'
         : dbExt || dbCategory !== 'pdf'
         ? dbCategory
-        : queryExpected || dbCategory;
+        : safeQueryFallback;
 
     const workspaceExportUrl = (() => {
       try {
@@ -314,12 +335,17 @@ export async function GET(req: NextRequest) {
                 : headStr;
             if (driveId) {
               const confirmUrl = extractDriveConfirmUrl(fullHtml, driveId);
-              if (confirmUrl && confirmUrl !== currentUrl && isAllowedUpstreamUrl(confirmUrl)) {
+              if (
+                confirmUrl &&
+                confirmUrl !== currentUrl &&
+                isAllowedUpstreamUrl(confirmUrl) &&
+                (dbCategory !== 'html' || fullHtml.toLowerCase().includes('virus scan warning') || fullHtml.toLowerCase().includes('uc-download-link'))
+              ) {
                 currentUrl = confirmUrl;
                 continue;
               }
             }
-            if (looksLikeDriveErrorHtml(fullHtml)) {
+            if (looksLikeDriveErrorHtml(fullHtml, dbCategory === 'html')) {
               break;
             }
           }
@@ -331,7 +357,6 @@ export async function GET(req: NextRequest) {
             merged.byteLength >= 2 &&
             ((merged[0] === 0xff && merged[1] === 0xfe) || (merged[0] === 0xfe && merged[1] === 0xff));
           const isCsvRequest =
-            expectedCategory === 'csv' ||
             dbExt === 'csv' ||
             docTitle.toLowerCase().endsWith('.csv') ||
             sourceUrl.split(/[?#]/)[0].toLowerCase().endsWith('.csv');
@@ -386,6 +411,15 @@ export async function GET(req: NextRequest) {
           const isOlePkg = merged.byteLength >= 8 && merged[0] === 0xd0 && merged[1] === 0xcf && merged[2] === 0x11 && merged[3] === 0xe0;
           const isWorkspaceDocPdfExport = Boolean(workspaceExportUrl?.includes('docs.google.com/document/d/') && isPdfSignature);
           if (expectedCategory === 'pptx' && !isZipPkg && !isOlePkg) {
+            break;
+          }
+          if (
+            expectedCategory === 'excel' &&
+            !isCsvRequest &&
+            !isZipPkg &&
+            !isOlePkg &&
+            !headStr.trimStart().toLowerCase().startsWith('<?xml')
+          ) {
             break;
           }
           if (

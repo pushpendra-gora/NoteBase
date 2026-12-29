@@ -1371,12 +1371,18 @@ export function FloatingTextNoteEditor({
   onCommit: () => void;
 }) {
   const screenNotePt = rotateNormPoint({ x: textEditor.xNorm, y: textEditor.yNorm }, rotation);
+  const editorPosStyle: React.CSSProperties = {
+    ...(screenNotePt.x > 0.55
+      ? { right: '8px' }
+      : { left: `${Math.max(2, Math.min(55, screenNotePt.x * 100))}%` }),
+    ...(screenNotePt.y > 0.72
+      ? { bottom: '8px' }
+      : { top: `${Math.max(2, Math.min(72, screenNotePt.y * 100))}%` }),
+    maxWidth: 'calc(100% - 16px)',
+  };
   return (
     <div
-      style={{
-        left: `${Math.max(2, Math.min(68, screenNotePt.x * 100))}%`,
-        top: `${Math.max(2, Math.min(82, screenNotePt.y * 100))}%`,
-      }}
+      style={editorPosStyle}
       className={`absolute z-30 w-64 rounded-xl border p-2 shadow-2xl space-y-1.5 ${
         effectiveDarkMode
           ? 'bg-zinc-900 border-zinc-700 text-zinc-100'

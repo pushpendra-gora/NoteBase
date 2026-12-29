@@ -831,7 +831,7 @@ export function inspectOle2DirectoryBytes(
 ): FileValidationResult | null {
   if (!dirBytes || dirBytes.length < 128) return null;
   const names: string[] = [];
-  for (let off = 0; off + 128 <= dirBytes.length && names.length < 256; off += 128) {
+  for (let off = 0; off + 128 <= dirBytes.length; off += 128) {
     const typeFlag = dirBytes[off + 66];
     if (typeFlag === 0) continue;
     const nameByteLen = dirBytes[off + 64] | (dirBytes[off + 65] << 8);
