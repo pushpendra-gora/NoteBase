@@ -4,6 +4,40 @@ import DOMPurify from 'dompurify';
  * Validates that a URL is an explicit http://, https://, or gdrive:// reference
  * and blocks dangerous protocols such as javascript:, data:, vbscript:, or file:.
  */
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !h ||
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === '::1' ||
+    h.startsWith('fe80:') ||
+    h.startsWith('fc') ||
+    h.startsWith('fd')
+  ) {
+    return true;
+  }
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeSafeExternalUrl(rawUrl?: string | null): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
@@ -19,10 +53,13 @@ export function normalizeSafeExternalUrl(rawUrl?: string | null): string | null 
 
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString();
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return null;
     }
-    return null;
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return null;
+    }
+    return parsed.toString();
   } catch {
     return null;
   }
@@ -119,7 +156,9 @@ function stripUntrustedExternalSubresources(html: string, injectPreviewCsp = fal
     const hasDocRoot = /<html[\s>]/i.test(html);
     return hasDocRoot || injectPreviewCsp ? `<!doctype html>\n${doc.documentElement.outerHTML}` : doc.body.innerHTML;
   } catch {
-    return html;
+    return injectPreviewCsp
+      ? '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\';"></head><body><p>Preview unavailable.</p></body></html>'
+      : '';
   }
 }
 

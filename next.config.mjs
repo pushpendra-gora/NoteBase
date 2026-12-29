@@ -14,7 +14,7 @@ const CSP_HEADER = [
   "default-src 'self'",
   "base-uri 'self'",
   "form-action 'self'",
-  "object-src 'self' blob:",
+  "object-src 'none'",
   "frame-ancestors 'self'",
   isDev ? "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'" : "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
   "worker-src 'self' blob:",

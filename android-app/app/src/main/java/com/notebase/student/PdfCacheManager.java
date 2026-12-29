@@ -238,8 +238,6 @@ public class PdfCacheManager {
                     || "docs.googleusercontent.com".equals(lower)
                     || lower.matches("^lh\\d+\\.googleusercontent\\.com$")
                     || lower.matches("^doc-[a-z0-9-]+\\.googleusercontent\\.com$")
-                    || lower.endsWith(".supabase.co")
-                    || lower.endsWith(".supabase.in")
                     || "notebase-sigma.vercel.app".equals(lower);
         } catch (Exception ignored) {
             return false;
@@ -712,9 +710,11 @@ public class PdfCacheManager {
     }
 
     public static boolean containsPdfSignature(byte[] buffer, int length) {
-        int limit = Math.min(length, 1024) - 4;
+        if (buffer == null || length < 5 || startsWithHtmlTag(buffer)) return false;
+        int limit = Math.min(length, 64) - 5;
         for (int i = 0; i <= limit; i++) {
-            if (buffer[i] == 0x25 && buffer[i + 1] == 0x50 && buffer[i + 2] == 0x44 && buffer[i + 3] == 0x46) {
+            if (buffer[i] == 0x25 && buffer[i + 1] == 0x50 && buffer[i + 2] == 0x44
+                    && buffer[i + 3] == 0x46 && buffer[i + 4] == 0x2D) {
                 return true;
             }
         }
@@ -1439,14 +1439,97 @@ public class PdfCacheManager {
         try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(stream))) {
             ZipEntry entry;
             int count = 0;
-            while ((entry = zis.getNextEntry()) != null && count < 3000) {
+            while ((entry = zis.getNextEntry()) != null) {
                 count++;
+                if (count > 3000) {
+                    return true;
+                }
                 if (isDangerousZipEntryName(entry.getName())) {
                     return true;
                 }
             }
-        } catch (Exception ignored) {}
-        return false;
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private static int readLe16(byte[] buf, int off) {
+        return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8);
+    }
+
+    private static long readLe32Unsigned(byte[] buf, int off) {
+        return ((long) (buf[off] & 0xFF))
+                | (((long) (buf[off + 1] & 0xFF)) << 8)
+                | (((long) (buf[off + 2] & 0xFF)) << 16)
+                | (((long) (buf[off + 3] & 0xFF)) << 24);
+    }
+
+    private static boolean hasDangerousOle2File(File file) {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            long fileLen = raf.length();
+            if (fileLen < 512) return true;
+            byte[] hdr = new byte[512];
+            raf.readFully(hdr);
+            int sectorShift = readLe16(hdr, 30);
+            if (sectorShift < 9 || sectorShift > 12) return true;
+            int sectorSize = 1 << sectorShift;
+            int numFatSectors = (int) readLe32Unsigned(hdr, 44);
+            long firstDirSector = readLe32Unsigned(hdr, 48);
+            if (numFatSectors <= 0 || numFatSectors > 4096) return true;
+
+            int entriesPerFatSector = sectorSize / 4;
+            int maxFatInts = Math.min(numFatSectors, 256) * entriesPerFatSector;
+            long[] fat = new long[maxFatInts];
+            int fatIdx = 0;
+            byte[] secBuf = new byte[sectorSize];
+            int difatInHdr = Math.min(numFatSectors, 109);
+            for (int i = 0; i < difatInHdr && fatIdx < fat.length; i++) {
+                long fatSec = readLe32Unsigned(hdr, 76 + i * 4);
+                long off = (fatSec + 1L) * sectorSize;
+                if (off < 512 || off + sectorSize > fileLen) break;
+                raf.seek(off);
+                raf.readFully(secBuf);
+                for (int k = 0; k + 4 <= sectorSize && fatIdx < fat.length; k += 4) {
+                    fat[fatIdx++] = readLe32Unsigned(secBuf, k);
+                }
+            }
+
+            long curSec = firstDirSector;
+            int visited = 0;
+            byte[] dirEntryBuf = new byte[128];
+            while (curSec < 0xFFFFFFFAL && visited < 64) {
+                visited++;
+                long secOff = (curSec + 1L) * sectorSize;
+                if (secOff < 512 || secOff + sectorSize > fileLen) break;
+                raf.seek(secOff);
+                raf.readFully(secBuf);
+                for (int eOff = 0; eOff + 128 <= sectorSize; eOff += 128) {
+                    byte typeFlag = secBuf[eOff + 66];
+                    if (typeFlag == 0) continue;
+                    int nameByteLen = readLe16(secBuf, eOff + 64);
+                    if (nameByteLen >= 2 && nameByteLen <= 64) {
+                        System.arraycopy(secBuf, eOff, dirEntryBuf, 0, Math.min(64, nameByteLen));
+                        String name = new String(dirEntryBuf, 0, Math.max(0, nameByteLen - 2), StandardCharsets.UTF_16LE)
+                                .replace("\0", "")
+                                .toLowerCase(Locale.US);
+                        if ("_vba_project_cur".equals(name)
+                                || "vba".equals(name)
+                                || "macros".equals(name)
+                                || name.contains("installexecutesequence")
+                                || name.contains("adminexecutesequence")
+                                || name.contains("windows installer")) {
+                            return true;
+                        }
+                    }
+                }
+                if (curSec >= fatIdx) break;
+                curSec = fat[(int) curSec];
+            }
+            return false;
+        } catch (Exception ignored) {
+            return true;
+        }
     }
 
     private static boolean containsUtf16LeAscii(byte[] bytes, String tokenLower) {
@@ -1480,8 +1563,11 @@ public class PdfCacheManager {
             try (ZipFile zf = new ZipFile(file)) {
                 Enumeration<? extends ZipEntry> entries = zf.entries();
                 int count = 0;
-                while (entries.hasMoreElements() && count < 10000) {
+                while (entries.hasMoreElements()) {
                     count++;
+                    if (count > 10000) {
+                        return true;
+                    }
                     ZipEntry entry = entries.nextElement();
                     if (isDangerousZipEntryName(entry.getName())) {
                         return true;
@@ -1491,24 +1577,14 @@ public class PdfCacheManager {
             } catch (Exception ignored) {
                 try (FileInputStream fis = new FileInputStream(file)) {
                     return hasDangerousZipStream(fis);
-                } catch (Exception ignored2) {}
+                } catch (Exception ignored2) {
+                    return true;
+                }
             }
         }
         if ((headBytes[0] & 0xFF) == 0xD0 && (headBytes[1] & 0xFF) == 0xCF
                 && headBytes[2] == 0x11 && (headBytes[3] & 0xFF) == 0xE0) {
-            // Scan bounded prefix/suffix for UTF-16LE OLE2 macro/MSI directory markers without OOM
-            long len = file.length();
-            if (len > 0 && len <= 16L * 1024L * 1024L) {
-                try (FileInputStream fis = new FileInputStream(file);
-                     ByteArrayOutputStream baos = new ByteArrayOutputStream((int) len)) {
-                    byte[] buf = new byte[16 * 1024];
-                    int n;
-                    while ((n = fis.read(buf)) != -1) {
-                        baos.write(buf, 0, n);
-                    }
-                    return hasDangerousOle2Bytes(baos.toByteArray());
-                } catch (Exception ignored) {}
-            }
+            return hasDangerousOle2File(file);
         }
         return false;
     }

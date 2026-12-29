@@ -29,6 +29,21 @@ alter table public.admin_credentials add column if not exists gdrive_drives json
 4. Purana saara code delete karke ye code paste karein *(is me Direct 500 MB upload support inbuilt hai)*:
 
 ```javascript
+function verifyCallerSecret(providedSecret) {
+  var expected = PropertiesService.getScriptProperties().getProperty('NOTEBASE_SCRIPT_SECRET');
+  if (!expected || String(expected).trim() === '') {
+    return false;
+  }
+  var a = String(providedSecret || '');
+  var b = String(expected);
+  if (a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function resolveTargetFolder(folderId) {
   if (folderId && String(folderId).trim() !== "") {
     var raw = String(folderId).trim();
@@ -45,6 +60,13 @@ function doPost(e) {
   try {
     var rawData = e.postData.contents;
     var data = JSON.parse(rawData);
+
+    if (!verifyCallerSecret(data && data.secret)) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        error: "Unauthorized caller"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
 
     // 1. Direct 500MB Browser-to-Drive Resumable Upload Session Token
     if (data.action === 'getTokenAndFolder') {
@@ -140,12 +162,15 @@ function doGet(e) {
 }
 ```
 
-5. Top-right **Deploy** → **New deployment** par click karein:
+5. Left sidebar **Project Settings (⚙️)** → **Script properties** → **Add script property** par click karein:
+   - Property: `NOTEBASE_SCRIPT_SECRET`
+   - Value: Ek random 32+ char secret (jo Vercel par `GOOGLE_DRIVE_SCRIPT_SECRET` env var me bhi same set karna hoga).
+6. Top-right **Deploy** → **New deployment** par click karein:
    - Type: **Web app**
    - Execute as: **Me**
    - Who has access: **Anyone**
-6. **Deploy** par click karke permission allow karein (**Advanced → Go to project → Allow**).
-7. Jo **Web app URL** mile (jo `https://script.google.com/macros/s/.../exec` jaisi hogi), usko copy karein.
+7. **Deploy** par click karke permission allow karein (**Advanced → Go to project → Allow**).
+8. Jo **Web app URL** mile (jo `https://script.google.com/macros/s/.../exec` jaisi hogi), usko copy karein.
 
 ---
 

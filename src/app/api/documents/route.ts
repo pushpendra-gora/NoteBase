@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { escapeIlikePattern, fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
 import {
+  consumePersistentRateLimitSlot,
   consumeSingleUseTokenPersistent,
+  getClientIp,
   releaseSingleUseTokenPersistent,
   safeReadJsonBody,
   verifyActiveAdminSession,
@@ -102,6 +104,16 @@ export async function GET(req: NextRequest) {
         { success: false, error: 'Database service is unreachable on the server.' },
         { status: 503 }
       );
+    }
+
+    if (!isStaff) {
+      const rl = await consumePersistentRateLimitSlot(client, `docs-read:${getClientIp(req)}`, 240, 5 * 60 * 1000);
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { success: false, error: 'Too many document requests. Please wait a moment.' },
+          { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } }
+        );
+      }
     }
 
     const branchAliases = branch && branch !== 'All' ? getBranchFilterAliases(branch) : null;
@@ -1054,22 +1066,26 @@ export async function DELETE(req: NextRequest) {
     let deletedPyqsRows: Array<{ id: string; year?: string | null }> = [];
     let deletedLabManualsRows: Array<{ id: string; year?: string | null }> = [];
 
+    const scopeYearFilter = !adminSession && coordSession ? coordSession.year : null;
+    const scopeDelete = <T extends { eq: (col: string, val: string) => T }>(q: T): T =>
+      scopeYearFilter ? q.eq('year', scopeYearFilter) : q;
+
     if (type === 'PYQ' || type === 'PYQs') {
-      const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
+      const { data: delData, error } = await scopeDelete(client.from('pyqs').delete().eq('id', id)).select('id, year');
       if (error) {
         console.error('Documents DELETE pyqs error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedPyqsRows = delData || [];
     } else if (type === 'Notes') {
-      const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
+      const { data: delData, error } = await scopeDelete(client.from('notes').delete().eq('id', id)).select('id, year');
       if (error) {
         console.error('Documents DELETE notes error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedNotesRows = delData || [];
     } else if (type === 'Lab Manual') {
-      const { data: delData, error } = await client.from('lab_manuals').delete().eq('id', id).select('id, year');
+      const { data: delData, error } = await scopeDelete(client.from('lab_manuals').delete().eq('id', id)).select('id, year');
       if (error) {
         if (isMissingOptionalTable(error)) {
           return NextResponse.json(
@@ -1082,21 +1098,21 @@ export async function DELETE(req: NextRequest) {
       }
       deletedLabManualsRows = delData || [];
     } else if (matchedRows.length === 1 && dbRow?._table === 'notes') {
-      const { data: delData, error } = await client.from('notes').delete().eq('id', id).select('id, year');
+      const { data: delData, error } = await scopeDelete(client.from('notes').delete().eq('id', id)).select('id, year');
       if (error) {
         console.error('Documents DELETE notes error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedNotesRows = delData || [];
     } else if (matchedRows.length === 1 && dbRow?._table === 'pyqs') {
-      const { data: delData, error } = await client.from('pyqs').delete().eq('id', id).select('id, year');
+      const { data: delData, error } = await scopeDelete(client.from('pyqs').delete().eq('id', id)).select('id, year');
       if (error) {
         console.error('Documents DELETE pyqs error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
       }
       deletedPyqsRows = delData || [];
     } else if (matchedRows.length === 1 && dbRow?._table === 'lab_manuals') {
-      const { data: delData, error } = await client.from('lab_manuals').delete().eq('id', id).select('id, year');
+      const { data: delData, error } = await scopeDelete(client.from('lab_manuals').delete().eq('id', id)).select('id, year');
       if (error) {
         console.error('Documents DELETE lab_manuals error:', error);
         return NextResponse.json({ success: false, error: 'Failed to delete document.' }, { status: 500 });
@@ -1104,9 +1120,9 @@ export async function DELETE(req: NextRequest) {
       deletedLabManualsRows = delData || [];
     } else {
       const [nDel, pDel, lmDel] = await Promise.all([
-        client.from('notes').delete().eq('id', id).select('id, year'),
-        client.from('pyqs').delete().eq('id', id).select('id, year'),
-        client.from('lab_manuals').delete().eq('id', id).select('id, year'),
+        scopeDelete(client.from('notes').delete().eq('id', id)).select('id, year'),
+        scopeDelete(client.from('pyqs').delete().eq('id', id)).select('id, year'),
+        scopeDelete(client.from('lab_manuals').delete().eq('id', id)).select('id, year'),
       ]);
       const lmDelErr = lmDel.error && !isMissingOptionalTable(lmDel.error) ? lmDel.error : null;
       if (nDel.error || pDel.error || lmDelErr) {

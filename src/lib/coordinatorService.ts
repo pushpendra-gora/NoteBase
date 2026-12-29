@@ -2,22 +2,12 @@ import { CoordinatorRecord } from './supabaseService';
 
 const LOCAL_STORAGE_KEY = 'notehub_coordinators';
 
-export function saveStoredCoordinators(list: CoordinatorRecord[]) {
+export function saveStoredCoordinators(_list: CoordinatorRecord[]) {
   if (typeof window === 'undefined') return;
   try {
-    // Never persist coordinator passwords or private admin-only mobile numbers into browser localStorage
-    const sanitized = list.map((coord) => ({
-      id: coord.id,
-      name: coord.name,
-      branch: coord.branch,
-      year: coord.year,
-      initials: coord.initials,
-      status: coord.status,
-    }));
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(sanitized));
-  } catch (err) {
-    console.error('Failed to save coordinators to localStorage', err);
-  }
+    void _list;
+    localStorage.removeItem(LOCAL_STORAGE_KEY);
+  } catch {}
 }
 
 /**

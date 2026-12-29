@@ -7,6 +7,7 @@ export const ADMIN_COOKIE_NAME = 'notebase_admin_session';
 export const COORDINATOR_COOKIE_NAME = 'notebase_coordinator_session';
 export const ADMIN_SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours max session
 export const COORDINATOR_IDLE_TIMEOUT_SECONDS = 60 * 60; // 1 hour inactivity limit
+export const COORDINATOR_MAX_SESSION_TTL_SECONDS = 60 * 60 * 24; // 24 hours max sliding cap
 
 const HMAC_COMPARE_KEY = crypto.randomBytes(32);
 const DUMMY_SCRYPT_SALT = crypto.randomBytes(16).toString('hex');
@@ -19,6 +20,7 @@ export interface SessionPayload {
   year?: string;
   branch?: string;
   jti?: string;
+  authTime?: number;
   iat?: number;
   exp: number;
 }
@@ -422,6 +424,10 @@ export async function consumePersistentRateLimitSlot(
       }
     } catch {}
 
+    const localFallback = isLoginRateLimited(key, maxAttempts);
+    if (!localFallback.allowed) {
+      return localFallback;
+    }
     return {
       allowed: true,
       retryAfterSec: 0,

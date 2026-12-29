@@ -366,18 +366,20 @@ namespace NoteBaseDesktop
             return false;
         }
 
-        private static bool TryReadHttpRequest(
+        private static bool TryReadHttpRequestHeaders(
             NetworkStream stream,
             out string method,
             out string rawTarget,
             out Dictionary<string, string> headers,
-            out byte[] bodyBytes,
+            out int contentLength,
+            out byte[] initialBodyBytes,
             out int errorStatus)
         {
             method = "";
             rawTarget = "";
             headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            bodyBytes = new byte[0];
+            contentLength = 0;
+            initialBodyBytes = new byte[0];
             errorStatus = 400;
 
             var headerBuf = new MemoryStream();
@@ -442,7 +444,6 @@ namespace NoteBaseDesktop
                 return false;
             }
 
-            int contentLength = 0;
             if (headers.ContainsKey("Content-Length"))
             {
                 long parsedLen;
@@ -459,28 +460,49 @@ namespace NoteBaseDesktop
                 contentLength = (int)parsedLen;
             }
 
-            if (contentLength > 0)
+            int bodyStart = headerEndIndex + 4;
+            int leftover = Math.Max(0, fullBuf.Length - bodyStart);
+            if (leftover > 0)
             {
-                bodyBytes = new byte[contentLength];
-                int bodyStart = headerEndIndex + 4;
-                int leftover = Math.Max(0, fullBuf.Length - bodyStart);
-                int copied = Math.Min(leftover, contentLength);
-                if (copied > 0)
-                {
-                    Buffer.BlockCopy(fullBuf, bodyStart, bodyBytes, 0, copied);
-                }
-                int offset = copied;
-                var bodyWatch = Stopwatch.StartNew();
-                while (offset < contentLength && bodyWatch.ElapsedMilliseconds < 45000)
-                {
-                    int r = stream.Read(bodyBytes, offset, contentLength - offset);
-                    if (r <= 0) break;
-                    offset += r;
-                }
-                if (offset < contentLength) return false;
+                initialBodyBytes = new byte[leftover];
+                Buffer.BlockCopy(fullBuf, bodyStart, initialBodyBytes, 0, leftover);
             }
 
             return true;
+        }
+
+        private static bool TryReadRequestBody(
+            NetworkStream stream,
+            int contentLength,
+            int maxAllowedBytes,
+            byte[] initialBodyBytes,
+            out byte[] bodyBytes,
+            out int errorStatus)
+        {
+            bodyBytes = new byte[0];
+            errorStatus = 400;
+            if (contentLength <= 0) return true;
+            if (contentLength > maxAllowedBytes)
+            {
+                errorStatus = 413;
+                return false;
+            }
+
+            bodyBytes = new byte[contentLength];
+            int copied = initialBodyBytes != null ? Math.Min(initialBodyBytes.Length, contentLength) : 0;
+            if (copied > 0)
+            {
+                Buffer.BlockCopy(initialBodyBytes, 0, bodyBytes, 0, copied);
+            }
+            int offset = copied;
+            var bodyWatch = Stopwatch.StartNew();
+            while (offset < contentLength && bodyWatch.ElapsedMilliseconds < 45000)
+            {
+                int r = stream.Read(bodyBytes, offset, contentLength - offset);
+                if (r <= 0) break;
+                offset += r;
+            }
+            return offset == contentLength;
         }
 
         private static void HandleClient(TcpClient tcp)
@@ -495,9 +517,10 @@ namespace NoteBaseDesktop
                     string method;
                     string rawTarget;
                     Dictionary<string, string> headers;
-                    byte[] bodyBytes;
+                    int contentLength;
+                    byte[] initialBodyBytes;
                     int reqErrorStatus;
-                    if (!TryReadHttpRequest(stream, out method, out rawTarget, out headers, out bodyBytes, out reqErrorStatus))
+                    if (!TryReadHttpRequestHeaders(stream, out method, out rawTarget, out headers, out contentLength, out initialBodyBytes, out reqErrorStatus))
                     {
                         try { WriteJsonResponse(stream, reqErrorStatus, "", "{\"error\":\"Invalid request\"}"); } catch { }
                         return;
@@ -548,10 +571,17 @@ namespace NoteBaseDesktop
                             WriteJsonResponse(stream, 403, "", "{\"error\":\"Forbidden origin\"}");
                             return;
                         }
+                        byte[] exchangeBody;
+                        int exBodyErr;
+                        if (!TryReadRequestBody(stream, contentLength, 4096, initialBodyBytes, out exchangeBody, out exBodyErr))
+                        {
+                            WriteJsonResponse(stream, exBodyErr, allowedOrigin, "{\"error\":\"Invalid request body\"}");
+                            return;
+                        }
                         string code = "";
                         try
                         {
-                            string rawJson = Encoding.UTF8.GetString(bodyBytes ?? new byte[0]).Trim();
+                            string rawJson = Encoding.UTF8.GetString(exchangeBody ?? new byte[0]).Trim();
                             if (!string.IsNullOrEmpty(rawJson))
                             {
                                 var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(rawJson);
@@ -589,6 +619,12 @@ namespace NoteBaseDesktop
                     if (!FixedTimeEquals(reqToken, _sessionToken))
                     {
                         WriteJsonResponse(stream, 401, allowedOrigin, "{\"error\":\"Unauthorized\"}");
+                        return;
+                    }
+
+                    if (method != "POST" && contentLength > 0)
+                    {
+                        WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Unexpected request body\"}");
                         return;
                     }
 
@@ -696,7 +732,14 @@ namespace NoteBaseDesktop
                             WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Missing docId\"}");
                             return;
                         }
-                        string rawJson = Encoding.UTF8.GetString(bodyBytes ?? new byte[0]).Trim();
+                        byte[] annBodyBytes;
+                        int annBodyErr;
+                        if (!TryReadRequestBody(stream, contentLength, MAX_ANNOTATION_BODY_BYTES, initialBodyBytes, out annBodyBytes, out annBodyErr))
+                        {
+                            WriteJsonResponse(stream, annBodyErr, allowedOrigin, "{\"error\":\"Invalid annotation body\"}");
+                            return;
+                        }
+                        string rawJson = Encoding.UTF8.GetString(annBodyBytes ?? new byte[0]).Trim();
                         if (string.IsNullOrEmpty(rawJson) || !rawJson.StartsWith("{") || !rawJson.EndsWith("}"))
                         {
                             WriteJsonResponse(stream, 400, allowedOrigin, "{\"error\":\"Invalid annotation payload\"}");
@@ -1088,8 +1131,6 @@ namespace NoteBaseDesktop
                 || h == "docs.googleusercontent.com"
                 || Regex.IsMatch(h, @"^lh\d+\.googleusercontent\.com$")
                 || Regex.IsMatch(h, @"^doc-[a-z0-9-]+\.googleusercontent\.com$")
-                || h.EndsWith(".supabase.co")
-                || h.EndsWith(".supabase.in")
                 || h == "notebase-sigma.vercel.app";
         }
 
@@ -1409,6 +1450,89 @@ namespace NoteBaseDesktop
             return Regex.IsMatch(entry, @"\.(?:exe|dll|msi|msp|apk|jar|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|com|sh|bash|elf|lnk|hta|reg|pif|cpl)$");
         }
 
+        private static bool HasDangerousOle2File(string filePath)
+        {
+            try
+            {
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length < 512) return true;
+                    byte[] hdr = new byte[512];
+                    int rHdr = 0;
+                    while (rHdr < 512)
+                    {
+                        int n = fs.Read(hdr, rHdr, 512 - rHdr);
+                        if (n <= 0) return true;
+                        rHdr += n;
+                    }
+                    int sectorShift = BitConverter.ToUInt16(hdr, 30);
+                    if (sectorShift < 9 || sectorShift > 12) return true;
+                    int sectorSize = 1 << sectorShift;
+                    int numFatSectors = (int)BitConverter.ToUInt32(hdr, 44);
+                    uint firstDirSector = BitConverter.ToUInt32(hdr, 48);
+                    if (numFatSectors <= 0 || numFatSectors > 4096) return true;
+
+                    int entriesPerFat = sectorSize / 4;
+                    int maxFatInts = Math.Min(numFatSectors, 256) * entriesPerFat;
+                    uint[] fat = new uint[maxFatInts];
+                    int fatIdx = 0;
+                    byte[] secBuf = new byte[sectorSize];
+                    int difatInHdr = Math.Min(numFatSectors, 109);
+                    for (int i = 0; i < difatInHdr && fatIdx < fat.Length; i++)
+                    {
+                        uint fatSec = BitConverter.ToUInt32(hdr, 76 + i * 4);
+                        long off = ((long)fatSec + 1L) * sectorSize;
+                        if (off < 512 || off + sectorSize > fs.Length) break;
+                        fs.Seek(off, SeekOrigin.Begin);
+                        if (fs.Read(secBuf, 0, sectorSize) != sectorSize) break;
+                        for (int k = 0; k + 4 <= sectorSize && fatIdx < fat.Length; k += 4)
+                        {
+                            fat[fatIdx++] = BitConverter.ToUInt32(secBuf, k);
+                        }
+                    }
+
+                    uint curSec = firstDirSector;
+                    int visited = 0;
+                    while (curSec < 0xFFFFFFFAU && visited < 64)
+                    {
+                        visited++;
+                        long secOff = ((long)curSec + 1L) * sectorSize;
+                        if (secOff < 512 || secOff + sectorSize > fs.Length) break;
+                        fs.Seek(secOff, SeekOrigin.Begin);
+                        if (fs.Read(secBuf, 0, sectorSize) != sectorSize) break;
+                        for (int eOff = 0; eOff + 128 <= sectorSize; eOff += 128)
+                        {
+                            byte typeFlag = secBuf[eOff + 66];
+                            if (typeFlag == 0) continue;
+                            int nameByteLen = BitConverter.ToUInt16(secBuf, eOff + 64);
+                            if (nameByteLen >= 2 && nameByteLen <= 64)
+                            {
+                                string name = Encoding.Unicode.GetString(secBuf, eOff, Math.Max(0, nameByteLen - 2))
+                                    .Replace("\0", "")
+                                    .ToLowerInvariant();
+                                if (name == "_vba_project_cur"
+                                    || name == "vba"
+                                    || name == "macros"
+                                    || name.Contains("installexecutesequence")
+                                    || name.Contains("adminexecutesequence")
+                                    || name.Contains("windows installer"))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        if (curSec >= (uint)fatIdx) break;
+                        curSec = fat[curSec];
+                    }
+                    return false;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
         private static bool HasDangerousZipOrOle2File(string filePath, byte[] headBytes, long fileLength)
         {
             if (string.IsNullOrEmpty(filePath) || headBytes == null || headBytes.Length < 4 || fileLength < 22) return false;
@@ -1451,40 +1575,32 @@ namespace NoteBaseDesktop
                             if (n <= 0) break;
                             got += n;
                         }
+                        if (got < (int)cdSize) return true;
                         int pos = 0;
                         while (pos + 46 <= got)
                         {
-                            if (cd[pos] != 0x50 || cd[pos + 1] != 0x4B || cd[pos + 2] != 0x01 || cd[pos + 3] != 0x02) break;
+                            if (cd[pos] != 0x50 || cd[pos + 1] != 0x4B || cd[pos + 2] != 0x01 || cd[pos + 3] != 0x02) return true;
                             int nameLen = BitConverter.ToUInt16(cd, pos + 28);
                             int extraLen = BitConverter.ToUInt16(cd, pos + 30);
                             int commentLen = BitConverter.ToUInt16(cd, pos + 32);
                             int next = pos + 46 + nameLen + extraLen + commentLen;
-                            if (next > got) break;
+                            if (next > got) return true;
                             string entryName = Encoding.UTF8.GetString(cd, pos + 46, nameLen);
                             if (IsDangerousZipEntryName(entryName)) return true;
                             pos = next;
                         }
+                        if (pos != got) return true;
                     }
                 }
-                catch { }
+                catch
+                {
+                    return true;
+                }
             }
             if (headBytes.Length >= 8
-                && headBytes[0] == 0xD0 && headBytes[1] == 0xCF && headBytes[2] == 0x11 && headBytes[3] == 0xE0
-                && fileLength <= 16L * 1024L * 1024L)
+                && headBytes[0] == 0xD0 && headBytes[1] == 0xCF && headBytes[2] == 0x11 && headBytes[3] == 0xE0)
             {
-                try
-                {
-                    byte[] raw = File.ReadAllBytes(filePath);
-                    string utf16 = Encoding.Unicode.GetString(raw).ToLowerInvariant();
-                    if (utf16.Contains("_vba_project_cur")
-                        || utf16.Contains("installexecutesequence")
-                        || utf16.Contains("adminexecutesequence")
-                        || utf16.Contains("windows installer"))
-                    {
-                        return true;
-                    }
-                }
-                catch { }
+                return HasDangerousOle2File(filePath);
             }
             return false;
         }

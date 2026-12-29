@@ -70,7 +70,8 @@ function extractDriveConfirmUrl(html: string, driveId: string): string | null {
       const decodedHref = linkMatch[1].replace(/&amp;/g, '&');
       try {
         const resolved = new URL(decodedHref, 'https://drive.usercontent.google.com');
-        if (resolved.hostname.toLowerCase().endsWith('google.com')) {
+        const resolvedHost = resolved.hostname.toLowerCase();
+        if (resolvedHost === 'google.com' || resolvedHost.endsWith('.google.com')) {
           return resolved.toString();
         }
       } catch {}
@@ -373,9 +374,27 @@ export async function GET(req: NextRequest) {
               merged[peOffset + 3] === 0x00
             );
           })();
+          const isMachO =
+            merged.byteLength >= 4 &&
+            ((merged[0] === 0xfe && merged[1] === 0xed && merged[2] === 0xfa && (merged[3] === 0xce || merged[3] === 0xcf)) ||
+              ((merged[0] === 0xce || merged[0] === 0xcf) && merged[1] === 0xfa && merged[2] === 0xed && merged[3] === 0xfe) ||
+              (merged[0] === 0xca && merged[1] === 0xfe && merged[2] === 0xba && merged[3] === 0xbe));
+          const isOleBinary =
+            merged.byteLength >= 8 &&
+            merged[0] === 0xd0 &&
+            merged[1] === 0xcf &&
+            merged[2] === 0x11 &&
+            merged[3] === 0xe0;
+          const hasTextNulByte =
+            (expectedCategory === 'text' || expectedCategory === 'html' || isCsvRequest) &&
+            !isUtf16Bom &&
+            merged.some((b) => b === 0x00);
           // Reject Windows/Linux/macOS executables or raw RAR/7z archives disguised as documents
           const hasExeHeader =
             hasPeHeader ||
+            isMachO ||
+            hasTextNulByte ||
+            ((expectedCategory === 'text' || expectedCategory === 'html') && isOleBinary) ||
             ((expectedCategory !== 'text' && !isCsvRequest) &&
               merged.byteLength >= 2 &&
               merged[0] === 0x4d &&

@@ -962,7 +962,7 @@ export default function PdfPreviewModal({
           headBytes[1] === 0x4b &&
           headBytes[2] === 0x03 &&
           headBytes[3] === 0x04;
-        if (!isZipDocx) {
+        if (!isZipDocx || blob.size > 45 * 1024 * 1024) {
           return null;
         }
         const mammothMod = await import('mammoth');
@@ -986,6 +986,9 @@ export default function PdfPreviewModal({
 
     const parseExcelBlob = async (blob: Blob) => {
       try {
+        if (!blob || blob.size > 45 * 1024 * 1024) {
+          return null;
+        }
         const readXlsxFile = (await import('read-excel-file/universal-single-thread')).default;
         const rawSheets = await readXlsxFile(blob);
         const formatted = rawSheets.map((s) => {
@@ -1143,13 +1146,15 @@ export default function PdfPreviewModal({
             signal: bgController.signal,
           });
           if (diskCached && !cancelled) {
-            const htmlText = await diskCached.blob.text().catch(() => '');
-            if (htmlText && !cancelled) {
-              const saved = await saveOfflineFileBlob(doc.id, diskCached.blob, 'text/html', doc.title);
+            const rawHtmlText = await diskCached.blob.text().catch(() => '');
+            const safeHtmlText = rawHtmlText ? sanitizePreviewHtml(rawHtmlText) : '';
+            if (safeHtmlText && !cancelled) {
+              const safeHtmlBlob = new Blob([safeHtmlText], { type: 'text/html; charset=utf-8' });
+              const saved = await saveOfflineFileBlob(doc.id, safeHtmlBlob, 'text/html', doc.title);
               if (cancelled) return;
               markDocAsCachedOffline(doc.id);
               setIsHtmlOfflineCached(true);
-              setHtmlContent(htmlText);
+              setHtmlContent(safeHtmlText);
               setIsIframeLoading(false);
               onWebLoadedRef.current?.(doc.id, Boolean(saved || true));
               return;
@@ -1172,14 +1177,16 @@ export default function PdfPreviewModal({
         if (isApp) {
           const direct = await fetchViaAndroidDirectDrive(cacheFetchUrl);
           if (direct && !cancelled) {
-            const htmlText = await direct.blob.text().catch(() => '');
-            if (htmlText && !looksLikeDriveInterstitialHtml(htmlText) && !cancelled) {
-              const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
+            const rawHtmlText = await direct.blob.text().catch(() => '');
+            if (rawHtmlText && !looksLikeDriveInterstitialHtml(rawHtmlText) && !cancelled) {
+              const safeHtmlText = sanitizePreviewHtml(rawHtmlText);
+              const safeHtmlBlob = new Blob([safeHtmlText], { type: 'text/html; charset=utf-8' });
+              const saved = await saveOfflineFileBlob(doc.id, safeHtmlBlob, 'text/html', doc.title);
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
               }
               setIsHtmlOfflineCached(Boolean(saved));
-              setHtmlContent(htmlText);
+              setHtmlContent(safeHtmlText);
               setIsIframeLoading(false);
               onWebLoadedRef.current?.(doc.id, Boolean(saved));
               return;
@@ -1188,14 +1195,16 @@ export default function PdfPreviewModal({
         } else {
           const direct = await fetchViaBrowserDirectDrive(rawUrl, 'html');
           if (direct && !cancelled) {
-            const htmlText = await direct.blob.text().catch(() => '');
-            if (htmlText && !looksLikeDriveInterstitialHtml(htmlText) && !cancelled) {
-              const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'text/html', doc.title);
+            const rawHtmlText = await direct.blob.text().catch(() => '');
+            if (rawHtmlText && !looksLikeDriveInterstitialHtml(rawHtmlText) && !cancelled) {
+              const safeHtmlText = sanitizePreviewHtml(rawHtmlText);
+              const safeHtmlBlob = new Blob([safeHtmlText], { type: 'text/html; charset=utf-8' });
+              const saved = await saveOfflineFileBlob(doc.id, safeHtmlBlob, 'text/html', doc.title);
               if (saved && !cancelled) {
                 markDocAsCachedOffline(doc.id);
               }
               setIsHtmlOfflineCached(Boolean(saved));
-              setHtmlContent(htmlText);
+              setHtmlContent(safeHtmlText);
               setIsIframeLoading(false);
               onWebLoadedRef.current?.(doc.id, Boolean(saved));
               return;
@@ -1567,21 +1576,29 @@ export default function PdfPreviewModal({
           // Cache PDF directly from Google Drive in browser IndexedDB when CORS permits (zero Vercel traffic)
           const direct = await fetchViaBrowserDirectDrive(rawUrl, 'pdf');
           if (direct && !cancelled && direct.blob.size > 0) {
-            if (!activeObjectUrl) {
-              const objUrl = URL.createObjectURL(direct.blob);
-              activeObjectUrl = objUrl;
-              setOfflinePdfBlob(direct.blob);
-              setOfflineBlobUrl(objUrl);
-              setPreviewError(null);
-              setIsIframeLoading(false);
-            }
-            const saved = await saveOfflineFileBlob(doc.id, direct.blob, 'application/pdf', doc.title);
-            if (saved && !cancelled) {
-              markDocAsCachedOffline(doc.id);
+            const directHeadBuf = await direct.blob.slice(0, 64).arrayBuffer().catch(() => null);
+            const directHeadStr = directHeadBuf ? new TextDecoder('latin1').decode(directHeadBuf) : '';
+            if (directHeadStr.includes('%PDF-')) {
+              const normalizedPdfBlob =
+                direct.blob.type === 'application/pdf'
+                  ? direct.blob
+                  : new Blob([direct.blob], { type: 'application/pdf' });
               if (!activeObjectUrl) {
-                const objUrl = URL.createObjectURL(direct.blob);
+                const objUrl = URL.createObjectURL(normalizedPdfBlob);
                 activeObjectUrl = objUrl;
+                setOfflinePdfBlob(normalizedPdfBlob);
                 setOfflineBlobUrl(objUrl);
+                setPreviewError(null);
+                setIsIframeLoading(false);
+              }
+              const saved = await saveOfflineFileBlob(doc.id, normalizedPdfBlob, 'application/pdf', doc.title);
+              if (saved && !cancelled) {
+                markDocAsCachedOffline(doc.id);
+                if (!activeObjectUrl) {
+                  const objUrl = URL.createObjectURL(normalizedPdfBlob);
+                  activeObjectUrl = objUrl;
+                  setOfflineBlobUrl(objUrl);
+                }
               }
               onWebLoadedRef.current?.(doc.id, true);
             }

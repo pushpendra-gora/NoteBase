@@ -233,6 +233,9 @@ public class MainActivity extends AppCompatActivity {
     @SuppressLint("SetJavaScriptEnabled")
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (IS_STAFF_APP) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        }
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_main);
         try {
@@ -909,9 +912,7 @@ public class MainActivity extends AppCompatActivity {
                     || "docs.googleusercontent.com".equals(lower)
                     || "drive.usercontent.google.com".equals(lower)
                     || lower.matches("^lh\\d+\\.googleusercontent\\.com$")
-                    || lower.matches("^doc-[a-z0-9-]+\\.googleusercontent\\.com$")
-                    || lower.endsWith(".supabase.co")
-                    || lower.endsWith(".supabase.in");
+                    || lower.matches("^doc-[a-z0-9-]+\\.googleusercontent\\.com$");
         } catch (Exception ignored) {
             return false;
         }
@@ -1433,10 +1434,11 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
 
-            // Stream Google Drive / Google Workspace URLs directly via PdfCacheManager so exports & virus-scan interstitials resolve properly
+            // Stream Google Drive / Google Workspace / googleusercontent URLs directly via PdfCacheManager so verification & interstitials resolve safely
             if (pdfCacheManager != null
                     && (PdfCacheManager.extractGoogleDriveFileId(url) != null
-                    || PdfCacheManager.resolveWorkspaceExportUrl(url) != null)) {
+                    || PdfCacheManager.resolveWorkspaceExportUrl(url) != null
+                    || url.toLowerCase(Locale.US).contains(".googleusercontent.com/"))) {
                 final String driveDisplayTarget = explicitName != null
                         ? PdfCacheManager.sanitizeDownloadFilename(explicitName, mimetype)
                         : "NoteBase Document";
@@ -1891,7 +1893,6 @@ public class MainActivity extends AppCompatActivity {
             if (!normalizedMime.isEmpty() && !"application/pdf".equals(normalizedMime)
                     && !"text/plain".equals(normalizedMime)
                     && !"text/csv".equals(normalizedMime)
-                    && !"text/html".equals(normalizedMime)
                     && !normalizedMime.startsWith("image/")
                     && !normalizedMime.startsWith("application/vnd.")
                     && !"application/msword".equals(normalizedMime)
@@ -1902,7 +1903,8 @@ public class MainActivity extends AppCompatActivity {
             final String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
             final String lowerSafeName = safeName.toLowerCase(Locale.US);
             if (lowerSafeName.endsWith(".apk") || lowerSafeName.endsWith(".exe") || lowerSafeName.endsWith(".dll")
-                    || lowerSafeName.endsWith(".svg") || lowerSafeName.endsWith(".jar") || lowerSafeName.endsWith(".js")) {
+                    || lowerSafeName.endsWith(".svg") || lowerSafeName.endsWith(".jar") || lowerSafeName.endsWith(".js")
+                    || lowerSafeName.endsWith(".html") || lowerSafeName.endsWith(".htm")) {
                 return false;
             }
             if (!hasLegacyWritePermission()) {

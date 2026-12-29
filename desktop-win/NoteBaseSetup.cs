@@ -192,26 +192,7 @@ namespace NoteBaseSetup
                     if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)) return true;
                     uint wPid = 0;
                     GetWindowThreadProcessId(hWnd, out wPid);
-                    if (portalPids.Count > 0)
-                    {
-                        if (wPid > 0 && portalPids.Contains(wPid))
-                        {
-                            PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                            closedAny = true;
-                        }
-                        return true;
-                    }
-                    if (!includeCompanionWindows)
-                    {
-                        return true;
-                    }
-                    int len = GetWindowTextLength(hWnd);
-                    if (len <= 0) return true;
-                    var sb = new StringBuilder(len + 1);
-                    GetWindowText(hWnd, sb, sb.Capacity);
-                    string title = sb.ToString();
-                    if (!string.IsNullOrEmpty(SetupMeta.AppTitle)
-                        && string.Equals(title, SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase))
+                    if (portalPids.Count > 0 && wPid > 0 && portalPids.Contains(wPid))
                     {
                         PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                         closedAny = true;
@@ -416,6 +397,19 @@ namespace NoteBaseSetup
         public static void CleanupInstallFolderFromTemp(string targetDir, bool removeProfileData)
         {
             if (string.IsNullOrEmpty(targetDir)) return;
+            try
+            {
+                string canonicalTarget = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string canonicalInstall = Path.GetFullPath(GetDefaultInstallDir()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!string.Equals(canonicalTarget, canonicalInstall, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                return;
+            }
             for (int attempt = 0; attempt < 20; attempt++)
             {
                 try

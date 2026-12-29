@@ -455,8 +455,27 @@ export function inspectOoxmlEntries(
   expectedExt: 'docx' | 'xlsx' | 'pptx',
   contentTypesXml?: string
 ): FileValidationResult | null {
-  const entries = rawEntries.map((e) => e.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase());
-  const entrySet = new Set(entries);
+  const entries: string[] = [];
+  const seenEntries = new Set<string>();
+  for (const rawEntry of rawEntries) {
+    const slashNorm = rawEntry.replace(/\\/g, '/');
+    if (slashNorm.split('/').some((seg) => seg === '..')) {
+      return {
+        valid: false,
+        error: `Blocked .${expectedExt.toUpperCase()}: unsafe ZIP path traversal entry detected.`,
+      };
+    }
+    const clean = slashNorm.replace(/^\/+/, '').toLowerCase();
+    if (seenEntries.has(clean)) {
+      return {
+        valid: false,
+        error: `Blocked .${expectedExt.toUpperCase()}: duplicate ZIP entry names detected.`,
+      };
+    }
+    seenEntries.add(clean);
+    entries.push(clean);
+  }
+  const entrySet = seenEntries;
 
   for (const entry of entries) {
     if (
@@ -593,7 +612,11 @@ export function extractZipCentralDirectoryEntries(
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const entries: ZipCentralDirEntry[] = [];
   let pos = 0;
+  let totalUncompressedBytes = 0;
   const MAX_ZIP_ENTRIES = 20000;
+  const MAX_SINGLE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+  const MAX_TOTAL_UNCOMPRESSED_BYTES = 300 * 1024 * 1024;
+  const MAX_ZIP_EXPANSION_RATIO = 100;
   while (pos + 46 <= cdBytes.length) {
     if (entries.length >= MAX_ZIP_ENTRIES) return null;
     if (
@@ -617,6 +640,16 @@ export function extractZipCentralDirectoryEntries(
       (cdBytes[pos + 26] << 16) |
       (cdBytes[pos + 27] << 24)
     ) >>> 0;
+    if (
+      uncompressedSize > MAX_SINGLE_UNCOMPRESSED_BYTES ||
+      (uncompressedSize > 1024 * 1024 && uncompressedSize / Math.max(1, compressedSize) > MAX_ZIP_EXPANSION_RATIO)
+    ) {
+      return null;
+    }
+    totalUncompressedBytes += uncompressedSize;
+    if (totalUncompressedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      return null;
+    }
     const fnLen = cdBytes[pos + 28] | (cdBytes[pos + 29] << 8);
     const exLen = cdBytes[pos + 30] | (cdBytes[pos + 31] << 8);
     const cmLen = cdBytes[pos + 32] | (cdBytes[pos + 33] << 8);
@@ -639,6 +672,29 @@ export function extractZipCentralDirectoryEntries(
   if (pos !== cdBytes.length) return null;
   if (typeof expectedCount === 'number' && entries.length !== expectedCount) return null;
   return entries.length > 0 ? entries : null;
+}
+
+export function inspectOoxmlXmlPartSafety(
+  partName: string,
+  xmlText: string,
+  expectedExt: 'docx' | 'xlsx' | 'pptx'
+): FileValidationResult | null {
+  const lower = xmlText.toLowerCase();
+  if (/<!(?:doctype|entity)\b/i.test(lower)) {
+    return {
+      valid: false,
+      error: `Blocked .${expectedExt.toUpperCase()}: unsafe XML DOCTYPE/ENTITY declaration detected.`,
+    };
+  }
+  if (partName.toLowerCase().endsWith('.rels') && /targetmode\s*=\s*["']\s*external\s*["']/i.test(lower)) {
+    if (/<relationship\b[^>]*type\s*=\s*["'][^"']*\/(?:oleobject|attachedtemplate|frame|subdocument|externallinkpath|officeDocument)/i.test(lower)) {
+      return {
+        valid: false,
+        error: `Blocked .${expectedExt.toUpperCase()}: external template/OLE relationship target is not permitted.`,
+      };
+    }
+  }
+  return null;
 }
 
 export function extractZipEntryNamesFromSlices(
@@ -1085,13 +1141,17 @@ export function inspectFileSignatureAndContent(
         error: 'Fake or corrupted .DOC rejected: invalid OLE2 header.',
       };
     }
-    if (isRtfDoc && /\\(?:object|objdata|objemb|objlink|objautlink)\b/i.test(headerAsciiPreview)) {
+    const extendedTextScan =
+      isRtfDoc || isWordXml
+        ? new TextDecoder('utf-8', { fatal: false }).decode(headBytes).toLowerCase()
+        : headerAsciiPreview;
+    if (isRtfDoc && /\\(?:object|objdata|objemb|objlink|objautlink)\b/i.test(extendedTextScan)) {
       return {
         valid: false,
         error: 'Blocked .DOC RTF file: embedded OLE objects are not permitted.',
       };
     }
-    if (isWordXml && /<!(?:doctype|entity)\b/i.test(headerAsciiPreview)) {
+    if (isWordXml && /<!(?:doctype|entity)\b/i.test(extendedTextScan)) {
       return {
         valid: false,
         error: 'Blocked .DOC XML file: DOCTYPE/ENTITY directives are not permitted.',
@@ -1120,7 +1180,10 @@ export function inspectFileSignatureAndContent(
         error: `Fake or corrupted .${ext.toUpperCase()} rejected: invalid OLE2 header.`,
       };
     }
-    if (isSpreadsheetXml && /<!(?:doctype|entity)\b/i.test(headerAsciiPreview)) {
+    const extendedSheetScan = isSpreadsheetXml
+      ? new TextDecoder('utf-8', { fatal: false }).decode(headBytes).toLowerCase()
+      : headerAsciiPreview;
+    if (isSpreadsheetXml && /<!(?:doctype|entity)\b/i.test(extendedSheetScan)) {
       return {
         valid: false,
         error: 'Blocked .XLS XML file: DOCTYPE/ENTITY directives are not permitted.',
@@ -1223,6 +1286,19 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
           const JSZip = (jszipMod as unknown as { default?: typeof jszipMod }).default || jszipMod;
           const zip = await JSZip.loadAsync(file);
           const entries = Object.keys(zip.files);
+          let totalUncompressed = 0;
+          for (const entryName of entries) {
+            const zf = zip.file(entryName) as { _data?: { uncompressedSize?: number; compressedSize?: number } } | null;
+            const uSize = Number(zf?._data?.uncompressedSize || 0);
+            const cSize = Number(zf?._data?.compressedSize || 0);
+            if (uSize > 128 * 1024 * 1024 || (uSize > 1024 * 1024 && uSize / Math.max(1, cSize) > 100)) {
+              return { valid: false, error: `Blocked .${ext.toUpperCase()}: excessive ZIP compression ratio detected.` };
+            }
+            totalUncompressed += uSize;
+            if (totalUncompressed > 300 * 1024 * 1024) {
+              return { valid: false, error: `Blocked .${ext.toUpperCase()}: uncompressed archive size exceeds limit.` };
+            }
+          }
           const ctEntryName = entries.find(
             (e) => e.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === '[content_types].xml'
           );
@@ -1230,6 +1306,19 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
           const ctXml = ctFile ? await ctFile.async('string').catch(() => undefined) : undefined;
           const ooxmlErr = inspectOoxmlEntries(entries, ext, ctXml);
           if (ooxmlErr) return ooxmlErr;
+          const xmlPartsToCheck = entries.filter((e) => {
+            const lower = e.replace(/\\/g, '/').toLowerCase();
+            return lower.endsWith('.rels') || lower === 'word/document.xml' || lower === 'xl/workbook.xml' || lower === 'ppt/presentation.xml';
+          }).slice(0, 25);
+          for (const partName of xmlPartsToCheck) {
+            const pf = zip.file(partName);
+            if (!pf) continue;
+            const partXml = await pf.async('string').catch(() => undefined);
+            if (partXml) {
+              const partErr = inspectOoxmlXmlPartSafety(partName, partXml.slice(0, 262144), ext);
+              if (partErr) return partErr;
+            }
+          }
         } catch {
           return {
             valid: false,

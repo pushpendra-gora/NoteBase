@@ -5,6 +5,7 @@ import { isBranchMatch, normalizeBranch } from '@/lib/coordinatorService';
 import {
   COORDINATOR_COOKIE_NAME,
   COORDINATOR_IDLE_TIMEOUT_SECONDS,
+  COORDINATOR_MAX_SESSION_TTL_SECONDS,
   checkPersistentRateLimit,
   consumePersistentRateLimitSlot,
   createSignedSessionToken,
@@ -75,6 +76,21 @@ export async function PUT(req: NextRequest) {
     return response;
   }
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  const authTimeSec = session.authTime ?? session.iat ?? nowSec;
+  if (nowSec - authTimeSec >= COORDINATOR_MAX_SESSION_TTL_SECONDS) {
+    revokeSessionToken(session.jti, session.exp);
+    const maxExpiredRes = NextResponse.json(
+      { authenticated: false, expired: true },
+      { status: 401, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+    );
+    maxExpiredRes.cookies.delete(COORDINATOR_COOKIE_NAME);
+    return maxExpiredRes;
+  }
+
+  const remainingMaxSec = Math.max(60, COORDINATOR_MAX_SESSION_TTL_SECONDS - (nowSec - authTimeSec));
+  const nextTtlSec = Math.min(COORDINATOR_IDLE_TIMEOUT_SECONDS, remainingMaxSec);
+
   const refreshedToken = createSignedSessionToken(
     'coordinator',
     {
@@ -83,8 +99,9 @@ export async function PUT(req: NextRequest) {
       branch: session.branch,
       year: session.year,
       jti: session.jti,
+      authTime: authTimeSec,
     },
-    COORDINATOR_IDLE_TIMEOUT_SECONDS
+    nextTtlSec
   );
 
   const client = getSupabaseClient();
@@ -93,7 +110,7 @@ export async function PUT(req: NextRequest) {
       .from('coordinators')
       .update({
         session_expires_at: new Date(
-          Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
+          Date.now() + nextTtlSec * 1000
         ).toISOString(),
       })
       .eq('id', session.id)
@@ -291,6 +308,7 @@ export async function POST(req: NextRequest) {
         branch: matchingCoord.branch,
         year: matchingCoord.year,
         jti: newSessionId,
+        authTime: Math.floor(Date.now() / 1000),
       },
       COORDINATOR_IDLE_TIMEOUT_SECONDS
     );

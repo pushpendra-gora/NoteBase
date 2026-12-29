@@ -460,6 +460,12 @@ async function sanitizeAndNormalizeBlob(
     if (currentBlobType === 'image/svg+xml') {
       return null;
     }
+    const lowerPrefix = asciiHead.toLowerCase();
+    const looksSvg =
+      /<svg(?:\s|>|\/)/i.test(lowerPrefix) || lowerPrefix.includes('<!doctype svg');
+    if (looksSvg) {
+      return null;
+    }
     const hasPdfBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
     const pdfCandidate = (hasPdfBom ? asciiHead.slice(3) : asciiHead).trimStart();
     const startsPdf = pdfCandidate.startsWith('%PDF-');

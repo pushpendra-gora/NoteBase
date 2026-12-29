@@ -21,6 +21,7 @@ import {
   inspectImageSafetyBytes,
   inspectOle2DirectoryBytes,
   inspectOoxmlEntries,
+  inspectOoxmlXmlPartSafety,
   inspectPdfSafetyBytes,
   MAX_HTML_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
@@ -109,7 +110,11 @@ export async function POST(req: NextRequest) {
     }
 
     const customScriptUrl = typeof scriptUrl === 'string' ? scriptUrl.trim() : '';
+    const isRegisteredDriveWebhook = Boolean(selectedDrive?.webhookUrl);
     const targetScriptUrl = selectedDrive?.webhookUrl || (adminSession ? customScriptUrl : undefined);
+    const isKnownServerWebhook =
+      isRegisteredDriveWebhook ||
+      Boolean(targetScriptUrl && multiState.drives.some((d) => d.webhookUrl === targetScriptUrl));
     const customFolderId = typeof folderId === 'string' ? folderId.trim() : '';
     const targetFolderId = (adminSession && customFolderId ? customFolderId : undefined) || selectedDrive?.folderId;
 
@@ -162,7 +167,7 @@ export async function POST(req: NextRequest) {
           : cleanName;
 
       // Ask Apps Script (server-to-server) for short-lived OAuth token + destination folder ID
-      const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
+      const scriptSecret = isKnownServerWebhook ? (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim() : '';
       let tokenText = '';
       try {
         const tokenRes = await fetch(targetScriptUrl, {
@@ -248,7 +253,7 @@ export async function POST(req: NextRequest) {
           .split(',')
           .pop()
           ?.trim() || '';
-        if (forwardedHost && !/[\r\n\s/\\]/.test(forwardedHost)) {
+        if (forwardedHost && /^[a-z0-9.-]+(?::\d+)?$/i.test(forwardedHost)) {
           const proto = forwardedProto === 'http' || forwardedProto === 'https'
             ? forwardedProto
             : requestUrlOrigin.startsWith('http://')
@@ -463,7 +468,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
+      const scriptSecret = isKnownServerWebhook ? (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim() : '';
       let metaTokenText = '';
       try {
         const metaTokenRes = await fetch(targetScriptUrl, {
@@ -834,6 +839,69 @@ export async function POST(req: NextRequest) {
                   { status: 400 }
                 );
               }
+              const criticalXmlEntries = cdEntries
+                .filter((entry) => {
+                  const n = entry.name.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+                  return (
+                    (n.endsWith('.rels') || n === 'word/document.xml' || n === 'xl/workbook.xml' || n === 'ppt/presentation.xml') &&
+                    entry.compressedSize <= 131072 &&
+                    entry.uncompressedSize <= 524288
+                  );
+                })
+                .slice(0, 12);
+              for (const xmlEntry of criticalXmlEntries) {
+                const canReadEntry =
+                  typeof driveSize === 'number' &&
+                  xmlEntry.localHeaderOffset >= 0 &&
+                  xmlEntry.localHeaderOffset + 30 + xmlEntry.compressedSize <= driveSize;
+                if (!canReadEntry) continue;
+                const endByte = Math.min(driveSize - 1, xmlEntry.localHeaderOffset + 30 + 512 + xmlEntry.compressedSize - 1);
+                const partSlice =
+                  endByte + 1 <= headBytes.length
+                    ? headBytes.subarray(xmlEntry.localHeaderOffset, endByte + 1)
+                    : await fetchDriveRange(xmlEntry.localHeaderOffset, endByte);
+                if (
+                  partSlice &&
+                  partSlice.length >= 30 &&
+                  partSlice[0] === 0x50 &&
+                  partSlice[1] === 0x4b &&
+                  partSlice[2] === 0x03 &&
+                  partSlice[3] === 0x04
+                ) {
+                  const lFnLen = partSlice[26] | (partSlice[27] << 8);
+                  const lExLen = partSlice[28] | (partSlice[29] << 8);
+                  const pStart = 30 + lFnLen + lExLen;
+                  const pEnd = pStart + xmlEntry.compressedSize;
+                  if (pEnd <= partSlice.length) {
+                    const comp = partSlice.subarray(pStart, pEnd);
+                    try {
+                      const rawPart =
+                        xmlEntry.method === 0
+                          ? comp
+                          : xmlEntry.method === 8
+                          ? inflateRawSync(comp, { maxOutputLength: 524288 })
+                          : null;
+                      if (rawPart) {
+                        const partErr = inspectOoxmlXmlPartSafety(
+                          xmlEntry.name,
+                          new TextDecoder('utf-8', { fatal: false }).decode(rawPart),
+                          ext
+                        );
+                        if (partErr) {
+                          await deleteOrphanDriveFile();
+                          return NextResponse.json(
+                            {
+                              success: false,
+                              error: partErr.error || 'Uploaded Office XML failed safety inspection.',
+                            },
+                            { status: 400 }
+                          );
+                        }
+                      }
+                    } catch {}
+                  }
+                }
+              }
             }
 
             // Deep OLE2 directory verification (.doc / .xls / .ppt) following FAT sector chain
@@ -1167,9 +1235,14 @@ export async function DELETE(req: NextRequest) {
             ? `gdrive://${fileId.trim()}`
             : '';
     const client = getSupabaseClient();
-    let preferredWebhook: string | null = adminSession && typeof scriptUrl === 'string' ? scriptUrl : null;
+    const adminCustomScript = adminSession && typeof scriptUrl === 'string' ? scriptUrl.trim() : '';
+    const multiStateAll = adminCustomScript ? await loadMultiDriveState(client, adminSession?.id) : null;
+    const isAdminRegisteredCustom = Boolean(
+      adminCustomScript && multiStateAll?.drives.some((d) => d.webhookUrl === adminCustomScript)
+    );
+    let preferredWebhook: string | null = isAdminRegisteredCustom ? adminCustomScript : null;
     if (adminSession && !preferredWebhook && typeof driveId === 'string' && driveId.trim()) {
-      const multiState = await loadMultiDriveState(client, adminSession.id);
+      const multiState = multiStateAll || (await loadMultiDriveState(client, adminSession.id));
       preferredWebhook = multiState.drives.find((d) => d.id === driveId.trim())?.webhookUrl ?? null;
     }
 
