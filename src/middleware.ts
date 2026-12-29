@@ -129,18 +129,30 @@ async function isSessionStillActiveInDb(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 2500);
   try {
-    const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/coordinators?id=eq.${encodeURIComponent(
-      session.id
-    )}&select=id,status,active_session_id,session_expires_at&limit=1`;
+    const fetchCordRow = async (includeExpires: boolean) => {
+      const cols = includeExpires
+        ? 'id,status,active_session_id,session_expires_at'
+        : 'id,status,active_session_id';
+      const endpoint = `${supabaseUrl.replace(/\/+$/, '')}/rest/v1/coordinators?id=eq.${encodeURIComponent(
+        session.id
+      )}&select=${cols}&limit=1`;
+      return fetch(endpoint, {
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+    };
 
-    const res = await fetch(endpoint, {
-      headers: {
-        apikey: supabaseKey,
-        Authorization: `Bearer ${supabaseKey}`,
-      },
-      cache: 'no-store',
-      signal: controller.signal,
-    });
+    let res = await fetchCordRow(true);
+    if (!res.ok && res.status === 400) {
+      const errBody = await res.text().catch(() => '');
+      if (errBody.toLowerCase().includes('session_expires_at')) {
+        res = await fetchCordRow(false);
+      }
+    }
 
     if (!res.ok) {
       if (!serviceKey && process.env.NODE_ENV !== 'production' && (res.status === 401 || res.status === 403)) {
@@ -199,7 +211,7 @@ function isValidSameOriginMutation(req: NextRequest): boolean {
     : '';
   const forwardedProto = rawForwardedProto === 'http' || rawForwardedProto === 'https' ? rawForwardedProto : '';
   const rawForwardedHost = trustProxyHeaders
-    ? (req.headers.get('x-forwarded-host') || '').split(',')[0].trim().toLowerCase()
+    ? (req.headers.get('x-forwarded-host') || '').split(',').pop()?.trim().toLowerCase() || ''
     : '';
   const validForwardedHost =
     rawForwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(rawForwardedHost) ? rawForwardedHost : '';
@@ -269,17 +281,18 @@ export async function middleware(req: NextRequest) {
         }
       );
     }
-    const isPublicCatalogGet =
+    const isPublicCacheableGet =
       (req.method === 'GET' || req.method === 'HEAD') &&
-      (pathname === '/api/documents' ||
+      ((pathname === '/api/documents' ||
         pathname === '/api/subjects' ||
         pathname === '/api/lectures' ||
         pathname === '/api/youtube-playlist') &&
-      !req.cookies.get('notebase_admin_session')?.value &&
-      !req.cookies.get(COORDINATOR_COOKIE_NAME)?.value;
+        !req.cookies.get('notebase_admin_session')?.value &&
+        !req.cookies.get(COORDINATOR_COOKIE_NAME)?.value ||
+        pathname === '/api/preview-file');
 
     const response = NextResponse.next();
-    if (!isPublicCatalogGet) {
+    if (!isPublicCacheableGet) {
       response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       response.headers.set('Pragma', 'no-cache');
       response.headers.set('Expires', '0');

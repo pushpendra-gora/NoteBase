@@ -700,6 +700,7 @@ export default function PdfPreviewModal({
     setOfflineBlobUrl(null);
     setOfflinePdfBlob(null);
 
+    const isDesktopBridgeNow = () => Boolean(getDesktopCacheConfig());
     const bridge = getAndroidBridge();
     const isApp = isAndroidStudentApp();
     const rawUrl = resolveRawPdfSourceUrl(doc);
@@ -922,7 +923,7 @@ export default function PdfPreviewModal({
       }
 
       // Fallback for Web browsers when Google Drive blocks CORS: verified bounded (<=25 MB) registered-doc relay
-      if (!isApp && !desktopBridgeActive && doc?.id) {
+      if (!isApp && !isDesktopBridgeNow() && doc?.id) {
         try {
           const relayRes = await fetch(
             `/api/preview-file?docId=${encodeURIComponent(doc.id)}&expected=${encodeURIComponent(expectedCategory)}`,
@@ -1027,7 +1028,7 @@ export default function PdfPreviewModal({
           onWebLoadedRef.current?.(doc.id, true);
           return;
         }
-        if (!isApp && desktopBridgeActive) {
+        if (!isApp && isDesktopBridgeNow()) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'image',
@@ -1135,7 +1136,7 @@ export default function PdfPreviewModal({
             return;
           }
         }
-        if (!isApp && desktopBridgeActive) {
+        if (!isApp && isDesktopBridgeNow()) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'html',
@@ -1237,7 +1238,7 @@ export default function PdfPreviewModal({
             return;
           }
         }
-        if (!isApp && desktopBridgeActive) {
+        if (!isApp && isDesktopBridgeNow()) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'text',
@@ -1383,7 +1384,7 @@ export default function PdfPreviewModal({
           onWebLoadedRef.current?.(doc.id, true);
           parsedOfficeInline = await tryRenderOfficeOffline(cached.blob);
           if (cancelled) return;
-        } else if (!isApp && rawUrl && desktopBridgeActive) {
+        } else if (!isApp && rawUrl && isDesktopBridgeNow()) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: fileCategory,
@@ -1523,7 +1524,7 @@ export default function PdfPreviewModal({
           setAllowOnlineEmbedFallback(true);
           return;
         }
-        if (!isApp && rawUrl && desktopBridgeActive) {
+        if (!isApp && rawUrl && isDesktopBridgeNow()) {
           const diskCached = await fetchViaDesktopCache(doc.id, cacheFetchUrl, {
             cacheOnly: offlineNow,
             expectedCategory: 'pdf',
@@ -1721,7 +1722,7 @@ export default function PdfPreviewModal({
       cleanupEffect();
       cleanupNativeListeners?.();
     };
-  }, [doc?.id, doc?.file_url, doc?.file_path, doc?.title, doc?.type, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved, docExtension, desktopBridgeActive]);
+  }, [doc?.id, doc?.file_url, doc?.file_path, doc?.title, doc?.type, fileCategory, driveFileId, isCsvDoc, isCachedMimeResolved, docExtension]);
 
   // Sync client-side native Android PDF dark mode whenever doc or reader toggle changes
   useEffect(() => {
@@ -2474,7 +2475,7 @@ export default function PdfPreviewModal({
                           className={`absolute inset-0 z-20 ${
                             zoomLevel > 100 ? 'cursor-grab active:cursor-grabbing' : ''
                           }`}
-                          style={{ touchAction: zoomLevel > 100 ? 'none' : 'pan-y' }}
+                          style={{ touchAction: 'none' }}
                         />
                       )}
                     </>
@@ -2876,6 +2877,11 @@ export default function PdfPreviewModal({
                       enableAnnotations={isDesktopApp}
                       darkMode={docDarkActive}
                       darkFilter={universalDarkFilter}
+                      nativeDarkStyled={
+                        universalViewerCategory === 'word' ||
+                        universalViewerCategory === 'excel' ||
+                        universalViewerCategory === 'text'
+                      }
                       onRequestDarkMode={(nextDark) => setDocDarkOverride(nextDark)}
                       isReaderFullscreen={isReaderFullscreen}
                       onExitReaderFullscreen={exitReaderFullscreen}

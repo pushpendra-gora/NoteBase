@@ -643,12 +643,19 @@ export function extractZipCentralDirectoryEntries(
 
 export function extractZipEntryNamesFromSlices(
   headBytes: Uint8Array,
-  tailBytes?: Uint8Array
+  tailBytes?: Uint8Array,
+  totalFileSize?: number
 ): string[] | null {
   const tailSource = tailBytes && tailBytes.length > 0 ? tailBytes : headBytes;
   const eocd = parseZipEocdMeta(tailSource);
   if (!eocd) return null;
   if (eocd.cdSize > eocd.eocdOffsetInTail) return null;
+  if (typeof totalFileSize === 'number') {
+    const sliceOffset = tailBytes && tailBytes.length > 0 ? Math.max(0, totalFileSize - tailBytes.length) : 0;
+    if (eocd.cdOffset !== sliceOffset + eocd.eocdOffsetInTail - eocd.cdSize) {
+      return null;
+    }
+  }
   const cdSlice = tailSource.subarray(eocd.eocdOffsetInTail - eocd.cdSize, eocd.eocdOffsetInTail);
   const entries = extractZipCentralDirectoryEntries(cdSlice, eocd.totalEntries);
   return entries ? entries.map((e) => e.name) : null;
@@ -1173,25 +1180,29 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
     if (file.size > headLimit && (ext === 'pdf' || metaCheck.category === 'image' || ext === 'txt' || ext === 'csv')) {
       const tailStart = Math.max(headLimit, file.size - 65536);
       const tailBytes = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
-      const midBytes =
-        file.size > headLimit * 3 && (ext === 'pdf' || metaCheck.category === 'image')
-          ? new Uint8Array(
-              await file
-                .slice(Math.floor(file.size / 2) - 32768, Math.floor(file.size / 2) + 32768)
-                .arrayBuffer()
-            )
-          : undefined;
+      const sampleWindows: Uint8Array[] = [];
+      if (file.size > headLimit * 3 && (ext === 'pdf' || metaCheck.category === 'image')) {
+        for (const frac of [0.25, 0.5, 0.75]) {
+          const wStart = Math.max(headLimit, Math.floor(file.size * frac) - 32768);
+          const wEnd = Math.min(tailStart, wStart + 65536);
+          if (wEnd > wStart) {
+            sampleWindows.push(new Uint8Array(await file.slice(wStart, wEnd).arrayBuffer()));
+          }
+        }
+      }
       if (ext === 'pdf') {
-        const pdfMidErr = midBytes ? inspectPdfSafetyBytes(midBytes) : null;
-        if (pdfMidErr) return pdfMidErr;
+        for (const winBytes of sampleWindows) {
+          const pdfWinErr = inspectPdfSafetyBytes(winBytes);
+          if (pdfWinErr) return pdfWinErr;
+        }
         const pdfTailErr = inspectPdfSafetyBytes(tailBytes);
         if (pdfTailErr) return pdfTailErr;
       } else if (metaCheck.category === 'image') {
         const imgTailErr = inspectImageSafetyBytes(headBytes, tailBytes);
         if (imgTailErr) return imgTailErr;
-        if (midBytes) {
-          const imgMidErr = inspectImageSafetyBytes(midBytes);
-          if (imgMidErr) return imgMidErr;
+        for (const winBytes of sampleWindows) {
+          const imgWinErr = inspectImageSafetyBytes(winBytes);
+          if (imgWinErr) return imgWinErr;
         }
       } else if (ext === 'txt' || ext === 'csv') {
         const hasUtf16Bom =
@@ -1228,13 +1239,19 @@ export async function validateUploadFileClient(file: File): Promise<FileValidati
       } else {
         const tailStart = Math.max(0, file.size - 262144);
         const tailBytes = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
-        let entries = extractZipEntryNamesFromSlices(headBytes, tailBytes);
+        let entries = extractZipEntryNamesFromSlices(headBytes, tailBytes, file.size);
         if (!entries) {
           const eocd = parseZipEocdMeta(tailBytes);
-          if (eocd && eocd.cdSize > eocd.eocdOffsetInTail && eocd.cdSize <= 2 * 1024 * 1024) {
-            const absCdStart = Math.max(0, tailStart + eocd.eocdOffsetInTail - eocd.cdSize);
-            const absCdEnd = tailStart + eocd.eocdOffsetInTail;
-            const fullCdBytes = new Uint8Array(await file.slice(absCdStart, absCdEnd).arrayBuffer());
+          if (
+            eocd &&
+            eocd.cdSize > 0 &&
+            eocd.cdSize <= 2 * 1024 * 1024 &&
+            eocd.cdOffset >= 0 &&
+            eocd.cdOffset + eocd.cdSize <= file.size
+          ) {
+            const fullCdBytes = new Uint8Array(
+              await file.slice(eocd.cdOffset, eocd.cdOffset + eocd.cdSize).arrayBuffer()
+            );
             const fullCdEntries = extractZipCentralDirectoryEntries(fullCdBytes, eocd.totalEntries);
             if (fullCdEntries) {
               entries = fullCdEntries.map((entry) => entry.name);

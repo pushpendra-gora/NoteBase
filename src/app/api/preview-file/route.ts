@@ -164,7 +164,7 @@ export async function GET(req: NextRequest) {
     const expectedCategory =
       dbCategory === 'excel' && dbExt === 'csv'
         ? 'csv'
-        : dbExt
+        : dbExt || dbCategory !== 'pdf'
         ? dbCategory
         : queryExpected || dbCategory;
 
@@ -324,7 +324,7 @@ export async function GET(req: NextRequest) {
             }
           }
 
-          if (looksHtml && expectedCategory && expectedCategory !== 'html' && expectedCategory !== 'text') {
+          if (looksHtml && dbCategory !== 'html' && dbCategory !== 'text') {
             break;
           }
           const isUtf16Bom =

@@ -6,6 +6,7 @@ import {
   COORDINATOR_COOKIE_NAME,
   COORDINATOR_IDLE_TIMEOUT_SECONDS,
   checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   createSignedSessionToken,
   formatRetryDuration,
   getClientIp,
@@ -190,12 +191,13 @@ export async function POST(req: NextRequest) {
     const scopeSuffix = `${cleanYear.toLowerCase()}::${normalizeBranch(cleanBranch)}`;
     const rateKey = `coord-login:${getClientIp(req)}:${scopeSuffix}`;
     const scopeRateKey = `coord-scope:${scopeSuffix}`;
-    const [limit, scopeLimit] = await Promise.all([
+    const [limit, scopeLimit, burstLimit] = await Promise.all([
       checkPersistentRateLimit(client, rateKey),
       checkPersistentRateLimit(client, scopeRateKey, 25),
+      consumePersistentRateLimitSlot(client, `coord-burst:${getClientIp(req)}`, 6, 30_000),
     ]);
-    if (!limit.allowed || !scopeLimit.allowed) {
-      const retrySec = Math.max(limit.retryAfterSec, scopeLimit.retryAfterSec);
+    if (!limit.allowed || !scopeLimit.allowed || !burstLimit.allowed) {
+      const retrySec = Math.max(limit.retryAfterSec, scopeLimit.retryAfterSec, burstLimit.retryAfterSec);
       return NextResponse.json(
         {
           success: false,

@@ -867,8 +867,8 @@ public class NativePdfViewerView extends View {
                         pageNaturalHeights[pageIndex] = finalUpdatedH;
                         recomputePageLayout(getWidth());
                         float nextPageTop = pageIndex < pageTops.length ? pageTops[pageIndex] : prevPageTop;
-                        if (prevPageTop * scaleFactor < offsetY) {
-                            offsetY += (nextPageTop - prevPageTop) * scaleFactor;
+                        if (prevPageTop * scaleFactor < -offsetY) {
+                            offsetY -= (nextPageTop - prevPageTop) * scaleFactor;
                         }
                         clampOffsets();
                     }

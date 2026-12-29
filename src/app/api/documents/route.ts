@@ -381,6 +381,12 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    if (branch.trim().length > 80 || semester.trim().length > 32) {
+      return NextResponse.json(
+        { success: false, error: 'Branch (max 80 chars) or Semester (max 32 chars) exceeds length limit.' },
+        { status: 400 }
+      );
+    }
 
     // Coordinators can only upload within their own assigned Year & Branch
     if (!adminSession && coordSession) {
@@ -485,6 +491,17 @@ export async function POST(req: NextRequest) {
     }
 
     if (!adminSession && coordSession) {
+      for (const rawVal of [safeFileUrl, safeFilePath]) {
+        if (rawVal && !extractGoogleDriveFileId(rawVal)) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Unsupported Google Drive/Docs URL format. Use a standard Google Drive file link or upload directly through NoteBase.',
+            },
+            { status: 400 }
+          );
+        }
+      }
       const candidateDriveIds = Array.from(
         new Set(
           [safeFileUrl, safeFilePath]
@@ -492,12 +509,6 @@ export async function POST(req: NextRequest) {
             .filter((val): val is string => Boolean(val))
         )
       );
-      if (safeFileUrl?.includes('lh3.googleusercontent.com') && candidateDriveIds.length === 0) {
-        return NextResponse.json(
-          { success: false, error: 'Unsupported lh3 image URL format. Use standard Google Drive share URL.' },
-          { status: 400 }
-        );
-      }
       const existingDocDriveIds = new Set(
         [existingDoc?.file_url, existingDoc?.file_path]
           .map((val) => extractGoogleDriveFileId(val || ''))

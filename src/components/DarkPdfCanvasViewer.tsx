@@ -89,6 +89,7 @@ export default function DarkPdfCanvasViewer({
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState('1');
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const pagesRef = useRef<PageMeta[]>([]);
   pagesRef.current = pages;
@@ -352,7 +353,7 @@ export default function DarkPdfCanvasViewer({
     let timer: ReturnType<typeof setTimeout> | null = null;
     const ro = new ResizeObserver(() => {
       const nextWidth = container.clientWidth || 0;
-      if (nextWidth <= 0 || Math.abs(nextWidth - lastContainerWidthRef.current) < 20) return;
+      if (nextWidth <= 0 || Math.abs(nextWidth - lastContainerWidthRef.current) < 4) return;
       lastContainerWidthRef.current = nextWidth;
       setContainerWidth(nextWidth);
       if (timer) clearTimeout(timer);
@@ -452,11 +453,11 @@ export default function DarkPdfCanvasViewer({
               } catch {}
               textLayerTasksRef.current.delete(pageNum);
             }
+            textLayerDiv.innerHTML = '';
             const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
             if (cancelled) return;
             const textContent = await page.getTextContent();
             if (cancelled) return;
-            textLayerDiv.innerHTML = '';
             textLayerDiv.removeAttribute('data-main-rotation');
             textLayerDiv.style.width = '';
             textLayerDiv.style.height = '';
@@ -620,6 +621,7 @@ export default function DarkPdfCanvasViewer({
     const rawBytes = pdfBytesRef.current;
     if (!rawBytes || rawBytes.length === 0 || isExportingPdf) return;
     setIsExportingPdf(true);
+    setExportError(null);
     try {
       const { PDFDocument, degrees } = await import('pdf-lib');
       const outDoc = await PDFDocument.load(rawBytes.slice(0));
@@ -721,7 +723,7 @@ export default function DarkPdfCanvasViewer({
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(dlUrl), 1500);
     } catch {
-      // Ignore export error safely without crashing reader
+      setExportError('Unable to export this PDF (it may be encrypted or read-only).');
     } finally {
       setIsExportingPdf(false);
     }
@@ -828,6 +830,18 @@ export default function DarkPdfCanvasViewer({
           dockLeft ? 'order-2' : dockRight ? 'order-1' : ''
         } ${visualTheme.bgClass} ${enableTextSelection ? 'select-text' : 'select-none'}`}
       >
+        {exportError && (
+          <div className="w-full max-w-md mx-auto px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-2 shrink-0">
+            <span>{exportError}</span>
+            <button
+              type="button"
+              onClick={() => setExportError(null)}
+              className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 font-semibold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {isLoading && (
           <div
             className={`flex flex-col items-center justify-center py-20 space-y-3 mx-auto ${

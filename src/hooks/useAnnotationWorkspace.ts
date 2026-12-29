@@ -75,6 +75,8 @@ export function useAnnotationWorkspace({
   const savedRevisionRef = useRef<number>(0);
   const hasUserEditedStrokesRef = useRef<boolean>(false);
   const hasUserEditedPrefsRef = useRef<boolean>(false);
+  const initialLoadDoneRef = useRef<boolean>(false);
+  const userClearedBeforeLoadRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rafDrawRef = useRef<number | null>(null);
 
@@ -187,6 +189,8 @@ export function useAnnotationWorkspace({
     savedRevisionRef.current = 0;
     hasUserEditedStrokesRef.current = false;
     hasUserEditedPrefsRef.current = false;
+    initialLoadDoneRef.current = false;
+    userClearedBeforeLoadRef.current = false;
     setConfirmClearAll(false);
     setOpenToolPopup(null);
     setShowCustomizeMenu(false);
@@ -208,11 +212,25 @@ export function useAnnotationWorkspace({
     const targetDocId = docId;
     void loadLocalPdfWorkspace(targetDocId).then((loaded) => {
       if (cancelled || currentDocIdRef.current !== targetDocId) return;
+      initialLoadDoneRef.current = true;
 
       let resolvedStrokes = loaded.strokes;
-      if (hasUserEditedStrokesRef.current) {
+      if (userClearedBeforeLoadRef.current) {
+        resolvedStrokes = strokesRef.current;
+        scheduleAutoSaveRef.current(resolvedStrokes, customPrefsRef.current);
+      } else if (hasUserEditedStrokesRef.current) {
         if (loaded.strokes.length > 0) {
-          resolvedStrokes = [...loaded.strokes, ...strokesRef.current];
+          const seenIds = new Set(loaded.strokes.map((s) => s.id));
+          const extraUserStrokes = strokesRef.current.filter((s) => !seenIds.has(s.id));
+          resolvedStrokes = [...loaded.strokes, ...extraUserStrokes];
+          undoHistoryRef.current = undoHistoryRef.current.map((snap) => [
+            ...loaded.strokes,
+            ...snap.filter((s) => !seenIds.has(s.id)),
+          ]);
+          redoHistoryRef.current = redoHistoryRef.current.map((snap) => [
+            ...loaded.strokes,
+            ...snap.filter((s) => !seenIds.has(s.id)),
+          ]);
           strokesRef.current = resolvedStrokes;
           setStrokes(resolvedStrokes);
           scheduleAutoSaveRef.current(resolvedStrokes, customPrefsRef.current);
@@ -276,6 +294,9 @@ export function useAnnotationWorkspace({
       redoHistoryRef.current = [];
       setCanRedo(false);
       hasUserEditedStrokesRef.current = true;
+      if (!initialLoadDoneRef.current && nextStrokes.length === 0) {
+        userClearedBeforeLoadRef.current = true;
+      }
       strokeRevisionRef.current += 1;
       strokesRef.current = nextStrokes;
       setStrokes(nextStrokes);

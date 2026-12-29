@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
+import { escapeIlikePattern, fetchAllRowsPaginated, fetchRangeChunked, getSupabaseClient } from '@/lib/supabase';
 import {
   safeReadJsonBody,
   verifyActiveAdminSession,
@@ -7,12 +7,88 @@ import {
   verifyActiveStaffSession,
 } from '@/lib/serverAuth';
 import { getBranchFilterAliases, isBranchMatch } from '@/lib/coordinatorService';
+import { extractGoogleDriveFileId } from '@/lib/serverDrive';
 import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 import { adjustMaterialCounts } from '@/lib/serverCounters';
 
 export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
+
+async function isDriveLinkBlockedForCoordinator(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  driveId: string,
+  coordYear: string,
+  coordBranch: string,
+  excludeLectureId?: string
+): Promise<{ blocked: boolean; error?: boolean }> {
+  const escId = escapeIlikePattern(driveId);
+  const [nRes, pRes, lmRes, lRes] = await Promise.all([
+    fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
+      client
+        .from('notes')
+        .select('id, year, branch, file_url, file_path')
+        .or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`)
+        .order('id', { ascending: true })
+    ),
+    fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
+      client
+        .from('pyqs')
+        .select('id, year, branch, file_url, file_path')
+        .or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`)
+        .order('id', { ascending: true })
+    ),
+    fetchAllRowsPaginated<{ id: string; year: string; branch: string; file_url: string | null; file_path: string | null }>(() =>
+      client
+        .from('lab_manuals')
+        .select('id, year, branch, file_url, file_path')
+        .or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`)
+        .order('id', { ascending: true })
+    ),
+    fetchAllRowsPaginated<{ id: string; year: string; branch: string; link: string | null }>(() =>
+      client
+        .from('lectures')
+        .select('id, year, branch, link')
+        .ilike('link', `%${escId}%`)
+        .order('id', { ascending: true })
+    ),
+  ]);
+
+  const lmMissing =
+    lmRes.error &&
+    (String((lmRes.error as { code?: unknown }).code || '').toUpperCase() === '42P01' ||
+      String((lmRes.error as { code?: unknown }).code || '').toUpperCase() === 'PGRST205' ||
+      String((lmRes.error as { message?: unknown }).message || '').toLowerCase().includes('lab_manuals'));
+
+  if (nRes.error || pRes.error || (lmRes.error && !lmMissing) || lRes.error) {
+    return { blocked: true, error: true };
+  }
+
+  const docRows = [
+    ...(nRes.data || []),
+    ...(pRes.data || []),
+    ...(lmMissing ? [] : lmRes.data || []),
+  ].filter(
+    (r) => extractGoogleDriveFileId(r.file_url) === driveId || extractGoogleDriveFileId(r.file_path) === driveId
+  );
+
+  // Never allow a Coordinator lecture link to hijack/block an existing Drive file owned by documents
+  if (docRows.length > 0) {
+    return { blocked: true };
+  }
+
+  const otherLectures = (lRes.data || []).filter(
+    (r) => r.id !== excludeLectureId && extractGoogleDriveFileId(r.link) === driveId
+  );
+  if (
+    otherLectures.some(
+      (r) => r.year !== coordYear || !coordBranch || !isBranchMatch(r.branch || '', coordBranch)
+    )
+  ) {
+    return { blocked: true };
+  }
+  return { blocked: false };
+}
 
 /**
  * GET /api/lectures
@@ -38,7 +114,7 @@ export async function GET(req: NextRequest) {
       : isStaff
       ? null
       : maxAllowedLimit;
-    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
+    const offset = offsetParam ? Math.min(20000, Math.max(0, parseInt(offsetParam, 10) || 0)) : 0;
 
     const client = getSupabaseClient();
     if (!client) {
@@ -158,9 +234,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (title.length > 200 || subject.length > 150) {
+    if (title.length > 200 || subject.length > 150 || branch.length > 80 || semester.length > 32) {
       return NextResponse.json(
-        { success: false, error: 'Title (max 200 chars) or Subject (max 150 chars) exceeds length limit.' },
+        { success: false, error: 'Title, Subject, Branch, or Semester exceeds length limit.' },
         { status: 400 }
       );
     }
@@ -181,7 +257,7 @@ export async function POST(req: NextRequest) {
 
     const { data: existingLec, error: existingLecErr } = await client
       .from('lectures')
-      .select('id, year, branch, created_at')
+      .select('id, year, branch, link, created_at')
       .eq('id', id)
       .limit(1)
       .maybeSingle();
@@ -208,6 +284,33 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    const existingDriveId = extractGoogleDriveFileId(existingLec?.link || '');
+    const nextDriveId = extractGoogleDriveFileId(safeLink || '');
+    if (!adminSession && coordSession && nextDriveId && nextDriveId !== existingDriveId) {
+      const check = await isDriveLinkBlockedForCoordinator(
+        client,
+        nextDriveId,
+        coordSession.year || '',
+        coordSession.branch || '',
+        existingLec ? id : undefined
+      );
+      if (check.error) {
+        return NextResponse.json(
+          { success: false, error: 'Failed to verify Drive link ownership.' },
+          { status: 500 }
+        );
+      }
+      if (check.blocked) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Forbidden. This Google Drive link is already attached to a document or another Year & Branch.',
+          },
+          { status: 403 }
+        );
+      }
+    }
+
     const lecturePayload = {
       id,
       title,
@@ -217,7 +320,7 @@ export async function POST(req: NextRequest) {
       branch,
       link: safeLink,
       date,
-      ...(faculty ? { faculty } : {}),
+      ...(body.faculty !== undefined ? { faculty: faculty || null } : faculty ? { faculty } : {}),
       created_at: existingLec?.created_at || new Date().toISOString(),
     };
 
@@ -314,10 +417,11 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Database service is unavailable.' }, { status: 503 });
     }
 
+    let existingPatchLink = '';
     if (!adminSession && coordSession) {
       const { data: row, error: lookupErr } = await client
         .from('lectures')
-        .select('year, branch')
+        .select('year, branch, link')
         .eq('id', id)
         .limit(1)
         .maybeSingle();
@@ -338,6 +442,30 @@ export async function PATCH(req: NextRequest) {
           { success: false, error: 'Forbidden. Cannot edit lectures outside your assigned Year & Branch.' },
           { status: 403 }
         );
+      }
+      existingPatchLink = row.link || '';
+      const nextDriveId = extractGoogleDriveFileId(safeLink || '');
+      const prevDriveId = extractGoogleDriveFileId(existingPatchLink);
+      if (rawLink !== undefined && nextDriveId && nextDriveId !== prevDriveId) {
+        const check = await isDriveLinkBlockedForCoordinator(
+          client,
+          nextDriveId,
+          coordSession.year || '',
+          coordSession.branch || '',
+          id
+        );
+        if (check.error) {
+          return NextResponse.json({ success: false, error: 'Failed to verify Drive link ownership.' }, { status: 500 });
+        }
+        if (check.blocked) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Forbidden. This Google Drive link is already attached to a document or another Year & Branch.',
+            },
+            { status: 403 }
+          );
+        }
       }
     }
 

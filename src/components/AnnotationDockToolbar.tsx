@@ -212,11 +212,19 @@ export function AnnotationDockToolbar({
         setShowCustomizeMenu(false);
       }
     };
+    const handleDismissOnBlurOrResize = () => {
+      setOpenToolPopup(null);
+      setShowCustomizeMenu(false);
+    };
     document.addEventListener('pointerdown', handleOutsidePointerDown, true);
     window.addEventListener('keydown', handleEsc);
+    window.addEventListener('blur', handleDismissOnBlurOrResize);
+    window.addEventListener('resize', handleDismissOnBlurOrResize);
     return () => {
       document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
       window.removeEventListener('keydown', handleEsc);
+      window.removeEventListener('blur', handleDismissOnBlurOrResize);
+      window.removeEventListener('resize', handleDismissOnBlurOrResize);
     };
   }, [openToolPopup, showCustomizeMenu, setOpenToolPopup, setShowCustomizeMenu]);
 
@@ -952,7 +960,7 @@ export function AnnotationDockToolbar({
               setShowCustomizeMenu((v) => {
                 const next = !v;
                 if (next) {
-                  setPopupFixedPos(computeClampedPopupPos(customizeMenuRef.current, 320, 490));
+                  setPopupFixedPos(computeClampedPopupPos(customizeMenuRef.current, 320, 560));
                 }
                 return next;
               });

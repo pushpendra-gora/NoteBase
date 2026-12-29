@@ -5,6 +5,7 @@ import {
   ADMIN_COOKIE_NAME,
   ADMIN_SESSION_TTL_SECONDS,
   checkPersistentRateLimit,
+  consumePersistentRateLimitSlot,
   createSignedSessionToken,
   formatRetryDuration,
   getAdminSession,
@@ -160,16 +161,18 @@ export async function POST(req: NextRequest) {
       const accountKey = `admin-login-id:${getClientIp(req)}:${cleanId.toLowerCase()}`;
       const globalAccountKey = `admin-login-global:${cleanId.toLowerCase()}`;
       const GLOBAL_ADMIN_MAX_ATTEMPTS = 20;
-      const [ipLimit, accountLimit, globalLimit] = await Promise.all([
+      const [ipLimit, accountLimit, globalLimit, burstLimit] = await Promise.all([
         checkPersistentRateLimit(client, ipKey),
         checkPersistentRateLimit(client, accountKey),
         checkPersistentRateLimit(client, globalAccountKey, GLOBAL_ADMIN_MAX_ATTEMPTS),
+        consumePersistentRateLimitSlot(client, `admin-burst:${getClientIp(req)}`, 6, 30_000),
       ]);
-      if (!ipLimit.allowed || !accountLimit.allowed || !globalLimit.allowed) {
+      if (!ipLimit.allowed || !accountLimit.allowed || !globalLimit.allowed || !burstLimit.allowed) {
         const retrySec = Math.max(
           ipLimit.retryAfterSec || 0,
           accountLimit.retryAfterSec || 0,
-          globalLimit.retryAfterSec || 0
+          globalLimit.retryAfterSec || 0,
+          burstLimit.retryAfterSec || 0
         );
         await notifyAdminLoginAttempt(req, {
           success: false,

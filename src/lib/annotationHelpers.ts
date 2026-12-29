@@ -371,7 +371,14 @@ export function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number
     }
     const w = Math.min(0.48, Math.max(0.14, maxLineChars * 0.015 + 0.03));
     const h = Math.max(0.055, estLines * stroke.widthNorm * 1.55 + 0.028);
-    return xNorm >= p.x - 0.015 && xNorm <= p.x + w && yNorm >= p.y - 0.015 && yNorm <= p.y + h;
+    const clampedX = Math.max(0.004, Math.min(1 - w - 0.004, p.x));
+    const clampedY = Math.max(0.004, Math.min(1 - h - 0.004, p.y));
+    return (
+      xNorm >= Math.min(p.x, clampedX) - 0.015 &&
+      xNorm <= Math.max(p.x, clampedX) + w + 0.01 &&
+      yNorm >= Math.min(p.y, clampedY) - 0.015 &&
+      yNorm <= Math.max(p.y, clampedY) + h + 0.01
+    );
   }
 
   const radius = Math.max(0.016, stroke.widthNorm * 0.72);
@@ -428,13 +435,17 @@ export function strokeHitTest(stroke: PdfInkStroke, xNorm: number, yNorm: number
 export function buildEffectiveFilter(
   prefs: Required<PdfViewerCustomPrefs>,
   activeDarkMode: boolean,
-  defaultDarkFilter: string
+  defaultDarkFilter: string,
+  nativeDarkStyled = false
 ): { filter: string; isDarkSurface: boolean; bgClass: string } {
   const b = prefs.brightness;
   const c = prefs.contrast;
   const adj = b !== 100 || c !== 100 ? `brightness(${b}%) contrast(${c}%)` : '';
 
   if (prefs.theme === 'white') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return { filter: adj, isDarkSurface: true, bgClass: 'bg-black' };
+    }
     return activeDarkMode
       ? {
           filter: `invert(1) hue-rotate(180deg) ${adj}`.trim(),
@@ -444,6 +455,13 @@ export function buildEffectiveFilter(
       : { filter: adj, isDarkSurface: false, bgClass: 'bg-slate-200/85' };
   }
   if (prefs.theme === 'sepia') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return {
+        filter: `sepia(0.28) brightness(${Math.round(b * 0.94)}%) contrast(${c}%)`,
+        isDarkSurface: true,
+        bgClass: 'bg-[#120f0b]',
+      };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.9) hue-rotate(180deg) sepia(0.32) brightness(${Math.round(b * 0.94)}%) contrast(${c}%)`,
@@ -457,6 +475,13 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'cream') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return {
+        filter: `sepia(0.2) brightness(${Math.round(b * 0.92)}%) contrast(${Math.round(c * 0.96)}%)`,
+        isDarkSurface: true,
+        bgClass: 'bg-[#161310]',
+      };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.88) hue-rotate(180deg) sepia(0.24) brightness(${Math.round(b * 0.92)}%) contrast(${Math.round(c * 0.96)}%)`,
@@ -470,6 +495,13 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'sage') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return {
+        filter: `sepia(0.18) hue-rotate(90deg) saturate(0.85) brightness(${Math.round(b * 0.91)}%) contrast(${Math.round(c * 0.95)}%)`,
+        isDarkSurface: true,
+        bgClass: 'bg-[#0b1510]',
+      };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.89) hue-rotate(140deg) saturate(0.85) brightness(${Math.round(b * 0.91)}%) contrast(${Math.round(c * 0.95)}%)`,
@@ -483,6 +515,13 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'dim') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return {
+        filter: `sepia(0.14) brightness(${Math.round(b * 0.88)}%) contrast(${Math.round(c * 0.92)}%)`,
+        isDarkSurface: true,
+        bgClass: 'bg-[#171513]',
+      };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.84) hue-rotate(180deg) sepia(0.22) brightness(${Math.round(b * 0.85)}%) contrast(${Math.round(c * 0.9)}%)`,
@@ -496,6 +535,13 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'amber') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return {
+        filter: `sepia(0.5) saturate(1.15) brightness(${Math.round(b * 0.88)}%) contrast(${Math.round(c * 0.95)}%)`,
+        isDarkSurface: true,
+        bgClass: 'bg-[#160f08]',
+      };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.88) hue-rotate(180deg) sepia(0.58) saturate(1.15) brightness(${Math.round(b * 0.88)}%) contrast(${Math.round(c * 0.95)}%)`,
@@ -509,6 +555,13 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'midnight') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return {
+        filter: `brightness(${Math.round(b * 0.9)}%) contrast(${Math.round(c * 0.96)}%)`,
+        isDarkSurface: true,
+        bgClass: 'bg-[#091122]',
+      };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.9) hue-rotate(205deg) saturate(1.12) brightness(${Math.round(b * 0.88)}%) contrast(${Math.round(c * 0.96)}%)`,
@@ -522,6 +575,9 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'slate') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return { filter: adj, isDarkSurface: true, bgClass: 'bg-zinc-900' };
+    }
     return activeDarkMode
       ? {
           filter: `invert(0.88) hue-rotate(180deg) ${adj}`.trim(),
@@ -535,6 +591,9 @@ export function buildEffectiveFilter(
         };
   }
   if (prefs.theme === 'amoled') {
+    if (activeDarkMode && nativeDarkStyled) {
+      return { filter: adj, isDarkSurface: true, bgClass: 'bg-black' };
+    }
     return activeDarkMode
       ? {
           filter: `invert(1) hue-rotate(180deg) ${adj}`.trim(),

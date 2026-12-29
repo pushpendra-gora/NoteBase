@@ -245,8 +245,9 @@ export async function POST(req: NextRequest) {
           .trim()
           .replace(/[^a-zA-Z]/g, '');
         const forwardedHost = (req.headers.get('x-forwarded-host') || req.headers.get('host') || '')
-          .split(',')[0]
-          .trim();
+          .split(',')
+          .pop()
+          ?.trim() || '';
         if (forwardedHost && !/[\r\n\s/\\]/.test(forwardedHost)) {
           const proto = forwardedProto === 'http' || forwardedProto === 'https'
             ? forwardedProto
@@ -324,7 +325,7 @@ export async function POST(req: NextRequest) {
         !adminSession && coordSession
           ? createSignedSessionToken(
               'coordinator',
-              { id: `upload-init:${coordSession.id}:${selectedDrive?.id || ''}` },
+              { id: `upload-init:${coordSession.id}:${selectedDrive?.id || ''}:${resolvedFolderId}` },
               3600
             )
           : undefined;
@@ -332,7 +333,7 @@ export async function POST(req: NextRequest) {
         !adminSession && coordSession
           ? createSignedSessionToken(
               'coordinator',
-              { id: `orphan-rollback:${coordSession.id}:${selectedDrive?.id || ''}` },
+              { id: `orphan-rollback:${coordSession.id}:${selectedDrive?.id || ''}:${resolvedFolderId}` },
               3600
             )
           : undefined;
@@ -371,20 +372,21 @@ export async function POST(req: NextRequest) {
         }
       };
 
+      let expectedInitFolderId = '';
       if (!adminSession && coordSession) {
         initPayload =
           typeof uploadInitToken === 'string' && uploadInitToken.trim()
             ? verifySignedSessionToken(uploadInitToken.trim(), 'coordinator')
             : null;
-        if (
-          !initPayload ||
-          initPayload.id !== `upload-init:${coordSession.id}:${selectedDrive?.id || ''}`
-        ) {
+        const expectedPrefix = `upload-init:${coordSession.id}:${selectedDrive?.id || ''}:`;
+        const initIdStr = typeof initPayload?.id === 'string' ? initPayload.id : '';
+        if (!initPayload || !initIdStr.startsWith(expectedPrefix)) {
           return NextResponse.json(
             { success: false, error: 'Forbidden. Invalid or expired upload initialization token.' },
             { status: 403 }
           );
         }
+        expectedInitFolderId = initIdStr.slice(expectedPrefix.length);
 
         if (!client) {
           return NextResponse.json(
@@ -499,7 +501,7 @@ export async function POST(req: NextRequest) {
       let driveMetaRes: Response;
       try {
         driveMetaRes = await fetch(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?fields=id,name,mimeType,size,createdTime`,
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanFileId)}?fields=id,name,mimeType,size,createdTime,parents`,
           {
             headers: {
               Authorization: `Bearer ${metaTokenJson.accessToken}`,
@@ -532,7 +534,15 @@ export async function POST(req: NextRequest) {
       if (!adminSession && coordSession && initPayload) {
         const createdMs = driveMeta?.createdTime ? Date.parse(driveMeta.createdTime) : NaN;
         const initMs = typeof initPayload.iat === 'number' ? initPayload.iat * 1000 : NaN;
-        if (!Number.isFinite(createdMs) || !Number.isFinite(initMs) || createdMs < initMs - 30_000) {
+        const metaParents: string[] = Array.isArray(driveMeta?.parents) ? driveMeta.parents : [];
+        const folderMatches =
+          !expectedInitFolderId || metaParents.includes(expectedInitFolderId);
+        if (
+          !Number.isFinite(createdMs) ||
+          !Number.isFinite(initMs) ||
+          createdMs < initMs - 30_000 ||
+          !folderMatches
+        ) {
           return NextResponse.json(
             { success: false, error: 'Forbidden. Cannot finalize a Google Drive file created outside this upload session.' },
             { status: 403 }
@@ -701,12 +711,14 @@ export async function POST(req: NextRequest) {
             // Deep OOXML structure & [Content_Types].xml verification (.docx / .xlsx / .pptx)
             if (ext === 'docx' || ext === 'xlsx' || ext === 'pptx') {
               let tailBytes: Uint8Array | undefined = undefined;
+              let tailStartOffset = 0;
               if (typeof driveSize === 'number' && driveSize > headBytes.length) {
-                const tailStart = Math.max(0, driveSize - 131072);
-                const fetchedTail = await fetchDriveRange(tailStart, driveSize - 1);
+                tailStartOffset = Math.max(0, driveSize - 131072);
+                const fetchedTail = await fetchDriveRange(tailStartOffset, driveSize - 1);
                 if (fetchedTail) tailBytes = fetchedTail;
               }
               const tailOrHead = tailBytes && tailBytes.length > 0 ? tailBytes : headBytes;
+              const sliceBaseOffset = tailBytes && tailBytes.length > 0 ? tailStartOffset : 0;
               const eocd = parseZipEocdMeta(tailOrHead);
               if (!eocd || eocd.cdSize > 2 * 1024 * 1024) {
                 await deleteOrphanDriveFile();
@@ -718,11 +730,13 @@ export async function POST(req: NextRequest) {
                   { status: 400 }
                 );
               }
+              const expectedCdStartInSlice = sliceBaseOffset + eocd.eocdOffsetInTail - eocd.cdSize;
               let cdBytes: Uint8Array | null = null;
-              if (eocd.cdSize <= eocd.eocdOffsetInTail) {
+              if (eocd.cdSize <= eocd.eocdOffsetInTail && eocd.cdOffset === expectedCdStartInSlice) {
                 cdBytes = tailOrHead.subarray(eocd.eocdOffsetInTail - eocd.cdSize, eocd.eocdOffsetInTail);
               } else if (
                 typeof driveSize === 'number' &&
+                eocd.cdOffset >= 0 &&
                 eocd.cdOffset + eocd.cdSize <= driveSize
               ) {
                 cdBytes = await fetchDriveRange(
@@ -906,8 +920,13 @@ export async function POST(req: NextRequest) {
                   [Math.max(headBytes.length, driveSize - 65536), driveSize - 1],
                 ];
                 if (driveSize > headBytes.length * 3) {
-                  const midStart = Math.max(headBytes.length, Math.floor(driveSize / 2) - 32768);
-                  sampleRanges.push([midStart, Math.min(driveSize - 1, midStart + 65535)]);
+                  for (const frac of [0.25, 0.5, 0.75]) {
+                    const winStart = Math.max(headBytes.length, Math.floor(driveSize * frac) - 32768);
+                    const winEnd = Math.min(driveSize - 65537, winStart + 65535);
+                    if (winEnd > winStart) {
+                      sampleRanges.push([winStart, winEnd]);
+                    }
+                  }
                 }
                 const isUtf16Text =
                   (ext === 'txt' || ext === 'csv') &&
@@ -1154,6 +1173,7 @@ export async function DELETE(req: NextRequest) {
       preferredWebhook = multiState.drives.find((d) => d.id === driveId.trim())?.webhookUrl ?? null;
     }
 
+    let strictWebhookOnly = false;
     if (!adminSession && coordSession) {
       const targetId = extractGoogleDriveFileId(candidate);
       const rollbackPayload =
@@ -1167,11 +1187,10 @@ export async function DELETE(req: NextRequest) {
       const hasValidRollback = Boolean(
         rollbackPayload && targetId && rollbackPayload.id === `rollback:${coordSession.id}:${targetId}`
       );
+      const orphanPrefix = `orphan-rollback:${coordSession.id}:`;
+      const orphanIdStr = typeof orphanPayload?.id === 'string' ? orphanPayload.id : '';
       const hasValidOrphanRollback = Boolean(
-        orphanPayload &&
-          targetId &&
-          typeof orphanPayload.id === 'string' &&
-          orphanPayload.id.startsWith(`orphan-rollback:${coordSession.id}:`)
+        orphanPayload && targetId && orphanIdStr.startsWith(orphanPrefix)
       );
       const activeRollbackPayload = hasValidRollback
         ? rollbackPayload
@@ -1205,6 +1224,70 @@ export async function DELETE(req: NextRequest) {
             (!lmExist.error && (lmExist.data?.length || 0) > 0) ||
             (lExist.data?.length || 0) > 0;
           bypassDbOwnershipWithRollback = !alreadyCommitted;
+        }
+        // Scope orphan rollback strictly to the Drive slot, folder, and session window from `init`
+        if (bypassDbOwnershipWithRollback && !hasValidRollback && hasValidOrphanRollback && targetId) {
+          const tailMeta = orphanIdStr.slice(orphanPrefix.length);
+          const sepIdx = tailMeta.indexOf(':');
+          const boundDriveId = sepIdx >= 0 ? tailMeta.slice(0, sepIdx) : tailMeta;
+          const boundFolderId = sepIdx >= 0 ? tailMeta.slice(sepIdx + 1) : '';
+          const multiState = await loadMultiDriveState(client);
+          const boundDrive = boundDriveId
+            ? multiState.drives.find((d) => d.id === boundDriveId) || null
+            : multiState.activeDrive;
+          if (!boundDrive) {
+            return NextResponse.json(
+              { success: false, error: 'Forbidden. Unable to resolve bound Google Drive for rollback.' },
+              { status: 403 }
+            );
+          }
+          preferredWebhook = boundDrive.webhookUrl;
+          strictWebhookOnly = true;
+
+          // Verify file metadata (created inside upload window + inside target folder) before deleting
+          try {
+            const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
+            const tokRes = await fetch(boundDrive.webhookUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                action: 'getTokenAndFolder',
+                folderId: boundFolderId || boundDrive.folderId || '',
+                ...(scriptSecret ? { secret: scriptSecret } : {}),
+              }),
+              redirect: 'follow',
+              signal: AbortSignal.timeout(8_000),
+            });
+            const tokJson = (await tokRes.json().catch(() => null)) as {
+              success?: boolean;
+              accessToken?: string;
+            } | null;
+            if (tokJson?.success && tokJson.accessToken) {
+              const metaRes = await fetch(
+                `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?fields=id,createdTime,parents`,
+                {
+                  headers: { Authorization: `Bearer ${tokJson.accessToken}` },
+                  signal: AbortSignal.timeout(8_000),
+                }
+              );
+              if (metaRes.ok) {
+                const fMeta = (await metaRes.json().catch(() => null)) as {
+                  createdTime?: string;
+                  parents?: string[];
+                } | null;
+                const cMs = fMeta?.createdTime ? Date.parse(fMeta.createdTime) : NaN;
+                const tokMs = typeof orphanPayload?.iat === 'number' ? orphanPayload.iat * 1000 : NaN;
+                const fParents = Array.isArray(fMeta?.parents) ? fMeta.parents : [];
+                const folderOk = !boundFolderId || fParents.includes(boundFolderId);
+                if (!Number.isFinite(cMs) || !Number.isFinite(tokMs) || cMs < tokMs - 30_000 || !folderOk) {
+                  return NextResponse.json(
+                    { success: false, error: 'Forbidden. Rollback denied for file outside this upload session.' },
+                    { status: 403 }
+                  );
+                }
+              }
+            }
+          } catch {}
         }
       }
 
@@ -1306,7 +1389,8 @@ export async function DELETE(req: NextRequest) {
     const result = await deleteFileFromGoogleDriveServer(
       candidate,
       client,
-      preferredWebhook
+      preferredWebhook,
+      strictWebhookOnly
     );
     if (!result.attempted && !result.deleted) {
       return NextResponse.json(

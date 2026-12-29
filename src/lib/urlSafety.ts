@@ -75,7 +75,7 @@ export function normalizeTrustedEmbedUrl(
   }
 }
 
-function stripUntrustedExternalSubresources(html: string): string {
+function stripUntrustedExternalSubresources(html: string, injectPreviewCsp = false): string {
   if (!html || typeof window === 'undefined') return '';
   try {
     const parser = new DOMParser();
@@ -106,8 +106,18 @@ function stripUntrustedExternalSubresources(html: string): string {
         el.removeAttribute(attr);
       }
     });
+    if (injectPreviewCsp) {
+      const metaEl = doc.createElement('meta');
+      metaEl.setAttribute('http-equiv', 'Content-Security-Policy');
+      metaEl.setAttribute('content', "default-src 'none'; style-src 'unsafe-inline'; img-src data:;");
+      const headEl = doc.head || doc.createElement('head');
+      if (!headEl.parentNode) {
+        doc.documentElement.insertBefore(headEl, doc.body || doc.documentElement.firstChild);
+      }
+      headEl.insertBefore(metaEl, headEl.firstChild);
+    }
     const hasDocRoot = /<html[\s>]/i.test(html);
-    return hasDocRoot ? `<!doctype html>\n${doc.documentElement.outerHTML}` : doc.body.innerHTML;
+    return hasDocRoot || injectPreviewCsp ? `<!doctype html>\n${doc.documentElement.outerHTML}` : doc.body.innerHTML;
   } catch {
     return html;
   }
@@ -125,13 +135,7 @@ export function sanitizePreviewHtml(rawHtml: string): string {
       FORBID_ATTR: ['formaction', 'srcdoc', 'srcset'],
       ALLOW_UNKNOWN_PROTOCOLS: false,
     });
-    const isolated = stripUntrustedExternalSubresources(cleaned);
-    const cspMeta =
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">';
-    if (/<head[^>]*>/i.test(isolated)) {
-      return isolated.replace(/<head([^>]*)>/i, `<head$1>${cspMeta}`);
-    }
-    return `${cspMeta}${isolated}`;
+    return stripUntrustedExternalSubresources(cleaned, true);
   }
   return '';
 }

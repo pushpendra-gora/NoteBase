@@ -12,6 +12,7 @@ interface UniversalFileViewerProps {
   enableAnnotations: boolean;
   darkMode: boolean;
   darkFilter?: string;
+  nativeDarkStyled?: boolean;
   onRequestDarkMode?: (dark: boolean) => void;
   isReaderFullscreen: boolean;
   onExitReaderFullscreen?: () => void;
@@ -29,6 +30,7 @@ export default function UniversalFileViewer({
   enableAnnotations,
   darkMode,
   darkFilter = 'invert(0.92) hue-rotate(180deg)',
+  nativeDarkStyled = false,
   onRequestDarkMode,
   isReaderFullscreen,
   onExitReaderFullscreen,
@@ -137,14 +139,19 @@ export default function UniversalFileViewer({
   }, [sideDocked, dockCollapsed]);
 
   const visualTheme = useMemo(
-    () => buildEffectiveFilter(customPrefs, darkMode, darkFilter),
-    [customPrefs, darkMode, darkFilter]
+    () => buildEffectiveFilter(customPrefs, darkMode, darkFilter, nativeDarkStyled),
+    [customPrefs, darkMode, darkFilter, nativeDarkStyled]
   );
   const effectiveDarkMode = visualTheme.isDarkSurface;
 
   const repaintCurrentCanvas = useCallback(() => {
-    paintCanvasOverlay(annCanvasRef.current, currentPage, effectiveDarkMode, false);
-  }, [paintCanvasOverlay, currentPage, effectiveDarkMode]);
+    paintCanvasOverlay(
+      annCanvasRef.current,
+      currentPage,
+      effectiveDarkMode,
+      fileCategory === 'image'
+    );
+  }, [paintCanvasOverlay, currentPage, effectiveDarkMode, fileCategory]);
 
   useEffect(() => {
     repaintCurrentCanvas();
@@ -196,45 +203,78 @@ export default function UniversalFileViewer({
     setIsExportingPdf(true);
     try {
       const { PDFDocument } = await import('pdf-lib');
-      const { drawSmoothStroke } = await import('@/lib/annotationHelpers');
+      const { drawSmoothStroke, transformStrokeForRotation } = await import('@/lib/annotationHelpers');
       const outDoc = await PDFDocument.create();
-      const annCanvas = annCanvasRef.current;
-      const w = Math.max(640, annCanvas?.width || 1200);
-      const h = Math.max(480, annCanvas?.height || 900);
-      const c = document.createElement('canvas');
-      c.width = w;
-      c.height = h;
-      const ctx = c.getContext('2d');
-      if (ctx) {
+      const extraRot = ((customPrefsRef.current.rotation || 0) % 360 + 360) % 360;
+      const isQuarterTurn = extraRot === 90 || extraRot === 270;
+
+      let loadedImg: HTMLImageElement | null = null;
+      if (fileCategory === 'image' && imageSrc) {
+        try {
+          const img = new window.Image();
+          img.crossOrigin = 'anonymous';
+          img.src = imageSrc;
+          await new Promise<void>((res) => {
+            img.onload = () => res();
+            img.onerror = () => res();
+          });
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            loadedImg = img;
+          }
+        } catch {}
+      }
+
+      const rawBaseW = loadedImg?.naturalWidth || imgNaturalSize?.w || annCanvasRef.current?.width || 1200;
+      const rawBaseH = loadedImg?.naturalHeight || imgNaturalSize?.h || annCanvasRef.current?.height || 900;
+      const rotW = isQuarterTurn ? rawBaseH : rawBaseW;
+      const rotH = isQuarterTurn ? rawBaseW : rawBaseH;
+      const scaleDown = Math.min(1.5, Math.max(1, 1400 / Math.max(1, Math.max(rotW, rotH))));
+      const w = Math.max(320, Math.round(rotW * scaleDown));
+      const h = Math.max(240, Math.round(rotH * scaleDown));
+
+      const drawStrokesOnCanvas = (canvas: HTMLCanvasElement, includeImage: boolean) => {
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
         ctx.fillStyle = effectiveDarkMode ? '#09090b' : '#ffffff';
         ctx.fillRect(0, 0, w, h);
-        if (fileCategory === 'image' && imageSrc) {
-          try {
-            const img = new window.Image();
-            img.crossOrigin = 'anonymous';
-            img.src = imageSrc;
-            await new Promise<void>((res) => {
-              img.onload = () => res();
-              img.onerror = () => res();
-            });
-            if (img.naturalWidth > 0) {
-              const ratio = Math.min(w / img.naturalWidth, h / img.naturalHeight);
-              const dw = img.naturalWidth * ratio;
-              const dh = img.naturalHeight * ratio;
-              ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-            }
-          } catch {}
+        if (includeImage && loadedImg) {
+          const preRotW = isQuarterTurn ? h : w;
+          const preRotH = isQuarterTurn ? w : h;
+          const ratio = Math.min(preRotW / loadedImg.naturalWidth, preRotH / loadedImg.naturalHeight);
+          const dw = loadedImg.naturalWidth * ratio;
+          const dh = loadedImg.naturalHeight * ratio;
+          ctx.save();
+          ctx.translate(w / 2, h / 2);
+          if (extraRot !== 0) {
+            ctx.rotate((extraRot * Math.PI) / 180);
+          }
+          ctx.drawImage(loadedImg, -dw / 2, -dh / 2, dw, dh);
+          ctx.restore();
         }
         const pageStrokes = strokesRef.current.filter((s) => s.pageNumber === currentPage);
         for (const s of pageStrokes) {
-          drawSmoothStroke(ctx, s, w, h, effectiveDarkMode);
+          drawSmoothStroke(ctx, transformStrokeForRotation(s, extraRot, w, h), w, h, effectiveDarkMode);
         }
-        const blob = await new Promise<Blob | null>((r) => c.toBlob(r, 'image/png'));
-        if (blob) {
-          const png = await outDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
-          const page = outDoc.addPage([w, h]);
-          page.drawImage(png, { x: 0, y: 0, width: w, height: h });
-        }
+      };
+
+      let blob: Blob | null = null;
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      drawStrokesOnCanvas(c, true);
+      try {
+        blob = await new Promise<Blob | null>((r) => c.toBlob(r, 'image/png'));
+      } catch {
+        const fallbackCanvas = document.createElement('canvas');
+        fallbackCanvas.width = w;
+        fallbackCanvas.height = h;
+        drawStrokesOnCanvas(fallbackCanvas, false);
+        blob = await new Promise<Blob | null>((r) => fallbackCanvas.toBlob(r, 'image/png'));
+      }
+      if (blob) {
+        const png = await outDoc.embedPng(new Uint8Array(await blob.arrayBuffer()));
+        const page = outDoc.addPage([w, h]);
+        page.drawImage(png, { x: 0, y: 0, width: w, height: h });
       }
 
       if (outDoc.getPageCount() === 0) return;
@@ -256,7 +296,7 @@ export default function UniversalFileViewer({
     } finally {
       setIsExportingPdf(false);
     }
-  }, [isExportingPdf, effectiveDarkMode, fileCategory, imageSrc, currentPage, docTitle, strokesRef]);
+  }, [isExportingPdf, effectiveDarkMode, fileCategory, imageSrc, imgNaturalSize, currentPage, docTitle, strokesRef, customPrefsRef]);
 
   const dockLeft = sideDocked && dockSide === 'left';
   const dockRight = sideDocked && dockSide === 'right';
@@ -266,22 +306,36 @@ export default function UniversalFileViewer({
   const padV = 28;
   const availW = Math.max(240, stageSize.width - padH);
   const availH = Math.max(180, stageSize.height - padV);
+  const rotationDeg = ((customPrefs.rotation || 0) % 360 + 360) % 360;
+  const isQuarterTurn = rotationDeg === 90 || rotationDeg === 270;
 
   const imgAspect =
     imgNaturalSize && imgNaturalSize.w > 0 && imgNaturalSize.h > 0
       ? imgNaturalSize.w / imgNaturalSize.h
       : null;
-  const fitImgBaseW = imgAspect
-    ? availW / availH > imgAspect
-      ? availH * imgAspect
+  const effectiveImgAspect = imgAspect ? (isQuarterTurn ? 1 / imgAspect : imgAspect) : null;
+  const fitImgBaseW = effectiveImgAspect
+    ? availW / availH > effectiveImgAspect
+      ? availH * effectiveImgAspect
       : availW
     : null;
   const imgW = fitImgBaseW ? Math.max(140, Math.round(fitImgBaseW * (zoomPercent / 100))) : null;
-  const imgH = imgW && imgAspect ? Math.max(100, Math.round(imgW / imgAspect)) : null;
+  const imgH = imgW && effectiveImgAspect ? Math.max(100, Math.round(imgW / effectiveImgAspect)) : null;
 
-  const filterAndRotateStyle: React.CSSProperties = {
+  const imageVisualStyle: React.CSSProperties = {
     ...(visualTheme.filter ? { filter: visualTheme.filter } : {}),
-    ...(customPrefs.rotation !== 0 ? { transform: `rotate(${customPrefs.rotation}deg)` } : {}),
+    ...(imgW && imgH && isQuarterTurn
+      ? {
+          width: `${imgH}px`,
+          height: `${imgW}px`,
+          position: 'absolute',
+          left: '50%',
+          top: '50%',
+          transform: `translate(-50%, -50%) rotate(${rotationDeg}deg)`,
+        }
+      : rotationDeg !== 0
+      ? { transform: `rotate(${rotationDeg}deg)` }
+      : {}),
   };
 
   return (
@@ -371,14 +425,14 @@ export default function UniversalFileViewer({
         } ${visualTheme.bgClass}`}
       >
         {fileCategory === 'image' && imageSrc ? (
-          <div className="relative flex-1 w-full min-h-full flex items-center justify-center p-3 overflow-auto">
+          <div className="relative flex-1 w-full min-h-full flex p-3 overflow-auto">
             <div
               style={
                 imgW && imgH
                   ? { width: imgW, height: imgH }
                   : { maxWidth: '100%' }
               }
-              className="relative inline-flex items-center justify-center shrink-0"
+              className="relative m-auto inline-flex items-center justify-center shrink-0"
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
@@ -393,10 +447,12 @@ export default function UniversalFileViewer({
                   onImageLoad?.();
                 }}
                 onError={onImageError}
-                style={filterAndRotateStyle}
+                style={imageVisualStyle}
                 className={
                   imgW && imgH
-                    ? 'w-full h-full object-contain rounded-lg shadow-xl select-none'
+                    ? isQuarterTurn
+                      ? 'object-contain rounded-lg shadow-xl select-none'
+                      : 'w-full h-full object-contain rounded-lg shadow-xl select-none'
                     : 'max-w-full max-h-[calc(100vh-8rem)] w-auto h-auto object-contain rounded-lg shadow-xl select-none'
                 }
               />
@@ -405,10 +461,10 @@ export default function UniversalFileViewer({
                   <canvas
                     ref={annCanvasRef}
                     onPointerDown={(e) =>
-                      handleAnnotationPointerDown(1, e, () => repaintCurrentCanvas(), false)
+                      handleAnnotationPointerDown(1, e, () => repaintCurrentCanvas(), true)
                     }
                     onPointerMove={(e) =>
-                      handleAnnotationPointerMove(1, e, () => repaintCurrentCanvas(), false)
+                      handleAnnotationPointerMove(1, e, () => repaintCurrentCanvas(), true)
                     }
                     onPointerUp={(e) => finishActiveStroke(1, e, () => repaintCurrentCanvas())}
                     onPointerCancel={(e) => cancelActiveStroke(1, e, () => repaintCurrentCanvas())}
@@ -426,7 +482,7 @@ export default function UniversalFileViewer({
                   {textEditor && (
                     <FloatingTextNoteEditor
                       textEditor={textEditor}
-                      rotation={0}
+                      rotation={rotationDeg}
                       effectiveDarkMode={effectiveDarkMode}
                       onChangeValue={(val) =>
                         setTextEditor((prev) => (prev ? { ...prev, value: val } : null))
@@ -440,14 +496,16 @@ export default function UniversalFileViewer({
             </div>
           </div>
         ) : (
-          <div className="relative flex-1 w-full h-full flex flex-col overflow-hidden">
+          <div className="relative flex-1 w-full h-full flex flex-col overflow-auto">
             <div
               style={{
                 ...(visualTheme.filter ? { filter: visualTheme.filter } : {}),
                 ...(customPrefs.rotation !== 0 ? { transform: `rotate(${customPrefs.rotation}deg)` } : {}),
                 zoom: zoomPercent !== 100 ? zoomPercent / 100 : undefined,
               }}
-              className="flex-1 w-full h-full flex flex-col overflow-hidden"
+              className={`flex-1 w-full flex flex-col ${
+                zoomPercent !== 100 ? 'min-w-max min-h-full' : 'h-full overflow-hidden'
+              }`}
             >
               {children}
             </div>

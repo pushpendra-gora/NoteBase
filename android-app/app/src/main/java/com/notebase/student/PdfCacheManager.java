@@ -271,10 +271,7 @@ public class PdfCacheManager {
     }
 
     public boolean isCached(String docId) {
-        String safeId = sanitizeDocId(docId);
         synchronized (cacheLock) {
-            Integer existingEpoch = cacheEpochs.get(safeId);
-            cacheEpochs.put(safeId, (existingEpoch != null ? existingEpoch : 0) + 1);
             File file = getCachedFile(docId);
             return file.exists() && file.length() > 100 && hasPdfHeader(file);
         }

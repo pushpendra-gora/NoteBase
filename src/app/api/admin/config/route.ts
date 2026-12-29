@@ -221,11 +221,22 @@ export async function POST(req: NextRequest) {
         updatePayload.active_drive_id = newId;
       }
 
-      const { data: updatedRows, error } = await client
+      const prevSnapshotRow = await client
+        .from('admin_credentials')
+        .select('updated_at')
+        .eq('id', targetAdminRowId)
+        .limit(1)
+        .maybeSingle();
+      const prevUpdatedAt = (prevSnapshotRow.data as { updated_at?: string | null } | null)?.updated_at ?? null;
+
+      let updateQuery = client
         .from('admin_credentials')
         .update(updatePayload)
-        .eq('id', targetAdminRowId)
-        .select('id');
+        .eq('id', targetAdminRowId);
+      if (prevUpdatedAt) {
+        updateQuery = updateQuery.eq('updated_at', prevUpdatedAt);
+      }
+      const { data: updatedRows, error } = await updateQuery.select('id');
 
       if (error) {
         if (isMissingMultiDriveColumnError(error)) {
@@ -295,11 +306,22 @@ export async function POST(req: NextRequest) {
         updatePayload.gdrive_folder_id = null;
       }
 
-      const { data: updatedRows, error } = await client
+      const prevSnapshotRow = await client
+        .from('admin_credentials')
+        .select('updated_at')
+        .eq('id', targetAdminRowId)
+        .limit(1)
+        .maybeSingle();
+      const prevUpdatedAt = (prevSnapshotRow.data as { updated_at?: string | null } | null)?.updated_at ?? null;
+
+      let updateQuery = client
         .from('admin_credentials')
         .update(updatePayload)
-        .eq('id', targetAdminRowId)
-        .select('id');
+        .eq('id', targetAdminRowId);
+      if (prevUpdatedAt) {
+        updateQuery = updateQuery.eq('updated_at', prevUpdatedAt);
+      }
+      const { data: updatedRows, error } = await updateQuery.select('id');
 
       if (error) {
         if (isMissingMultiDriveColumnError(error)) {

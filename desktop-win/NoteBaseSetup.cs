@@ -192,24 +192,25 @@ namespace NoteBaseSetup
                     if (!cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)) return true;
                     uint wPid = 0;
                     GetWindowThreadProcessId(hWnd, out wPid);
-                    if (portalPids.Count > 0)
+                    if (portalPids.Count > 0 && wPid > 0 && portalPids.Contains(wPid))
                     {
-                        if (wPid > 0 && portalPids.Contains(wPid))
+                        PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        closedAny = true;
+                        return true;
+                    }
+                    if (portalPids.Count == 0 || includeCompanionWindows)
+                    {
+                        int len = GetWindowTextLength(hWnd);
+                        if (len <= 0) return true;
+                        var sb = new StringBuilder(len + 1);
+                        GetWindowText(hWnd, sb, sb.Capacity);
+                        string title = sb.ToString();
+                        if (!string.IsNullOrEmpty(SetupMeta.AppTitle)
+                            && title.IndexOf(SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                             closedAny = true;
                         }
-                        return true;
-                    }
-                    int len = GetWindowTextLength(hWnd);
-                    if (len <= 0) return true;
-                    var sb = new StringBuilder(len + 1);
-                    GetWindowText(hWnd, sb, sb.Capacity);
-                    string title = sb.ToString();
-                    if (string.Equals(title, SetupMeta.AppTitle, StringComparison.OrdinalIgnoreCase))
-                    {
-                        PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                        closedAny = true;
                     }
                     return true;
                 }, IntPtr.Zero);

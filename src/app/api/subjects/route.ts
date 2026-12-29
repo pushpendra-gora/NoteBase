@@ -10,6 +10,8 @@ import { getBranchFilterAliases, isBranchMatch } from '@/lib/coordinatorService'
 
 export const dynamic = 'force-dynamic';
 
+const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
+
 function sanitizeSnippetArray(raw: unknown, fallback: string[]): string[] {
   if (!Array.isArray(raw)) return fallback;
   const cleaned = raw
@@ -70,7 +72,7 @@ export async function GET(req: NextRequest) {
       : isStaff
       ? null
       : maxAllowedLimit;
-    const offset = offsetParam ? Math.max(0, parseInt(offsetParam, 10) || 0) : 0;
+    const offset = offsetParam ? Math.min(20000, Math.max(0, parseInt(offsetParam, 10) || 0)) : 0;
 
     const client = getSupabaseClient();
     if (!client) {
@@ -173,6 +175,12 @@ export async function POST(req: NextRequest) {
     if (!year || !branch || !semester || !title) {
       return NextResponse.json(
         { success: false, error: 'Year, Branch, Semester, and Subject Title are required.' },
+        { status: 400 }
+      );
+    }
+    if (!ALLOWED_YEARS.has(year)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid academic year. Must be 1st Year, 2nd Year, 3rd Year, or 4th Year.' },
         { status: 400 }
       );
     }

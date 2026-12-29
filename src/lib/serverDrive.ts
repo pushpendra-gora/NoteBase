@@ -46,8 +46,11 @@ export function extractGoogleDriveFileId(rawUrl?: string | null): string | null 
     const fileDMatch = parsed.pathname.match(/(?:\/file)?\/d\/([a-zA-Z0-9_-]{10,})/);
     if (fileDMatch?.[1]) return fileDMatch[1];
 
-    const idParam = parsed.searchParams.get('id');
-    if (idParam && /^[a-zA-Z0-9_-]{10,}$/.test(idParam)) return idParam;
+    for (const [key, val] of parsed.searchParams.entries()) {
+      if (key.toLowerCase() === 'id' && /^[a-zA-Z0-9_-]{10,}$/.test(val)) {
+        return val;
+      }
+    }
   } catch {
     return null;
   }
@@ -316,7 +319,8 @@ export async function resolveGoogleDriveWebhookCandidates(
 export async function deleteFileFromGoogleDriveServer(
   fileUrlOrPath?: string | null,
   client?: SupabaseClient | null,
-  customWebhookUrl?: string | null
+  customWebhookUrl?: string | null,
+  strictWebhookOnly = false
 ): Promise<{
   attempted: boolean;
   deleted: boolean;
@@ -328,7 +332,13 @@ export async function deleteFileFromGoogleDriveServer(
     return { attempted: false, deleted: false };
   }
 
-  const webhookUrls = await resolveGoogleDriveWebhookCandidates(client, customWebhookUrl);
+  let webhookUrls: string[];
+  if (strictWebhookOnly) {
+    const validCustom = normalizeValidWebhook(customWebhookUrl);
+    webhookUrls = validCustom ? [validCustom] : [];
+  } else {
+    webhookUrls = await resolveGoogleDriveWebhookCandidates(client, customWebhookUrl);
+  }
   if (webhookUrls.length === 0) {
     return {
       attempted: false,
