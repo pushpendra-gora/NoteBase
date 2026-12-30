@@ -969,7 +969,7 @@ export async function POST(req: NextRequest) {
               driveSize > headBytes.length
             ) {
               if (ext === 'html' || ext === 'htm') {
-                const chunkSize = 262144;
+                const chunkSize = 4 * 1024 * 1024;
                 for (let offset = headBytes.length; offset < driveSize && offset < MAX_HTML_UPLOAD_BYTES; offset += chunkSize) {
                   const chunk = await fetchDriveRange(offset, Math.min(driveSize - 1, offset + chunkSize - 1), chunkSize);
                   if (!chunk || chunk.some((b) => b === 0x00)) {
@@ -1291,6 +1291,17 @@ export async function DELETE(req: NextRequest) {
             client.from('lab_manuals').select('id').or(`file_url.ilike.%${escId}%,file_path.ilike.%${escId}%`).limit(1),
             client.from('lectures').select('id').ilike('link', `%${escId}%`).limit(1),
           ]);
+          const isMissingLabRollbackTable =
+            lmExist.error &&
+            (String(lmExist.error.code || '').toUpperCase() === '42P01' ||
+              String(lmExist.error.code || '').toUpperCase() === 'PGRST205' ||
+              String(lmExist.error.message || '').toLowerCase().includes('lab_manuals'));
+          if (nExist.error || pExist.error || (lmExist.error && !isMissingLabRollbackTable) || lExist.error) {
+            return NextResponse.json(
+              { success: false, error: 'Database verification failed during rollback check.' },
+              { status: 500 }
+            );
+          }
           const alreadyCommitted =
             (nExist.data?.length || 0) > 0 ||
             (pExist.data?.length || 0) > 0 ||

@@ -15,8 +15,21 @@ export interface StudentAnalyticsPayload {
 }
 
 interface QueuedAnalyticsEvent extends StudentAnalyticsPayload {
+  qid?: string;
   platform: 'web' | 'windows' | 'android';
   clientTimestamp: string;
+}
+
+function stripInternalQueueFields(ev: QueuedAnalyticsEvent): Record<string, unknown> {
+  return {
+    eventType: ev.eventType,
+    year: ev.year,
+    branch: ev.branch,
+    semester: ev.semester,
+    materialType: ev.materialType,
+    platform: ev.platform,
+    clientTimestamp: ev.clientTimestamp,
+  };
 }
 
 const PENDING_ANALYTICS_KEY = 'notebase_pending_analytics_v1';
@@ -74,21 +87,31 @@ function enqueuePendingEvent(ev: QueuedAnalyticsEvent): void {
 
 export async function flushPendingStudentAnalytics(): Promise<void> {
   if (typeof window === 'undefined' || isDeviceOffline() || flushInFlight) return;
-  const queued = readPendingQueue();
-  if (queued.length === 0) return;
+  if (readPendingQueue().length === 0) return;
 
   flushInFlight = true;
   try {
-    const batch = queued.slice(0, 25);
-    const res = await fetch('/api/analytics', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ events: batch }),
-      keepalive: true,
-    });
-    if (res.ok || res.status === 400) {
-      const remaining = queued.slice(batch.length);
+    for (let round = 0; round < 5; round++) {
+      const snapshot = readPendingQueue();
+      if (snapshot.length === 0) break;
+
+      const batch = snapshot.slice(0, 25);
+      const sentIds = new Set(batch.map((item) => item.qid).filter(Boolean));
+      const res = await fetch('/api/analytics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events: batch.map(stripInternalQueueFields) }),
+        keepalive: true,
+      });
+      if (!res.ok && res.status !== 400) break;
+
+      const latest = readPendingQueue();
+      const remaining =
+        sentIds.size > 0
+          ? latest.filter((item) => (item.qid ? !sentIds.has(item.qid) : !batch.includes(item)))
+          : latest.slice(batch.length);
       writePendingQueue(remaining);
+      if (remaining.length === 0 || latest.length <= batch.length) break;
     }
   } catch {
     // Keep queued for next online session
@@ -152,6 +175,7 @@ export function trackStudentAnalytics(payload: StudentAnalyticsPayload): void {
   }
 
   const eventRecord: QueuedAnalyticsEvent = {
+    qid: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
     eventType: payload.eventType,
     year: payload.year,
     branch: payload.branch,
@@ -169,7 +193,7 @@ export function trackStudentAnalytics(payload: StudentAnalyticsPayload): void {
   void fetch('/api/analytics', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(eventRecord),
+    body: JSON.stringify(stripInternalQueueFields(eventRecord)),
     keepalive: true,
   })
     .then((res) => {

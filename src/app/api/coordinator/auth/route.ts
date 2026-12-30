@@ -80,6 +80,14 @@ export async function PUT(req: NextRequest) {
   const authTimeSec = session.authTime ?? session.iat ?? nowSec;
   if (nowSec - authTimeSec >= COORDINATOR_MAX_SESSION_TTL_SECONDS) {
     revokeSessionToken(session.jti, session.exp);
+    const clearClient = getSupabaseClient();
+    if (clearClient) {
+      await clearClient
+        .from('coordinators')
+        .update({ active_session_id: null, session_expires_at: null })
+        .eq('id', session.id)
+        .eq('active_session_id', session.jti);
+    }
     const maxExpiredRes = NextResponse.json(
       { authenticated: false, expired: true },
       { status: 401, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
@@ -527,6 +535,7 @@ export async function PATCH(req: NextRequest) {
         branch: session.branch,
         year: session.year,
         jti: rotatedSessionId,
+        authTime: session.authTime ?? session.iat,
       },
       COORDINATOR_IDLE_TIMEOUT_SECONDS
     );

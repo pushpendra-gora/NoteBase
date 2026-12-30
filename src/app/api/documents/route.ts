@@ -17,6 +17,7 @@ import { adjustMaterialCounts } from '@/lib/serverCounters';
 import { normalizeSafeExternalUrl } from '@/lib/urlSafety';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 const TRUSTED_DOCUMENT_HOSTS = new Set([
   'drive.google.com',

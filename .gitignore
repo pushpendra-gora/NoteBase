@@ -43,3 +43,6 @@ yarn-debug.log*
 yarn-error.log*
 .DS_Store
 Thumbs.db
+
+# Offline explainer documentation (keep local only)
+/information.md

@@ -4047,10 +4047,6 @@ export default function AdminPage() {
                       label: 'Coordinator Portal',
                       url: 'https://notebase-sigma.vercel.app/coordinator',
                     },
-                    {
-                      label: 'NoteBase Web Portal',
-                      url: 'https://gecnotebase.pages.dev/',
-                    },
                   ].map((portal) => (
                     <a
                       key={portal.url}

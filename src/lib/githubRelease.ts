@@ -17,9 +17,9 @@ export interface GitHubReleaseApkInfo {
 
 const GITHUB_OWNER = (process.env.GITHUB_REPO_OWNER || 'pushpendra-gora').trim();
 const GITHUB_REPO = (process.env.GITHUB_REPO_NAME || 'NoteBase').trim();
-const FALLBACK_STUDENT_SIZE_BYTES = 1621610;
-const FALLBACK_COORDINATOR_SIZE_BYTES = 1621478;
-const FALLBACK_RELEASE_DATE_ISO = '2026-12-07T15:41:00Z';
+const FALLBACK_STUDENT_SIZE_BYTES = 1636866;
+const FALLBACK_COORDINATOR_SIZE_BYTES = 1636862;
+const FALLBACK_RELEASE_DATE_ISO = '2026-12-30T10:00:00Z';
 
 interface GitHubAsset {
   name?: string;
