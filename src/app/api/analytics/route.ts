@@ -1,6 +1,5 @@
-import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { fetchAllRowsPaginated, getSupabaseClient } from '@/lib/supabase';
+import { getSupabaseClient } from '@/lib/supabase';
 import {
   consumePersistentRateLimitSlot,
   getClientIp,
@@ -13,18 +12,6 @@ export const dynamic = 'force-dynamic';
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 const ALLOWED_MATERIAL_TYPES = new Set(['Notes', 'PYQ', 'Lectures', 'Lab Manual']);
 const ALLOWED_PLATFORMS = new Set(['web', 'windows', 'android']);
-
-interface StudentAnalyticsRow {
-  id: string;
-  event_type: string;
-  year: string;
-  branch: string;
-  semester: string;
-  material_type: string;
-  filter_key: string;
-  platform: string;
-  created_at: string;
-}
 
 interface AggregatedAnalyticsEventPayload {
   bucketStart: string;
@@ -61,19 +48,6 @@ interface RpcSummaryPayload {
   byPlatformLoads?: Array<{ name: string; count: number; sharePercent: number }>;
   byPlatformSearches?: Array<{ name: string; count: number; sharePercent: number }>;
   timeline?: Array<{ key: string; portalLoads: number; filterSearches: number }>;
-}
-
-function isMissingAnalyticsTableError(error: unknown): boolean {
-  const errObj = error as { message?: unknown; code?: unknown } | null;
-  const msg = String(errObj?.message || '').toLowerCase();
-  const code = String(errObj?.code || '').toUpperCase();
-  return (
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    (msg.includes('student_analytics') &&
-      !msg.includes('student_analytics_counts') &&
-      (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('could not find')))
-  );
 }
 
 function isMissingFastCounterSetupError(error: unknown): boolean {
@@ -391,7 +365,7 @@ export async function POST(req: NextRequest) {
     const nowMs = Date.now();
     const minValidTs = nowMs - 30 * 24 * 60 * 60 * 1000;
     const maxValidTs = nowMs + 5 * 60 * 1000;
-    const records: StudentAnalyticsRow[] = [];
+    let totalEvents = 0;
     const bucketMap = new Map<string, AggregatedAnalyticsEventPayload>();
 
     for (const item of rawEvents) {
@@ -449,21 +423,10 @@ export async function POST(req: NextRequest) {
           lastEventAt: createdAtIso,
         });
       }
-
-      records.push({
-        id: `sa-${nowMs}-${crypto.randomBytes(6).toString('hex')}`,
-        event_type: rawEventType,
-        year,
-        branch,
-        semester,
-        material_type: materialType,
-        filter_key: filterKey,
-        platform,
-        created_at: createdAtIso,
-      });
+      totalEvents += 1;
     }
 
-    if (records.length === 0) {
+    if (totalEvents === 0) {
       return NextResponse.json({ success: false, error: 'No valid analytics events provided.' }, { status: 400 });
     }
 
@@ -472,29 +435,18 @@ export async function POST(req: NextRequest) {
       p_events: aggregatedEvents,
     });
 
-    if (!rpcError) {
-      return NextResponse.json(
-        { success: true, recorded: records.length, bucketsUpdated: aggregatedEvents.length, mode: 'counts' },
-        { status: 201 }
-      );
-    }
-
-    if (!isMissingFastCounterSetupError(rpcError)) {
+    if (rpcError) {
+      if (isMissingFastCounterSetupError(rpcError)) {
+        return NextResponse.json({ success: false, tableMissing: true }, { status: 200 });
+      }
       console.warn('Analytics count RPC warning:', rpcError.message);
       return NextResponse.json({ success: false }, { status: 200 });
     }
 
-    // Legacy fallback if fast counter table/RPC has not been created in Supabase yet
-    const { error } = await client.from('student_analytics').insert(records);
-    if (error) {
-      if (isMissingAnalyticsTableError(error)) {
-        return NextResponse.json({ success: false, tableMissing: true }, { status: 200 });
-      }
-      console.warn('Analytics insert warning:', error.message);
-      return NextResponse.json({ success: false }, { status: 200 });
-    }
-
-    return NextResponse.json({ success: true, recorded: records.length, mode: 'raw_fallback' }, { status: 201 });
+    return NextResponse.json(
+      { success: true, recorded: totalEvents, bucketsUpdated: aggregatedEvents.length, mode: 'counts' },
+      { status: 201 }
+    );
   } catch (err) {
     console.error('Analytics POST error:', err);
     return NextResponse.json({ success: false }, { status: 200 });
@@ -552,7 +504,6 @@ export async function GET(req: NextRequest) {
         {
           success: true,
           usingFastCounters: true,
-          counterSetupMissing: false,
           range: resolved.range,
           startDate: resolved.startYmd,
           endDate: resolved.endYmd,
@@ -578,7 +529,17 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    if (rpcSummaryErr && !isMissingFastCounterSetupError(rpcSummaryErr)) {
+    if (rpcSummaryErr) {
+      if (isMissingFastCounterSetupError(rpcSummaryErr)) {
+        return NextResponse.json(
+          {
+            success: false,
+            tableMissing: true,
+            error: 'Table "student_analytics_counts" or its analytics RPC functions do not exist in Supabase yet.',
+          },
+          { status: 503 }
+        );
+      }
       console.error('Analytics summary RPC error:', rpcSummaryErr);
       return NextResponse.json(
         { success: false, error: 'Failed to load student portal analytics.' },
@@ -586,218 +547,9 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 2. Fallback path: raw `student_analytics` scan when fast counter table/RPC isn't enabled yet
-    const buildRangeCountQuery = (eventType: 'portal_load' | 'filter_search') => {
-      let q = client
-        .from('student_analytics')
-        .select('id', { count: 'exact', head: true })
-        .eq('event_type', eventType);
-      if (resolved.startIso) q = q.gte('created_at', resolved.startIso);
-      if (resolved.endIso) q = q.lte('created_at', resolved.endIso);
-      return q;
-    };
-
-    const [allLoadsRes, allSearchesRes, rangeLoadsRes, rangeSearchesRes, rowsRes] = await Promise.all([
-      client
-        .from('student_analytics')
-        .select('id', { count: 'exact', head: true })
-        .eq('event_type', 'portal_load'),
-      client
-        .from('student_analytics')
-        .select('id', { count: 'exact', head: true })
-        .eq('event_type', 'filter_search'),
-      buildRangeCountQuery('portal_load'),
-      buildRangeCountQuery('filter_search'),
-      fetchAllRowsPaginated<StudentAnalyticsRow>(
-        () => {
-          let q = client
-            .from('student_analytics')
-            .select('id, event_type, year, branch, semester, material_type, filter_key, platform, created_at');
-          if (resolved.startIso) q = q.gte('created_at', resolved.startIso);
-          if (resolved.endIso) q = q.lte('created_at', resolved.endIso);
-          return q.order('created_at', { ascending: false }).order('id', { ascending: false });
-        },
-        1000,
-        100000
-      ),
-    ]);
-
-    const firstError =
-      allLoadsRes.error ||
-      allSearchesRes.error ||
-      rangeLoadsRes.error ||
-      rangeSearchesRes.error ||
-      rowsRes.error;
-    if (firstError) {
-      if (isMissingAnalyticsTableError(firstError)) {
-        return NextResponse.json(
-          {
-            success: false,
-            tableMissing: true,
-            error: 'Table "student_analytics" does not exist in Supabase yet.',
-          },
-          { status: 503 }
-        );
-      }
-      console.error('Analytics GET query error:', firstError);
-      return NextResponse.json(
-        { success: false, error: 'Failed to load student portal analytics.' },
-        { status: 500 }
-      );
-    }
-
-    const rows = rowsRes.data || [];
-    let portalLoads = 0;
-    let filterSearches = 0;
-
-    const filterMap = new Map<
-      string,
-      {
-        filterKey: string;
-        year: string;
-        branch: string;
-        semester: string;
-        count: number;
-        lastSearchedAt: string;
-        materialTypes: Record<string, number>;
-      }
-    >();
-    const byYearMap = new Map<string, number>();
-    const byBranchMap = new Map<string, number>();
-    const bySemesterMap = new Map<string, number>();
-    const byMaterialTypeMap = new Map<string, number>();
-    const loadPlatformMap = new Map<string, number>();
-    const searchPlatformMap = new Map<string, number>();
-    const timelineMap = seedTimelineMap(resolved);
-
-    for (const row of rows) {
-      const createdMs = Date.parse(row.created_at);
-      const platform = row.platform || 'web';
-
-      let bucketKey = '';
-      if (Number.isFinite(createdMs)) {
-        const localDate = new Date(createdMs - resolved.tzOffsetMin * 60_000);
-        if (resolved.hourlyGranularity) {
-          bucketKey = String(localDate.getUTCHours()).padStart(2, '0');
-        } else if (resolved.range === 'year') {
-          bucketKey = `${localDate.getUTCFullYear()}-${String(localDate.getUTCMonth() + 1).padStart(2, '0')}`;
-        } else {
-          bucketKey = `${localDate.getUTCFullYear()}-${String(localDate.getUTCMonth() + 1).padStart(2, '0')}-${String(localDate.getUTCDate()).padStart(2, '0')}`;
-        }
-      }
-
-      if (bucketKey && !timelineMap.has(bucketKey)) {
-        timelineMap.set(bucketKey, { portalLoads: 0, filterSearches: 0 });
-      }
-      const bucket = bucketKey ? timelineMap.get(bucketKey)! : null;
-
-      if (row.event_type === 'portal_load') {
-        portalLoads += 1;
-        loadPlatformMap.set(platform, (loadPlatformMap.get(platform) || 0) + 1);
-        if (bucket) bucket.portalLoads += 1;
-      } else if (row.event_type === 'filter_search') {
-        filterSearches += 1;
-        searchPlatformMap.set(platform, (searchPlatformMap.get(platform) || 0) + 1);
-        if (bucket) bucket.filterSearches += 1;
-
-        const y = row.year || '';
-        const b = row.branch || '';
-        const s = row.semester || '';
-        const fk = row.filter_key || (y && b && s ? `${y} · ${b} · ${s}` : '');
-        if (fk) {
-          let entry = filterMap.get(fk);
-          if (!entry) {
-            entry = {
-              filterKey: fk,
-              year: y,
-              branch: b,
-              semester: s,
-              count: 0,
-              lastSearchedAt: row.created_at,
-              materialTypes: {},
-            };
-            filterMap.set(fk, entry);
-          }
-          entry.count += 1;
-          if (row.created_at > entry.lastSearchedAt) {
-            entry.lastSearchedAt = row.created_at;
-          }
-          if (row.material_type) {
-            entry.materialTypes[row.material_type] = (entry.materialTypes[row.material_type] || 0) + 1;
-          }
-        }
-        if (y) byYearMap.set(y, (byYearMap.get(y) || 0) + 1);
-        if (b) byBranchMap.set(b, (byBranchMap.get(b) || 0) + 1);
-        if (s) bySemesterMap.set(s, (bySemesterMap.get(s) || 0) + 1);
-        if (row.material_type) {
-          byMaterialTypeMap.set(row.material_type, (byMaterialTypeMap.get(row.material_type) || 0) + 1);
-        }
-      }
-    }
-
-    const filterStats = Array.from(filterMap.values())
-      .sort((a, b) => b.count - a.count || b.lastSearchedAt.localeCompare(a.lastSearchedAt))
-      .map((item) => ({
-        ...item,
-        sharePercent: filterSearches > 0 ? Math.round((item.count / filterSearches) * 1000) / 10 : 0,
-      }));
-
-    const toSortedArray = (map: Map<string, number>) =>
-      Array.from(map.entries())
-        .map(([name, count]) => ({
-          name,
-          count,
-          sharePercent: filterSearches > 0 ? Math.round((count / filterSearches) * 1000) / 10 : 0,
-        }))
-        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-
-    const timeline = formatTimelineArray(resolved.hourlyGranularity, timelineMap);
-
-    const buildPlatformBreakdown = (map: Map<string, number>, total: number) =>
-      Array.from(map.entries())
-        .map(([name, count]) => ({
-          name,
-          count,
-          sharePercent: total > 0 ? Math.round((count / total) * 1000) / 10 : 0,
-        }))
-        .sort((a, b) => b.count - a.count);
-
-    const byPlatformLoads = buildPlatformBreakdown(loadPlatformMap, portalLoads);
-    const byPlatformSearches = buildPlatformBreakdown(searchPlatformMap, filterSearches);
-    const byPlatform = byPlatformLoads;
-
-    const exactRangePortalLoads =
-      typeof rangeLoadsRes.count === 'number' ? rangeLoadsRes.count : portalLoads;
-    const exactRangeFilterSearches =
-      typeof rangeSearchesRes.count === 'number' ? rangeSearchesRes.count : filterSearches;
-
     return NextResponse.json(
-      {
-        success: true,
-        usingFastCounters: false,
-        counterSetupMissing: true,
-        range: resolved.range,
-        startDate: resolved.startYmd,
-        endDate: resolved.endYmd,
-        hourlyGranularity: resolved.hourlyGranularity,
-        portalLoads: exactRangePortalLoads,
-        filterSearches: exactRangeFilterSearches,
-        uniqueFiltersCount: filterStats.length,
-        allTimePortalLoads: typeof allLoadsRes.count === 'number' ? allLoadsRes.count : exactRangePortalLoads,
-        allTimeFilterSearches: typeof allSearchesRes.count === 'number' ? allSearchesRes.count : exactRangeFilterSearches,
-        truncated: rows.length >= 100000,
-        mostSearchedFilter: filterStats[0] || null,
-        filterStats,
-        byYear: toSortedArray(byYearMap),
-        byBranch: toSortedArray(byBranchMap),
-        bySemester: toSortedArray(bySemesterMap),
-        byMaterialType: toSortedArray(byMaterialTypeMap),
-        byPlatform,
-        byPlatformLoads,
-        byPlatformSearches,
-        timeline,
-      },
-      { headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+      { success: false, error: 'Empty analytics summary returned.' },
+      { status: 500 }
     );
   } catch (err) {
     console.error('Analytics GET error:', err);
@@ -865,44 +617,20 @@ export async function DELETE(req: NextRequest) {
       .lte('bucket_start', endIso)
       .select('event_count');
 
-    if (!countsDelError) {
-      const deletedCount = Array.isArray(countRows)
-        ? countRows.reduce((sum, r) => sum + (Number((r as { event_count?: unknown }).event_count) || 0), 0)
-        : 0;
-      // Best-effort cleanup of matching legacy raw rows if present
-      await client
-        .from('student_analytics')
-        .delete()
-        .gte('created_at', startIso)
-        .lte('created_at', endIso);
-      return NextResponse.json({ success: true, deletedCount });
-    }
-
-    if (!isMissingFastCounterSetupError(countsDelError)) {
-      return NextResponse.json({ success: false, error: 'Failed to delete analytics range.' }, { status: 500 });
-    }
-
-    const { data, error } = await client
-      .from('student_analytics')
-      .delete()
-      .gte('created_at', startIso)
-      .lte('created_at', endIso)
-      .select('id');
-
-    if (error) {
-      if (isMissingAnalyticsTableError(error)) {
+    if (countsDelError) {
+      if (isMissingFastCounterSetupError(countsDelError)) {
         return NextResponse.json(
-          { success: false, tableMissing: true, error: 'Table "student_analytics" does not exist yet.' },
+          { success: false, tableMissing: true, error: 'Table "student_analytics_counts" does not exist yet.' },
           { status: 503 }
         );
       }
       return NextResponse.json({ success: false, error: 'Failed to delete analytics range.' }, { status: 500 });
     }
 
-    return NextResponse.json({
-      success: true,
-      deletedCount: Array.isArray(data) ? data.length : 0,
-    });
+    const deletedCount = Array.isArray(countRows)
+      ? countRows.reduce((sum, r) => sum + (Number((r as { event_count?: unknown }).event_count) || 0), 0)
+      : 0;
+    return NextResponse.json({ success: true, deletedCount });
   } catch (err) {
     console.error('Analytics DELETE error:', err);
     return NextResponse.json({ success: false, error: 'Error deleting analytics data.' }, { status: 500 });

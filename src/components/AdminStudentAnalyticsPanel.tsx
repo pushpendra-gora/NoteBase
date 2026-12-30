@@ -46,7 +46,6 @@ interface AnalyticsApiResponse {
   success: boolean;
   tableMissing?: boolean;
   usingFastCounters?: boolean;
-  counterSetupMissing?: boolean;
   error?: string;
   range?: string;
   startDate?: string;
@@ -69,24 +68,7 @@ interface AnalyticsApiResponse {
   timeline?: TimelineBucket[];
 }
 
-const STUDENT_ANALYTICS_SQL = `create table if not exists public.student_analytics (
-  id text primary key,
-  event_type text not null,
-  year text not null default '',
-  branch text not null default '',
-  semester text not null default '',
-  material_type text not null default '',
-  filter_key text not null default '',
-  platform text not null default 'web',
-  created_at timestamp with time zone default timezone('utc'::text, now()) not null
-);
-
-alter table public.student_analytics enable row level security;
-drop policy if exists "Allow all for student_analytics" on public.student_analytics;
-drop policy if exists "Deny anon for student_analytics" on public.student_analytics;
-create policy "Deny anon for student_analytics" on public.student_analytics for all to anon, authenticated using (false) with check (false);
-
-create table if not exists public.student_analytics_counts (
+const STUDENT_ANALYTICS_SQL = `create table if not exists public.student_analytics_counts (
   bucket_start timestamp with time zone not null,
   event_type text not null,
   platform text not null default 'web',
@@ -107,37 +89,6 @@ create index if not exists idx_student_analytics_counts_filter on public.student
 alter table public.student_analytics_counts enable row level security;
 drop policy if exists "Deny anon for student_analytics_counts" on public.student_analytics_counts;
 create policy "Deny anon for student_analytics_counts" on public.student_analytics_counts for all to anon, authenticated using (false) with check (false);
-
-do $$
-begin
-  if exists (
-    select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = 'student_analytics'
-  ) and not exists (
-    select 1 from public.student_analytics_counts limit 1
-  ) then
-    insert into public.student_analytics_counts (
-      bucket_start, event_type, platform, year, branch, semester, material_type, filter_key, event_count, last_event_at
-    )
-    select
-      date_trunc('hour', created_at) + (case when extract(minute from created_at) >= 30 then interval '30 minutes' else interval '0 minutes' end),
-      event_type,
-      coalesce(nullif(platform, ''), 'web'),
-      coalesce(year, ''),
-      coalesce(branch, ''),
-      coalesce(semester, ''),
-      coalesce(material_type, ''),
-      max(coalesce(nullif(filter_key, ''), case when event_type = 'filter_search' and coalesce(year, '') <> '' and coalesce(branch, '') <> '' and coalesce(semester, '') <> '' then year || ' · ' || branch || ' · ' || semester else '' end)),
-      count(*)::bigint,
-      max(created_at)
-    from public.student_analytics
-    where event_type in ('portal_load', 'filter_search')
-    group by 1, 2, 3, 4, 5, 6, 7
-    on conflict (bucket_start, event_type, platform, year, branch, semester, material_type) do update
-      set event_count = public.student_analytics_counts.event_count + excluded.event_count,
-          last_event_at = greatest(public.student_analytics_counts.last_event_at, excluded.last_event_at);
-  end if;
-end $$;
 
 create or replace function public.record_student_analytics_events(p_events jsonb)
 returns integer
@@ -631,34 +582,14 @@ export default function AdminStudentAnalyticsPanel({
           </div>
         )}
 
-        {!tableMissing && data?.counterSetupMissing && (
-          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-2 text-xs text-amber-900">
-            <div className="font-bold flex items-center space-x-2">
-              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>Enable Fast Count Storage in Supabase</span>
-            </div>
-            <p className="text-amber-800">
-              Analytics is currently falling back to raw event rows. Run the upgraded SQL once in Supabase <strong>SQL Editor</strong> so portal loads and filter searches store pre-aggregated counts directly (preserving all existing counts) for instant loading.
-            </p>
-            <button
-              type="button"
-              onClick={() => onCopySql(STUDENT_ANALYTICS_SQL)}
-              className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              <span>Copy Fast Count SQL</span>
-            </button>
-          </div>
-        )}
-
         {tableMissing && (
           <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-2.5 text-xs text-red-800">
             <div className="font-bold flex items-center space-x-2">
               <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-              <span>Supabase Table &quot;student_analytics&quot; Missing</span>
+              <span>Supabase Table &quot;student_analytics_counts&quot; or RPC Missing</span>
             </div>
             <p>
-              Run the SQL below inside your Supabase Dashboard &rarr; <strong>SQL Editor</strong> to start recording and viewing Student Portal analytics in the database:
+              Run the SQL below inside your Supabase Dashboard &rarr; <strong>SQL Editor</strong> to create the fast count table &amp; functions for Student Portal analytics:
             </p>
             <button
               type="button"

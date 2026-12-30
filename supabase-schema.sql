@@ -295,29 +295,7 @@ create table if not exists public.auth_rate_limits (
 );
 
 
--- 5F. Student Portal Analytics Table (Legacy raw fallback + backfill source)
-create table if not exists public.student_analytics (
-  id text primary key,
-  event_type text not null,
-  year text not null default '',
-  branch text not null default '',
-  semester text not null default '',
-  material_type text not null default '',
-  filter_key text not null default '',
-  platform text not null default 'web',
-  created_at timestamp with time zone default timezone('utc'::text, now()) not null
-);
-
-alter table public.student_analytics add column if not exists material_type text not null default '';
-alter table public.student_analytics add column if not exists filter_key text not null default '';
-alter table public.student_analytics add column if not exists platform text not null default 'web';
-
-create index if not exists idx_student_analytics_created_at on public.student_analytics(created_at desc);
-create index if not exists idx_student_analytics_type_time on public.student_analytics(event_type, created_at desc);
-create index if not exists idx_student_analytics_filter on public.student_analytics(filter_key, created_at desc);
-
-
--- 5G. Student Portal Analytics Fast Counts Table (30-min bucketed counts + filter text labels + last_event_at)
+-- 5F. Student Portal Analytics Fast Counts Table (30-min bucketed counts + filter text labels + last_event_at)
 -- Stores pre-aggregated event counts so dashboard loads read tiny summary buckets instead of scanning raw events,
 -- while still storing exact filter labels (year, branch, semester, material_type, filter_key, platform) and last_event_at.
 create table if not exists public.student_analytics_counts (
@@ -337,56 +315,6 @@ create table if not exists public.student_analytics_counts (
 create index if not exists idx_student_analytics_counts_bucket on public.student_analytics_counts(bucket_start desc);
 create index if not exists idx_student_analytics_counts_type_bucket on public.student_analytics_counts(event_type, bucket_start desc);
 create index if not exists idx_student_analytics_counts_filter on public.student_analytics_counts(filter_key, bucket_start desc);
-
--- One-time idempotent backfill from existing raw student_analytics rows (only when student_analytics_counts is empty)
-do $$
-begin
-  if exists (
-    select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = 'student_analytics'
-  ) and not exists (
-    select 1 from public.student_analytics_counts limit 1
-  ) then
-    insert into public.student_analytics_counts (
-      bucket_start,
-      event_type,
-      platform,
-      year,
-      branch,
-      semester,
-      material_type,
-      filter_key,
-      event_count,
-      last_event_at
-    )
-    select
-      date_trunc('hour', created_at) + (case when extract(minute from created_at) >= 30 then interval '30 minutes' else interval '0 minutes' end) as bucket_start,
-      event_type,
-      coalesce(nullif(platform, ''), 'web') as platform,
-      coalesce(year, '') as year,
-      coalesce(branch, '') as branch,
-      coalesce(semester, '') as semester,
-      coalesce(material_type, '') as material_type,
-      max(
-        coalesce(
-          nullif(filter_key, ''),
-          case
-            when event_type = 'filter_search' and coalesce(year, '') <> '' and coalesce(branch, '') <> '' and coalesce(semester, '') <> ''
-            then year || ' · ' || branch || ' · ' || semester
-            else ''
-          end
-        )
-      ) as filter_key,
-      count(*)::bigint as event_count,
-      max(created_at) as last_event_at
-    from public.student_analytics
-    where event_type in ('portal_load', 'filter_search')
-    group by 1, 2, 3, 4, 5, 6, 7
-    on conflict (bucket_start, event_type, platform, year, branch, semester, material_type) do update
-      set event_count = public.student_analytics_counts.event_count + excluded.event_count,
-          last_event_at = greatest(public.student_analytics_counts.last_event_at, excluded.last_event_at);
-  end if;
-end $$;
 
 -- Atomic count increment RPC for POST /api/analytics (race-free under concurrent traffic)
 create or replace function public.record_student_analytics_events(p_events jsonb)
@@ -745,7 +673,6 @@ alter table public.student_issues enable row level security;
 alter table public.coordinator_login_logs enable row level security;
 alter table public.coordinator_messages enable row level security;
 alter table public.auth_rate_limits enable row level security;
-alter table public.student_analytics enable row level security;
 alter table public.student_analytics_counts enable row level security;
 
 -- Drop any legacy permissive policies
@@ -840,10 +767,6 @@ drop policy if exists "Allow update for auth_rate_limits" on public.auth_rate_li
 drop policy if exists "Allow delete for auth_rate_limits" on public.auth_rate_limits;
 drop policy if exists "Deny anon for auth_rate_limits" on public.auth_rate_limits;
 
-drop policy if exists "Allow all for student_analytics" on public.student_analytics;
-drop policy if exists "Allow select for student_analytics" on public.student_analytics;
-drop policy if exists "Allow insert for student_analytics" on public.student_analytics;
-drop policy if exists "Deny anon for student_analytics" on public.student_analytics;
 drop policy if exists "Deny anon for student_analytics_counts" on public.student_analytics_counts;
 
 -- 6A. Strictly deny all access to staff, credential, audit, issue, and rate-limit tables for anon/authenticated
@@ -854,7 +777,6 @@ create policy "Deny anon for student_issues" on public.student_issues for all to
 create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for auth_rate_limits" on public.auth_rate_limits for all to anon, authenticated using (false) with check (false);
-create policy "Deny anon for student_analytics" on public.student_analytics for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for student_analytics_counts" on public.student_analytics_counts for all to anon, authenticated using (false) with check (false);
 
 -- 6B. Public read-only SELECT on student curriculum tables (all writes strictly via service_role on server)
