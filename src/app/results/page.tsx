@@ -2362,10 +2362,13 @@ function ResultsContent() {
                         </span>
                       </div>
 
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-0 flex-1 space-y-0.5">
                         <h4 className="text-sm sm:text-base font-bold text-slate-900 group-hover:text-purple-600 transition-colors truncate" title={lec.title}>
                           {lec.title}
                         </h4>
+                        <p className="text-[11px] sm:text-xs text-slate-500 font-medium truncate">
+                          <strong className="text-slate-700 font-semibold">{lec.faculty || 'Department Faculty'}</strong>
+                        </p>
                       </div>
                     </div>
 

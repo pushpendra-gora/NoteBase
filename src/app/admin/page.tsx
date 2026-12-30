@@ -475,7 +475,7 @@ export default function AdminPage() {
               semester: l.semester,
               subject: l.subject,
               type: 'Lectures' as const,
-              uploadedBy: l.faculty || 'Coordinator',
+              uploadedBy: l.faculty || 'Department Faculty',
               link: l.link,
             }))
           : null;
@@ -1067,7 +1067,7 @@ export default function AdminPage() {
   const [uploadType, setUploadType] = useState<'Notes' | 'PYQ' | 'Lab Manual' | 'Lectures' | ''>('');
   const [uploadDisplayTitle, setUploadDisplayTitle] = useState<string>('');
   const [uploadLectureLink, setUploadLectureLink] = useState<string>('');
-  const [uploadOwnerName, setUploadOwnerName] = useState<string>('');
+  const [uploadOwnerName, setUploadOwnerName] = useState<string>('Department Faculty');
   const [selectedUploadFile, setSelectedUploadFile] = useState<File | null>(null);
   const [isUploadingMaterial, setIsUploadingMaterial] = useState<boolean>(false);
   const isUploadingMaterialRef = useRef(false);
@@ -1772,7 +1772,7 @@ export default function AdminPage() {
               semester: l.semester,
               subject: l.subject,
               type: 'Lectures' as const,
-              uploadedBy: l.faculty || 'Coordinator',
+              uploadedBy: l.faculty || 'Department Faculty',
               link: l.link,
             }));
           const nextSlice = allMatched.slice(offset, offset + 5);
@@ -1868,7 +1868,7 @@ export default function AdminPage() {
                   semester: l.semester,
                   subject: l.subject,
                   type: 'Lectures' as const,
-                  uploadedBy: l.faculty || 'Coordinator',
+                  uploadedBy: l.faculty || 'Department Faculty',
                   link: l.link,
                 }));
               allMatchedLecturesRef.current = filteredLectures;
@@ -2328,9 +2328,10 @@ export default function AdminPage() {
       uploadSubject &&
       uploadSubjects.includes(uploadSubject) &&
       uploadDisplayTitle.trim() &&
+      uploadOwnerName.trim() &&
       (uploadType === 'Lectures'
         ? uploadLectureLink.trim()
-        : selectedUploadFile && uploadOwnerName.trim())
+        : selectedUploadFile)
   );
 
   // Sync subjects from Supabase whenever Upload Material Year/Branch/Semester are selected
@@ -2437,11 +2438,13 @@ export default function AdminPage() {
       setIsUploadingMaterial(true);
       try {
         const docId = `lec-admin-${Date.now()}`;
+        const finalFaculty = uploadOwnerName.trim() || 'Department Faculty';
         const newLec = {
           id: docId,
           title: cleanTitle,
           subject: finalSubject,
           semester: uploadSemester,
+          faculty: finalFaculty,
           link: safeLectureUrl,
           date: new Date().toISOString().split('T')[0]
         };
@@ -2474,7 +2477,7 @@ export default function AdminPage() {
           semester: uploadSemester,
           subject: finalSubject,
           type: 'Lectures',
-          uploadedBy: 'Admin',
+          uploadedBy: finalFaculty,
           link: safeLectureUrl
         };
 
@@ -2487,6 +2490,7 @@ export default function AdminPage() {
         setUploadDisplayTitle('');
         setUploadSubject('');
         setUploadLectureLink('');
+        setUploadOwnerName('Department Faculty');
       } catch (err) {
         console.error(err);
         showToast('Error publishing lecture. Please try again.', 'error');
@@ -2681,7 +2685,7 @@ export default function AdminPage() {
       // Reset form
       setUploadDisplayTitle('');
       setUploadSubject('');
-      setUploadOwnerName('');
+      setUploadOwnerName('Department Faculty');
       setSelectedUploadFile(null);
       if (uploadFileInputRef.current) {
         uploadFileInputRef.current.value = '';
@@ -3325,7 +3329,7 @@ export default function AdminPage() {
       setUploadSubject('');
       setUploadDisplayTitle('');
       setUploadLectureLink('');
-      setUploadOwnerName('');
+      setUploadOwnerName('Department Faculty');
       setSelectedUploadFile(null);
       if (uploadFileInputRef.current) {
         uploadFileInputRef.current.value = '';
@@ -5364,10 +5368,11 @@ export default function AdminPage() {
                         }
                         if (nextType === 'Lectures' && uploadType !== 'Lectures') {
                           setSelectedUploadFile(null);
-                          setUploadOwnerName('');
+                          if (!uploadOwnerName.trim()) setUploadOwnerName('Department Faculty');
                           if (uploadFileInputRef.current) uploadFileInputRef.current.value = '';
                         } else if (nextType !== 'Lectures' && uploadType === 'Lectures') {
                           setUploadLectureLink('');
+                          if (!uploadOwnerName.trim()) setUploadOwnerName('Department Faculty');
                         }
                         setUploadType(nextType);
                       }}
@@ -5519,27 +5524,25 @@ export default function AdminPage() {
                 />
               </div>
 
-              {/* Row 6: Owner Name (Only for Notes & PYQs; hidden when Lectures is selected) */}
-              {uploadType !== 'Lectures' && (
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-bold text-slate-700">
-                      Name <span className="text-red-500">*</span>
-                    </label>
-                    <span className="text-[11px] text-slate-400">
-                      Faculty / Student Name
-                    </span>
-                  </div>
-                  <input
-                    type="text"
-                    required
-                    value={uploadOwnerName}
-                    onChange={(e) => setUploadOwnerName(e.target.value)}
-                    placeholder="e.g. Department Faculty"
-                    className="w-full h-11 px-3.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                  />
+              {/* Row 6: Owner / Faculty Name (Shown for all types including Lectures; defaults to Department Faculty) */}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-bold text-slate-700">
+                    Name <span className="text-red-500">*</span>
+                  </label>
+                  <span className="text-[11px] text-slate-400">
+                    Faculty / Student Name
+                  </span>
                 </div>
-              )}
+                <input
+                  type="text"
+                  required
+                  value={uploadOwnerName}
+                  onChange={(e) => setUploadOwnerName(e.target.value)}
+                  placeholder="e.g. Department Faculty"
+                  className="w-full h-11 px-3.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
 
               {/* Real-Time File Upload Progress Bar */}
               {isUploadingMaterial && adminUploadProgress !== null && uploadType !== 'Lectures' && (

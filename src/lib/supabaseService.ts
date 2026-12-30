@@ -613,7 +613,7 @@ export async function fetchAllLecturesFromSupabase(): Promise<LectureRecord[] | 
  * Inserts or updates a lecture record via authenticated server /api/lectures route.
  */
 export async function insertLectureToSupabase(
-  lec: { id: string; title: string; subject: string; semester: string; link?: string; date: string },
+  lec: { id: string; title: string; subject: string; semester: string; faculty?: string; link?: string; date: string },
   year: YearOption | string,
   branch: BranchOption | string
 ): Promise<boolean> {
@@ -652,13 +652,14 @@ export async function deleteLectureFromSupabase(id: string): Promise<boolean> {
 export async function updateLectureInSupabase(
   id: string,
   title: string,
-  link?: string
+  link?: string,
+  faculty?: string
 ): Promise<boolean> {
   try {
     const res = await fetch('/api/lectures', {
       method: 'PATCH',
       headers: getClientApiHeaders(true),
-      body: JSON.stringify({ id, title, link }),
+      body: JSON.stringify({ id, title, link, ...(faculty !== undefined ? { faculty } : {}) }),
     });
     const data = await res.json();
     return Boolean(res.ok && data?.success);

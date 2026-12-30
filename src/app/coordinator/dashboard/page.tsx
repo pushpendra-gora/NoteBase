@@ -695,7 +695,7 @@ function DashboardContent() {
   const [uploadSemester, setUploadSemester] = useState<string>('');
   const [uploadSubject, setUploadSubject] = useState<string>('');
   const [uploadFileName, setUploadFileName] = useState('');
-  const [uploadOwner, setUploadOwner] = useState('');
+  const [uploadOwner, setUploadOwner] = useState('Department Faculty');
   const [selectedFileObj, setSelectedFileObj] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const isUploadingRef = useRef(false);
@@ -898,10 +898,11 @@ function DashboardContent() {
     }
     if (nextType === 'Lectures' && uploadType !== 'Lectures') {
       setSelectedFileObj(null);
-      setUploadOwner('');
+      if (!uploadOwner.trim()) setUploadOwner('Department Faculty');
       if (fileInputRef.current) fileInputRef.current.value = '';
     } else if (nextType !== 'Lectures' && uploadType === 'Lectures') {
       setLectureLink('');
+      if (!uploadOwner.trim()) setUploadOwner('Department Faculty');
     }
     setUploadType(nextType);
   };
@@ -1045,9 +1046,10 @@ function DashboardContent() {
       uploadSubject &&
       availableSubjects.includes(uploadSubject) &&
       uploadFileName.trim() &&
+      uploadOwner.trim() &&
       (uploadType === 'Lectures'
         ? lectureLink.trim()
-        : selectedFileObj && uploadOwner.trim())
+        : selectedFileObj)
   );
 
   // Lecture List State: only authentic real lectures uploaded for verified coordinator
@@ -1794,11 +1796,13 @@ function DashboardContent() {
       isUploadingRef.current = true;
       setIsUploading(true);
       try {
+        const finalFaculty = uploadOwner.trim() || 'Department Faculty';
         const newLec: LectureItem = {
           id: `lec-${Date.now()}`,
           title: cleanTitle,
           subject: finalSubject,
           semester: finalSem,
+          faculty: finalFaculty,
           link: safeUrl,
           date: new Date().toISOString().split('T')[0]
         };
@@ -1818,6 +1822,7 @@ function DashboardContent() {
         setUploadFileName('');
         setUploadSubject('');
         setLectureLink('');
+        setUploadOwner('Department Faculty');
         broadcastCombinationSync(yearParam, branchParam, 'lectures');
         showToast(`🎬 Lecture "${cleanTitle}" published successfully!`);
         setActiveNav('Lectures');
@@ -2039,7 +2044,7 @@ function DashboardContent() {
       }));
       setUploadFileName('');
       setUploadSubject('');
-      setUploadOwner('');
+      setUploadOwner('Department Faculty');
       setSelectedFileObj(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
       isUploadingRef.current = false;
@@ -3410,25 +3415,23 @@ function DashboardContent() {
                   />
                 </div>
 
-                {/* Name / Owner (Only for Notes & PYQs; hidden when Lectures is selected) */}
-                {uploadType !== 'Lectures' && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-slate-700 block">
-                        Name <span className="text-red-500">*</span>
-                      </label>
-                      <span className="text-[11px] text-slate-400">Faculty / Student Name</span>
-                    </div>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. Pushpendra Gora"
-                      value={uploadOwner}
-                      onChange={(e) => setUploadOwner(e.target.value)}
-                      className="w-full h-12 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent shadow-sm"
-                    />
+                {/* Name / Faculty / Owner (Shown for all types including Lectures; defaults to Department Faculty) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-slate-700 block">
+                      Name <span className="text-red-500">*</span>
+                    </label>
+                    <span className="text-[11px] text-slate-400">Faculty / Student Name</span>
                   </div>
-                )}
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Department Faculty"
+                    value={uploadOwner}
+                    onChange={(e) => setUploadOwner(e.target.value)}
+                    className="w-full h-12 px-4 bg-white border border-slate-200/90 rounded-2xl text-sm font-medium text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:border-transparent shadow-sm"
+                  />
+                </div>
 
                 {/* Real-Time File Upload Progress Bar */}
                 {isUploading && uploadProgress !== null && uploadType !== 'Lectures' && (
@@ -3929,6 +3932,7 @@ function DashboardContent() {
                             <span>{lec.semester}</span>
                             <span>•</span>
                             <span className="text-slate-600 font-medium truncate">{lec.subject}</span>
+                            <span className="text-indigo-600 font-semibold hidden sm:inline truncate">• 👤 {lec.faculty || 'Department Faculty'}</span>
                             <span className="hidden sm:inline">•</span>
                             <span className="hidden sm:inline">{lec.date}</span>
                           </div>

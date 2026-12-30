@@ -320,7 +320,7 @@ export async function POST(req: NextRequest) {
       branch,
       link: safeLink,
       date,
-      ...(body.faculty !== undefined ? { faculty: faculty || null } : faculty ? { faculty } : {}),
+      faculty: faculty || 'Department Faculty',
       created_at: existingLec?.created_at || new Date().toISOString(),
     };
 
@@ -471,6 +471,9 @@ export async function PATCH(req: NextRequest) {
 
     const updatePayload: Record<string, string | null> = { title };
     if (rawLink !== undefined) updatePayload.link = safeLink;
+    if (typeof body.faculty === 'string') {
+      updatePayload.faculty = body.faculty.trim().slice(0, 120) || 'Department Faculty';
+    }
 
     let updateQuery = client.from('lectures').update(updatePayload).eq('id', id);
     if (!adminSession && coordSession) {
