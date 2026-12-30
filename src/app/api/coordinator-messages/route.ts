@@ -16,6 +16,68 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_YEARS = new Set(['1st Year', '2nd Year', '3rd Year', '4th Year']);
 
+interface SeenReceiptRecord {
+  coordinator_id: string;
+  coordinator_name: string;
+  seen_at: string;
+}
+
+function isMissingSeenReceiptsColumnError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; details?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || errObj?.details || '').toLowerCase();
+  const code = String(errObj?.code || '').toUpperCase();
+  return (
+    msg.includes('seen_receipts') &&
+    (code === '42703' || code === 'PGRST204' || msg.includes('does not exist') || msg.includes('schema cache'))
+  );
+}
+
+function normalizeSeenReceipts(row: Record<string, unknown>): SeenReceiptRecord[] {
+  const raw = Array.isArray(row.seen_receipts) ? row.seen_receipts : [];
+  const byCoordId = new Map<string, SeenReceiptRecord>();
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const coordId = typeof obj.coordinator_id === 'string' ? obj.coordinator_id.trim() : '';
+    const coordName = typeof obj.coordinator_name === 'string' ? obj.coordinator_name.trim() : '';
+    const seenAt = typeof obj.seen_at === 'string' ? obj.seen_at.trim() : '';
+    if (!coordId || !seenAt) continue;
+    if (!byCoordId.has(coordId)) {
+      byCoordId.set(coordId, {
+        coordinator_id: coordId,
+        coordinator_name: coordName || 'Coordinator',
+        seen_at: seenAt,
+      });
+    }
+  }
+
+  // Synthesize legacy single-seen row if seen_receipts is still empty
+  if (
+    byCoordId.size === 0 &&
+    row.is_seen === true &&
+    typeof row.seen_by_coordinator_id === 'string' &&
+    row.seen_by_coordinator_id.trim()
+  ) {
+    const legacyId = row.seen_by_coordinator_id.trim();
+    byCoordId.set(legacyId, {
+      coordinator_id: legacyId,
+      coordinator_name:
+        typeof row.seen_by_coordinator_name === 'string' && row.seen_by_coordinator_name.trim()
+          ? row.seen_by_coordinator_name.trim()
+          : 'Coordinator',
+      seen_at:
+        typeof row.seen_at === 'string' && row.seen_at.trim()
+          ? row.seen_at.trim()
+          : typeof row.created_at === 'string'
+          ? row.created_at
+          : new Date().toISOString(),
+    });
+  }
+
+  return Array.from(byCoordId.values());
+}
+
 function isMissingMessagesTableError(error: unknown): boolean {
   const errObj = error as { message?: unknown; code?: unknown } | null;
   const msg = String(errObj?.message || '').toLowerCase();
@@ -78,25 +140,43 @@ export async function GET(req: NextRequest) {
     const filterYear = searchParams.get('year');
     const filterBranch = searchParams.get('branch');
 
-    const { data, error } = await fetchAllRowsPaginated(() => {
-      let query = client
-        .from('coordinator_messages')
-        .select(
-          'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, created_at'
-        )
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: false });
+    const fetchMessages = (includeSeenReceipts: boolean) =>
+      fetchAllRowsPaginated<Record<string, unknown>>(() => {
+        let query = includeSeenReceipts
+          ? client
+              .from('coordinator_messages')
+              .select(
+                'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, seen_receipts, created_at'
+              )
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false })
+          : client
+              .from('coordinator_messages')
+              .select(
+                'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, created_at'
+              )
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: false });
 
-      if (adminSession) {
-        if (filterYear && ALLOWED_YEARS.has(filterYear)) {
-          query = query.eq('year', filterYear);
+        if (adminSession) {
+          if (filterYear && ALLOWED_YEARS.has(filterYear)) {
+            query = query.eq('year', filterYear);
+          }
+        } else if (coordSession?.year) {
+          query = query.eq('year', coordSession.year);
         }
-      } else if (coordSession?.year) {
-        query = query.eq('year', coordSession.year);
-      }
 
-      return query;
-    });
+        return query;
+      });
+
+    let seenReceiptsSetupMissing = false;
+    let { data, error } = await fetchMessages(true);
+    if (error && isMissingSeenReceiptsColumnError(error)) {
+      seenReceiptsSetupMissing = true;
+      const fallback = await fetchMessages(false);
+      data = fallback.data;
+      error = fallback.error;
+    }
 
     if (error) {
       if (isMissingMessagesTableError(error)) {
@@ -114,7 +194,11 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'Failed to load messages.' }, { status: 500 });
     }
 
-    let messages = data || [];
+    let messages = (data || []).map((row) => ({
+      ...row,
+      seen_receipts: normalizeSeenReceipts(row),
+    })) as Array<Record<string, unknown> & { year: string; branch: string; seen_receipts: SeenReceiptRecord[] }>;
+
     if (!adminSession && coordSession) {
       messages = messages.filter(
         (m) =>
@@ -126,9 +210,30 @@ export async function GET(req: NextRequest) {
       messages = messages.filter((m) => isBranchMatch(m.branch, filterBranch));
     }
 
+    // For Admin, include minimal coordinator roster so UI shows both Seen & Pending coordinators per branch/year
+    let coordinatorsList: Array<{ id: string; name: string; year: string; branch: string; status: string }> | undefined;
+    if (adminSession) {
+      const { data: coordsData } = await fetchAllRowsPaginated<{
+        id: string;
+        name: string;
+        year: string;
+        branch: string;
+        status: string;
+      }>(() =>
+        client
+          .from('coordinators')
+          .select('id, name, year, branch, status')
+          .order('name', { ascending: true })
+      );
+      if (Array.isArray(coordsData)) {
+        coordinatorsList = coordsData;
+      }
+    }
+
     return NextResponse.json({
       success: true,
       messages,
+      ...(adminSession ? { seenReceiptsSetupMissing, ...(coordinatorsList ? { coordinatorsList } : {}) } : {}),
     });
   } catch (err: unknown) {
     console.error('API /api/coordinator-messages GET error:', err);
@@ -280,14 +385,40 @@ export async function POST(req: NextRequest) {
       seen_at: null,
       seen_by_coordinator_id: null,
       seen_by_coordinator_name: null,
+      seen_receipts: [] as SeenReceiptRecord[],
       created_at: new Date().toISOString(),
     };
 
-    const { data, error } = await client
+    let { data, error } = await client
       .from('coordinator_messages')
       .insert(row)
       .select()
       .single();
+
+    if (error && isMissingSeenReceiptsColumnError(error)) {
+      const legacyRow = {
+        id: row.id,
+        year: row.year,
+        branch: row.branch,
+        coordinator_id: row.coordinator_id,
+        coordinator_name: row.coordinator_name,
+        sender_role: row.sender_role,
+        sender_name: row.sender_name,
+        message: row.message,
+        is_seen: row.is_seen,
+        seen_at: row.seen_at,
+        seen_by_coordinator_id: row.seen_by_coordinator_id,
+        seen_by_coordinator_name: row.seen_by_coordinator_name,
+        created_at: row.created_at,
+      };
+      const fallbackInsert = await client
+        .from('coordinator_messages')
+        .insert(legacyRow)
+        .select()
+        .single();
+      data = fallbackInsert.data;
+      error = fallbackInsert.error;
+    }
 
     if (error) {
       if (isMissingMessagesTableError(error)) {
@@ -366,6 +497,114 @@ export async function PATCH(req: NextRequest) {
       : [];
     const markAllAdminSeen = body?.markAllAdminSeen === true;
 
+    // Helper: appends THIS coordinator's individual seen receipt with optimistic CAS (and legacy fallback)
+    const appendCoordinatorSeenReceipt = async (
+      msgId: string,
+      coordId: string,
+      coordName: string
+    ): Promise<{ row: Record<string, unknown> | null; error: unknown }> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let includeSeenReceipts = true;
+        let { data: curr, error: readErr } = await client
+          .from('coordinator_messages')
+          .select(
+            'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, seen_receipts, created_at'
+          )
+          .eq('id', msgId)
+          .maybeSingle();
+
+        if (readErr && isMissingSeenReceiptsColumnError(readErr)) {
+          includeSeenReceipts = false;
+          const legacyRead = await client
+            .from('coordinator_messages')
+            .select(
+              'id, year, branch, coordinator_id, coordinator_name, sender_role, sender_name, message, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, created_at'
+            )
+            .eq('id', msgId)
+            .maybeSingle();
+          curr = legacyRead.data as typeof curr;
+          readErr = legacyRead.error;
+        }
+
+        if (readErr || !curr) {
+          return { row: null, error: readErr };
+        }
+
+        const currRecord = curr as unknown as Record<string, unknown>;
+        const existingReceipts = normalizeSeenReceipts(currRecord);
+        if (existingReceipts.some((r) => r.coordinator_id === coordId)) {
+          return { row: { ...currRecord, seen_receipts: existingReceipts }, error: null };
+        }
+
+        const nowIso = new Date().toISOString();
+        const nextReceipts: SeenReceiptRecord[] = [
+          ...existingReceipts,
+          {
+            coordinator_id: coordId,
+            coordinator_name: coordName,
+            seen_at: nowIso,
+          },
+        ];
+
+        if (!includeSeenReceipts) {
+          if (currRecord.is_seen === true) {
+            return { row: { ...currRecord, seen_receipts: existingReceipts }, error: null };
+          }
+          const { data: legUpd, error: legErr } = await client
+            .from('coordinator_messages')
+            .update({
+              is_seen: true,
+              seen_at: nowIso,
+              seen_by_coordinator_id: coordId,
+              seen_by_coordinator_name: coordName,
+            })
+            .eq('id', msgId)
+            .eq('is_seen', false)
+            .select()
+            .maybeSingle();
+          if (legErr) return { row: null, error: legErr };
+          if (legUpd) {
+            const r = legUpd as Record<string, unknown>;
+            return { row: { ...r, seen_receipts: normalizeSeenReceipts(r) }, error: null };
+          }
+          continue;
+        }
+
+        const prevSeenByName =
+          typeof currRecord.seen_by_coordinator_name === 'string'
+            ? currRecord.seen_by_coordinator_name
+            : null;
+        const nextNamesSummary = nextReceipts.map((r) => r.coordinator_name).join(', ');
+        let updQuery = client
+          .from('coordinator_messages')
+          .update({
+            is_seen: true,
+            seen_at: (typeof currRecord.seen_at === 'string' && currRecord.seen_at) || nowIso,
+            seen_by_coordinator_id:
+              (typeof currRecord.seen_by_coordinator_id === 'string' && currRecord.seen_by_coordinator_id) ||
+              coordId,
+            seen_by_coordinator_name: nextNamesSummary,
+            seen_receipts: nextReceipts,
+          })
+          .eq('id', msgId);
+
+        updQuery =
+          prevSeenByName === null
+            ? updQuery.is('seen_by_coordinator_name', null)
+            : updQuery.eq('seen_by_coordinator_name', prevSeenByName);
+
+        const { data: updatedRow, error: updErr } = await updQuery.select().maybeSingle();
+        if (updErr) {
+          return { row: null, error: updErr };
+        }
+        if (updatedRow) {
+          const r = updatedRow as Record<string, unknown>;
+          return { row: { ...r, seen_receipts: normalizeSeenReceipts(r) }, error: null };
+        }
+      }
+      return { row: null, error: null };
+    };
+
     // Coordinator batch or auto-mark-all Seen path
     if (staff.role === 'coordinator' && (hasBatchIds || markAllAdminSeen)) {
       if (!staff.year || !staff.branch) {
@@ -379,21 +618,40 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
       }
 
-      const { data: candidates, error: candErr } = await fetchAllRowsPaginated<{ id: string; branch: string }>(() => {
-        let candidateQuery = client
-          .from('coordinator_messages')
-          .select('id, branch')
-          .eq('year', staff.year)
-          .eq('sender_role', 'admin')
-          .eq('is_seen', false)
-          .order('id', { ascending: true });
+      const fetchCandidates = (includeSeenReceipts: boolean) =>
+        fetchAllRowsPaginated<Record<string, unknown>>(() => {
+          let candidateQuery = (
+            includeSeenReceipts
+              ? client
+                  .from('coordinator_messages')
+                  .select(
+                    'id, branch, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, seen_receipts, created_at'
+                  )
+              : client
+                  .from('coordinator_messages')
+                  .select(
+                    'id, branch, is_seen, seen_at, seen_by_coordinator_id, seen_by_coordinator_name, created_at'
+                  )
+          )
+            .eq('year', staff.year)
+            .eq('sender_role', 'admin')
+            .order('id', { ascending: true });
 
-        if (!markAllAdminSeen && batchIds.length > 0) {
-          candidateQuery = candidateQuery.in('id', batchIds);
-        }
+          if (!markAllAdminSeen && batchIds.length > 0) {
+            candidateQuery = candidateQuery.in('id', batchIds);
+          }
+          return candidateQuery;
+        });
 
-        return candidateQuery;
-      });
+      let hasSeenReceiptsCol = true;
+      let { data: candidates, error: candErr } = await fetchCandidates(true);
+      if (candErr && isMissingSeenReceiptsColumnError(candErr)) {
+        hasSeenReceiptsCol = false;
+        const legacyCand = await fetchCandidates(false);
+        candidates = legacyCand.data;
+        candErr = legacyCand.error;
+      }
+
       if (candErr) {
         if (isMissingMessagesTableError(candErr)) {
           return NextResponse.json(
@@ -409,37 +667,33 @@ export async function PATCH(req: NextRequest) {
         return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
       }
 
+      const coordId = staff.id || '';
+      const coordName = staff.name || 'Coordinator';
       const pendingIds = (candidates || [])
-        .filter((m) => staff.branch && isBranchMatch(m.branch, staff.branch))
-        .map((m) => m.id);
+        .filter((m) => {
+          const br = typeof m.branch === 'string' ? m.branch : '';
+          if (!staff.branch || !isBranchMatch(br, staff.branch)) return false;
+          if (!hasSeenReceiptsCol) {
+            return m.is_seen !== true;
+          }
+          const receipts = normalizeSeenReceipts(m);
+          return !receipts.some((r) => r.coordinator_id === coordId);
+        })
+        .map((m) => String(m.id));
 
       if (pendingIds.length === 0) {
         return NextResponse.json({ success: true, updatedCount: 0, messages: [] });
       }
 
-      const updates = {
-        is_seen: true,
-        seen_at: new Date().toISOString(),
-        seen_by_coordinator_id: staff.id,
-        seen_by_coordinator_name: staff.name || 'Coordinator',
-      };
-
       const updatedRows: Array<Record<string, unknown>> = [];
-      for (let i = 0; i < pendingIds.length; i += 150) {
-        const chunk = pendingIds.slice(i, i + 150);
-        const { data: chunkRows, error: batchUpdateErr } = await client
-          .from('coordinator_messages')
-          .update(updates)
-          .in('id', chunk)
-          .eq('is_seen', false)
-          .select();
-
-        if (batchUpdateErr) {
-          console.error('Coordinator messages batch PATCH error:', batchUpdateErr);
+      for (const idToMark of pendingIds) {
+        const resUpd = await appendCoordinatorSeenReceipt(idToMark, coordId, coordName);
+        if (resUpd.error) {
+          console.error('Coordinator messages batch PATCH error:', resUpd.error);
           return NextResponse.json({ success: false, error: 'Failed to update message status.' }, { status: 500 });
         }
-        if (Array.isArray(chunkRows) && chunkRows.length > 0) {
-          updatedRows.push(...chunkRows);
+        if (resUpd.row) {
+          updatedRows.push(resUpd.row);
         }
       }
 
@@ -498,38 +752,25 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
-      if (existing.is_seen) {
-        return NextResponse.json({ success: true, message: existing });
+      const coordId = staff.id || '';
+      const coordName = staff.name || 'Coordinator';
+      const existingReceipts = normalizeSeenReceipts(existing as Record<string, unknown>);
+      if (existingReceipts.some((r) => r.coordinator_id === coordId)) {
+        return NextResponse.json({
+          success: true,
+          message: { ...existing, seen_receipts: existingReceipts },
+        });
       }
 
-      const updates = {
-        is_seen: true,
-        seen_at: new Date().toISOString(),
-        seen_by_coordinator_id: staff.id,
-        seen_by_coordinator_name: staff.name || 'Coordinator',
-      };
-
-      const { data: updated, error: updateErr } = await client
-        .from('coordinator_messages')
-        .update(updates)
-        .eq('id', singleId)
-        .eq('is_seen', false)
-        .select()
-        .maybeSingle();
-
-      if (updateErr) {
-        console.error('Coordinator messages PATCH single error:', updateErr);
+      const resUpd = await appendCoordinatorSeenReceipt(singleId, coordId, coordName);
+      if (resUpd.error) {
+        console.error('Coordinator messages PATCH single error:', resUpd.error);
         return NextResponse.json({ success: false, error: 'Failed to mark message as seen.' }, { status: 500 });
       }
-      if (!updated) {
-        const { data: refreshed } = await client
-          .from('coordinator_messages')
-          .select('*')
-          .eq('id', singleId)
-          .maybeSingle();
-        return NextResponse.json({ success: true, message: refreshed || existing });
-      }
-      return NextResponse.json({ success: true, message: updated });
+      return NextResponse.json({
+        success: true,
+        message: resUpd.row || { ...existing, seen_receipts: existingReceipts },
+      });
     }
 
     // Admin marking a coordinator reply as seen

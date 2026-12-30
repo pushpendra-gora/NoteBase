@@ -487,6 +487,16 @@ function DashboardContent() {
     }
   };
 
+  const hasCoordinatorSeenMsg = useCallback(
+    (msg: CoordinatorMessage, coordId?: string | null): boolean => {
+      if (coordId && Array.isArray(msg.seen_receipts)) {
+        return msg.seen_receipts.some((r) => r.coordinator_id === coordId);
+      }
+      return Boolean(msg.is_seen);
+    },
+    []
+  );
+
   // Admin <-> Coordinator Messages Handlers
   const fetchAdminMessages = useCallback(async (force = false, silent = false) => {
     if (!force && loadedSectionsRef.current.adminMessages) return;
@@ -505,15 +515,36 @@ function DashboardContent() {
       const data = await res.json();
       if (res.ok && data?.success && Array.isArray(data.messages)) {
         loadedSectionsRef.current.adminMessages = true;
+        const myCoordId = verifiedSession?.id || '';
         setAdminMessages((prev) => {
           const locallySeenMap = new Map(
-            prev.filter((m) => m.is_seen).map((m) => [m.id, m.seen_at])
+            prev
+              .filter((m) => hasCoordinatorSeenMsg(m, myCoordId))
+              .map((m) => {
+                const mine = m.seen_receipts?.find((r) => r.coordinator_id === myCoordId);
+                return [m.id, mine?.seen_at || m.seen_at];
+              })
           );
-          return (data.messages as CoordinatorMessage[]).map((m) =>
-            !m.is_seen && (locallySeenMap.has(m.id) || autoMarkingSeenRef.current.has(m.id))
-              ? { ...m, is_seen: true, seen_at: m.seen_at || locallySeenMap.get(m.id) || new Date().toISOString() }
-              : m
-          );
+          return (data.messages as CoordinatorMessage[]).map((m) => {
+            const alreadySeenByMe = hasCoordinatorSeenMsg(m, myCoordId);
+            if (!alreadySeenByMe && (locallySeenMap.has(m.id) || autoMarkingSeenRef.current.has(m.id))) {
+              const seenAtVal = locallySeenMap.get(m.id) || m.seen_at || new Date().toISOString();
+              const existingReceipts = Array.isArray(m.seen_receipts) ? m.seen_receipts : [];
+              const nextReceipts =
+                myCoordId && !existingReceipts.some((r) => r.coordinator_id === myCoordId)
+                  ? [
+                      ...existingReceipts,
+                      {
+                        coordinator_id: myCoordId,
+                        coordinator_name: verifiedSession?.name || 'Coordinator',
+                        seen_at: seenAtVal,
+                      },
+                    ]
+                  : existingReceipts;
+              return { ...m, is_seen: true, seen_at: seenAtVal, seen_receipts: nextReceipts };
+            }
+            return m;
+          });
         });
         setAdminMessagesTableMissing(false);
         setAdminMessagesError(null);
@@ -531,7 +562,7 @@ function DashboardContent() {
         setIsLoadingAdminMessages(false);
       }
     }
-  }, [performCoordinatorLogout]);
+  }, [performCoordinatorLogout, verifiedSession?.id, verifiedSession?.name, hasCoordinatorSeenMsg]);
 
   const autoMarkAdminMessagesSeen = useCallback(async (idsToMark: string[]) => {
     const freshIds = idsToMark.filter((id) => id && !autoMarkingSeenRef.current.has(id));
@@ -554,12 +585,25 @@ function DashboardContent() {
         const updatedList: CoordinatorMessage[] = Array.isArray(data.messages) ? data.messages : [];
         const updatedMap = new Map(updatedList.map((m) => [m.id, m]));
         const fallbackSeenAt = new Date().toISOString();
+        const myCoordId = verifiedSession?.id || '';
         setAdminMessages((prev) =>
           prev.map((m) => {
             const updatedRow = updatedMap.get(m.id);
             if (updatedRow) return updatedRow;
-            if (freshIds.includes(m.id) && !m.is_seen) {
-              return { ...m, is_seen: true, seen_at: m.seen_at || fallbackSeenAt };
+            if (freshIds.includes(m.id) && !hasCoordinatorSeenMsg(m, myCoordId)) {
+              const existingReceipts = Array.isArray(m.seen_receipts) ? m.seen_receipts : [];
+              const nextReceipts =
+                myCoordId && !existingReceipts.some((r) => r.coordinator_id === myCoordId)
+                  ? [
+                      ...existingReceipts,
+                      {
+                        coordinator_id: myCoordId,
+                        coordinator_name: verifiedSession?.name || 'Coordinator',
+                        seen_at: fallbackSeenAt,
+                      },
+                    ]
+                  : existingReceipts;
+              return { ...m, is_seen: true, seen_at: m.seen_at || fallbackSeenAt, seen_receipts: nextReceipts };
             }
             return m;
           })
@@ -572,7 +616,7 @@ function DashboardContent() {
     } finally {
       setIsSyncingSeenStatus(false);
     }
-  }, [performCoordinatorLogout]);
+  }, [performCoordinatorLogout, verifiedSession?.id, verifiedSession?.name, hasCoordinatorSeenMsg]);
 
   const handleSendReplyToAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1651,8 +1695,11 @@ function DashboardContent() {
   ]);
 
   const unseenAdminMessagesCount = useMemo(
-    () => adminMessages.filter((m) => m.sender_role === 'admin' && !m.is_seen).length,
-    [adminMessages]
+    () =>
+      adminMessages.filter(
+        (m) => m.sender_role === 'admin' && !hasCoordinatorSeenMsg(m, verifiedSession?.id)
+      ).length,
+    [adminMessages, verifiedSession?.id, hasCoordinatorSeenMsg]
   );
 
   const adminMessagesRef = useRef(adminMessages);
@@ -1664,12 +1711,17 @@ function DashboardContent() {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
     const unseenIds = adminMessages
-      .filter((m) => m.sender_role === 'admin' && !m.is_seen && !autoMarkingSeenRef.current.has(m.id))
+      .filter(
+        (m) =>
+          m.sender_role === 'admin' &&
+          !hasCoordinatorSeenMsg(m, verifiedSession.id) &&
+          !autoMarkingSeenRef.current.has(m.id)
+      )
       .map((m) => m.id);
     if (unseenIds.length > 0) {
       autoMarkAdminMessagesSeen(unseenIds);
     }
-  }, [authChecked, verifiedSession, activeNav, adminMessages, autoMarkAdminMessagesSeen]);
+  }, [authChecked, verifiedSession, activeNav, adminMessages, autoMarkAdminMessagesSeen, hasCoordinatorSeenMsg]);
 
   // Refresh & auto-mark Admin messages when returning to visible "Talk to Admin" tab
   useEffect(() => {
@@ -1678,7 +1730,12 @@ function DashboardContent() {
     const handleTabReturn = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const unseenIds = adminMessagesRef.current
-        .filter((m) => m.sender_role === 'admin' && !m.is_seen && !autoMarkingSeenRef.current.has(m.id))
+        .filter(
+          (m) =>
+            m.sender_role === 'admin' &&
+            !hasCoordinatorSeenMsg(m, verifiedSession.id) &&
+            !autoMarkingSeenRef.current.has(m.id)
+        )
         .map((m) => m.id);
       if (unseenIds.length > 0) {
         autoMarkAdminMessagesSeen(unseenIds);
@@ -1696,7 +1753,7 @@ function DashboardContent() {
       document.removeEventListener('visibilitychange', handleTabReturn);
       window.removeEventListener('focus', handleTabReturn);
     };
-  }, [authChecked, verifiedSession, activeNav, autoMarkAdminMessagesSeen, fetchAdminMessages]);
+  }, [authChecked, verifiedSession, activeNav, autoMarkAdminMessagesSeen, fetchAdminMessages, hasCoordinatorSeenMsg]);
 
   // Statistics (uses lightweight server counts until full tab list is loaded, then stays exact)
   const notesCount = loadedFlags.notes
@@ -4503,11 +4560,20 @@ function DashboardContent() {
                 <div className="space-y-3">
                   {adminMessages.map((msg) => {
                     const isFromAdmin = msg.sender_role === 'admin';
+                    const myCoordId = verifiedSession?.id || '';
+                    const isSeenByMe = isFromAdmin ? hasCoordinatorSeenMsg(msg, myCoordId) : msg.is_seen;
+                    const myReceipt = myCoordId
+                      ? msg.seen_receipts?.find((r) => r.coordinator_id === myCoordId)
+                      : undefined;
+                    const otherSeenCount = Array.isArray(msg.seen_receipts)
+                      ? msg.seen_receipts.filter((r) => r.coordinator_id !== myCoordId).length
+                      : 0;
+                    const displaySeenAt = myReceipt?.seen_at || msg.seen_at;
                     return (
                       <div
                         key={msg.id}
                         className={`p-4 sm:p-5 rounded-2xl border space-y-3 transition-colors ${
-                          isFromAdmin && !msg.is_seen
+                          isFromAdmin && !isSeenByMe
                             ? 'border-indigo-200 bg-indigo-50/40'
                             : isFromAdmin
                             ? 'border-slate-200/80 bg-slate-50/50'
@@ -4537,11 +4603,12 @@ function DashboardContent() {
                           </div>
 
                           {isFromAdmin && (
-                            msg.is_seen ? (
+                            isSeenByMe ? (
                               <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                                 <CheckCheck className="w-3.5 h-3.5" />
                                 <span>
-                                  Seen{msg.seen_by_coordinator_name ? ` by ${msg.seen_by_coordinator_name}` : ''}{msg.seen_at ? ` • ${new Date(msg.seen_at).toLocaleString()}` : ''}
+                                  Seen{displaySeenAt ? ` • ${new Date(displaySeenAt).toLocaleString()}` : ''}
+                                  {otherSeenCount > 0 ? ` (+${otherSeenCount} co-coord)` : ''}
                                 </span>
                               </span>
                             ) : (

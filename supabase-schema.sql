@@ -280,8 +280,11 @@ create table if not exists public.coordinator_messages (
   seen_at timestamp with time zone,
   seen_by_coordinator_id text,
   seen_by_coordinator_name text,
+  seen_receipts jsonb not null default '[]'::jsonb,
   created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
+
+alter table public.coordinator_messages add column if not exists seen_receipts jsonb not null default '[]'::jsonb;
 
 create index if not exists idx_coordinator_messages_target on public.coordinator_messages(year, branch, created_at desc);
 

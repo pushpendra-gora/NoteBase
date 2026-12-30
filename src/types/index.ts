@@ -117,6 +117,12 @@ export interface CoordinatorLoginLog {
   logged_in_at: string;
 }
 
+export interface CoordinatorMessageSeenReceipt {
+  coordinator_id: string;
+  coordinator_name: string;
+  seen_at: string;
+}
+
 export interface CoordinatorMessage {
   id: string;
   year: string;
@@ -130,5 +136,6 @@ export interface CoordinatorMessage {
   seen_at?: string | null;
   seen_by_coordinator_id?: string | null;
   seen_by_coordinator_name?: string | null;
+  seen_receipts?: CoordinatorMessageSeenReceipt[];
   created_at: string;
 }

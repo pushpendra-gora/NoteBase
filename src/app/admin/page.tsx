@@ -117,7 +117,8 @@ import {
 import { extractPdfPageCount, formatFileSize } from '../../lib/pdfMetadata';
 import { addNoteBaseLogoWatermark } from '../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
-import { NoteBaseWindow, isAndroidBridgeReady, removeOfflineFileBlob, unmarkDocCachedOffline } from '../../lib/offlineCache';
+import { NoteBaseWindow, fetchViaDesktopCache, isAndroidBridgeReady, removeOfflineFileBlob, unmarkDocCachedOffline } from '../../lib/offlineCache';
+import { ZipEntryInput, createZipBlob, triggerBlobDownload } from '../../lib/zipExport';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import AdminStudentAnalyticsPanel from '../../components/AdminStudentAnalyticsPanel';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
@@ -190,8 +191,12 @@ export default function AdminPage() {
 
   // Talking Coordinator State (Admin <-> Coordinator Direct Messages, Admin-only permanent delete)
   const [coordinatorMessages, setCoordinatorMessages] = useState<CoordinatorMessage[]>([]);
+  const [talkCoordinators, setTalkCoordinators] = useState<
+    Array<{ id: string; name: string; year: string; branch: string; status?: string }>
+  >([]);
   const [isLoadingCoordinatorMessages, setIsLoadingCoordinatorMessages] = useState(false);
   const [coordinatorMessagesTableMissing, setCoordinatorMessagesTableMissing] = useState(false);
+  const [seenReceiptsSetupMissing, setSeenReceiptsSetupMissing] = useState(false);
   const [coordinatorMessagesError, setCoordinatorMessagesError] = useState<string | null>(null);
   const [talkTargetYear, setTalkTargetYear] = useState<YearOption>('1st Year');
   const [talkTargetBranch, setTalkTargetBranch] = useState<BranchOption>('ABCD Group');
@@ -646,6 +651,10 @@ export default function AdminPage() {
       if (res.ok && data?.success && Array.isArray(data.messages)) {
         loadedResourcesRef.current.coordinatorMessages = true;
         setCoordinatorMessages(data.messages);
+        if (Array.isArray(data.coordinatorsList)) {
+          setTalkCoordinators(data.coordinatorsList);
+        }
+        setSeenReceiptsSetupMissing(Boolean(data?.seenReceiptsSetupMissing));
         setCoordinatorMessagesTableMissing(false);
       } else {
         setCoordinatorMessagesTableMissing(Boolean(data?.tableMissing));
@@ -1053,6 +1062,9 @@ export default function AdminPage() {
   const [subjectFilter, setSubjectFilter] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedMaterialIds, setSelectedMaterialIds] = useState<string[]>([]);
+  const [isBulkDownloading, setIsBulkDownloading] = useState<boolean>(false);
+  const [bulkDownloadProgress, setBulkDownloadProgress] = useState<string>('');
+  const isBulkDownloadingRef = useRef<boolean>(false);
   const [showAllUnfiltered, setShowAllUnfiltered] = useState<boolean>(false);
 
   // Edit Note Name State
@@ -2850,7 +2862,8 @@ export default function AdminPage() {
     });
   };
 
-  const handleBulkDownload = () => {
+  const handleBulkDownload = async () => {
+    if (isBulkDownloadingRef.current) return;
     if (selectedMaterialIds.length === 0) {
       showToast('Please select at least one file to download.', 'error');
       return;
@@ -2864,22 +2877,152 @@ export default function AdminPage() {
       showToast('None of the selected files have downloadable attachments.', 'error');
       return;
     }
-    let openedCount = 0;
-    downloadable.forEach((m) => {
-      const url = buildAdminDirectDownloadUrl(m);
-      if (url && openSafeExternalUrl(url)) {
-        openedCount += 1;
-      }
-    });
-    if (openedCount === 0) {
-      showToast('Download popup was blocked by your browser. Please allow popups or download individually.', 'error');
-    } else if (openedCount < downloadable.length) {
-      showToast(
-        `Opened ${openedCount} of ${downloadable.length} file(s); your browser blocked extra popups.`,
-        'info'
+
+    // Single selected item: keep direct single-file download for instant UX
+    if (downloadable.length === 1) {
+      handleDownloadSingle(downloadable[0]);
+      return;
+    }
+
+    const docItems = downloadable.filter((m) => m.type !== 'Lectures' && Boolean(m.file_url || m.file_path));
+    const lectureItems = downloadable.filter((m) => m.type === 'Lectures' && Boolean(m.link));
+
+    isBulkDownloadingRef.current = true;
+    setIsBulkDownloading(true);
+    setBulkDownloadProgress(`0/${docItems.length}`);
+    showToast(`Preparing ZIP for ${downloadable.length} selected item(s)...`, 'info');
+
+    try {
+      const entries: ZipEntryInput[] = [];
+      const skipped: Array<{ name: string; reason: string }> = [];
+      let completedCount = 0;
+
+      const fetchSingleDocBytes = async (m: AdminMaterial): Promise<void> => {
+        const safeBaseTitle = (m.fileName || 'document').replace(/[/\\?%*:|"<>]/g, '_');
+        let bytes: Uint8Array | null = null;
+        let mimeHint = '';
+        let failReason = 'Download failed';
+
+        try {
+          const res = await fetch(`/api/preview-file?docId=${encodeURIComponent(m.id)}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (buf.byteLength > 0) {
+              bytes = new Uint8Array(buf);
+              mimeHint = (res.headers.get('content-type') || '').split(';')[0].trim();
+            }
+          } else if (res.status === 413) {
+            failReason = 'Exceeds 25 MB browser ZIP limit';
+          } else {
+            failReason = `HTTP ${res.status}`;
+          }
+        } catch {
+          failReason = 'Network error';
+        }
+
+        // Fallback via Windows Desktop bridge if available (handles >25 MB files too)
+        if (!bytes) {
+          try {
+            const desktopRes = await fetchViaDesktopCache(m.id, m.file_url || m.file_path || '');
+            if (desktopRes && desktopRes.blob.size > 0) {
+              bytes = new Uint8Array(await desktopRes.blob.arrayBuffer());
+              mimeHint = desktopRes.mimeType || mimeHint;
+            }
+          } catch {}
+        }
+
+        if (bytes && bytes.byteLength > 0) {
+          const resolvedName = resolveDocumentFilename(
+            safeBaseTitle,
+            m.file_url || m.file_path,
+            mimeHint || undefined
+          );
+          entries.push({ name: resolvedName, data: bytes });
+        } else {
+          skipped.push({ name: m.fileName, reason: failReason });
+        }
+
+        completedCount += 1;
+        setBulkDownloadProgress(`${completedCount}/${docItems.length}`);
+      };
+
+      // Fetch up to 3 files concurrently to stay fast without flooding connections
+      const concurrency = Math.min(3, Math.max(1, docItems.length));
+      let nextIdx = 0;
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (nextIdx < docItems.length) {
+            const current = docItems[nextIdx];
+            nextIdx += 1;
+            await fetchSingleDocBytes(current);
+          }
+        })
       );
-    } else {
-      showToast(`Opened ${openedCount} selected file(s).`, 'success');
+
+      if (lectureItems.length > 0) {
+        const encoder = new TextEncoder();
+        const lectureText = lectureItems
+          .map(
+            (l, i) =>
+              `${i + 1}. ${l.fileName}\n   Subject: ${l.subject} (${l.year} • ${l.branch}${l.semester ? ` • ${l.semester}` : ''})\n   Faculty: ${l.uploadedBy || 'Department Faculty'}\n   Link: ${l.link || ''}`
+          )
+          .join('\n\n');
+        entries.push({
+          name: 'Lectures_Links.txt',
+          data: encoder.encode(lectureText),
+        });
+      }
+
+      if (entries.length === 0) {
+        showToast(
+          `Could not download selected files (${skipped[0]?.reason || 'check file availability'}).`,
+          'error'
+        );
+        return;
+      }
+
+      const includedCount = entries.length;
+      if (skipped.length > 0) {
+        const encoder = new TextEncoder();
+        const summary = [
+          `NoteBase Bulk ZIP Download Summary (${new Date().toLocaleString()})`,
+          `Included: ${includedCount} item(s)`,
+          `Skipped: ${skipped.length} file(s)`,
+          '',
+          ...skipped.map((s) => `- ${s.name}: ${s.reason} (use single Download button for large files)`),
+        ].join('\n');
+        entries.push({
+          name: '_Skipped_Files.txt',
+          data: encoder.encode(summary),
+        });
+      }
+
+      const zipBlob = createZipBlob(entries);
+      const todayYmd = new Date().toISOString().split('T')[0];
+      const zipName = `NoteBase-Materials-${todayYmd}.zip`;
+      triggerBlobDownload(zipBlob, zipName);
+
+      if (skipped.length > 0) {
+        showToast(
+          `Downloaded ${includedCount} file(s) in ${zipName} (${skipped.length} skipped).`,
+          'info'
+        );
+      } else {
+        showToast(
+          `Downloaded all ${downloadable.length} selected item(s) in ${zipName}!`,
+          'success'
+        );
+      }
+    } catch (err) {
+      console.error('Bulk ZIP download error:', err);
+      showToast('Failed to create ZIP archive for selected files.', 'error');
+    } finally {
+      isBulkDownloadingRef.current = false;
+      setIsBulkDownloading(false);
+      setBulkDownloadProgress('');
     }
   };
 
@@ -3295,6 +3438,8 @@ export default function AdminPage() {
       setCoordinatorLogs([]);
       setCoordinatorLogsTotalInDb(0);
       setCoordinatorMessages([]);
+      setTalkCoordinators([]);
+      setSeenReceiptsSetupMissing(false);
       setCoordinators([]);
       setDriveList([]);
       setDashboardSummary(null);
@@ -5085,11 +5230,22 @@ export default function AdminPage() {
                 <div className="flex items-center space-x-2">
                   <button
                     type="button"
-                    onClick={handleBulkDownload}
-                    className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 active:scale-95 text-indigo-700 border border-indigo-200 transition-all cursor-pointer font-bold"
+                    disabled={isBulkDownloading}
+                    onClick={() => void handleBulkDownload()}
+                    className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed text-indigo-700 border border-indigo-200 transition-all cursor-pointer font-bold"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download</span>
+                    {isBulkDownloading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isBulkDownloading
+                        ? `Zipping${bulkDownloadProgress ? ` (${bulkDownloadProgress})` : '...'}`
+                        : selectedMaterialIds.length > 1
+                        ? `Download ZIP (${selectedMaterialIds.length})`
+                        : 'Download'}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -7273,8 +7429,11 @@ create table if not exists public.coordinator_messages (
   seen_at timestamp with time zone,
   seen_by_coordinator_id text,
   seen_by_coordinator_name text,
+  seen_receipts jsonb not null default '[]'::jsonb,
   created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
+
+alter table public.coordinator_messages add column if not exists seen_receipts jsonb not null default '[]'::jsonb;
 
 create index if not exists idx_coordinator_messages_target on public.coordinator_messages(year, branch, created_at desc);
 
@@ -7283,22 +7442,66 @@ drop policy if exists "Allow all for coordinator_messages" on public.coordinator
 drop policy if exists "Deny anon for coordinator_messages" on public.coordinator_messages;
 create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);`;
 
+          const effectiveTalkCoordinators =
+            talkCoordinators.length > 0 ? talkCoordinators : coordinators;
+
+          const getMsgSeenBreakdown = (msg: CoordinatorMessage) => {
+            const receipts = Array.isArray(msg.seen_receipts) && msg.seen_receipts.length > 0
+              ? msg.seen_receipts
+              : msg.is_seen && msg.seen_by_coordinator_id
+              ? [
+                  {
+                    coordinator_id: msg.seen_by_coordinator_id,
+                    coordinator_name: msg.seen_by_coordinator_name || 'Coordinator',
+                    seen_at: msg.seen_at || msg.created_at,
+                  },
+                ]
+              : [];
+            const seenIds = new Set(receipts.map((r) => r.coordinator_id));
+            const activeScopeCoords = effectiveTalkCoordinators.filter(
+              (c) =>
+                c.year === msg.year &&
+                isBranchMatch(c.branch, msg.branch) &&
+                c.status !== 'Inactive'
+            );
+            const pendingCoords = activeScopeCoords.filter((c) => !seenIds.has(c.id));
+            const totalExpected = receipts.length + pendingCoords.length;
+            return { receipts, pendingCoords, totalExpected };
+          };
+
           const availableTalkBranches =
             talkTargetYear === '1st Year' ? FIRST_YEAR_GROUPS : STANDARD_BRANCHES;
-          const matchingTargetCoordinators = coordinators.filter(
+          const matchingTargetCoordinators = effectiveTalkCoordinators.filter(
             (c) => c.year === talkTargetYear && isBranchMatch(c.branch, talkTargetBranch)
           );
 
           const filteredMessages = coordinatorMessages.filter((msg) => {
             if (talkFilterYear !== 'All' && msg.year !== talkFilterYear) return false;
-            if (talkFilterStatus === 'Seen' && !msg.is_seen) return false;
-            if (talkFilterStatus === 'Unseen' && msg.is_seen) return false;
+            if (talkFilterStatus === 'All') return true;
+            if (msg.sender_role === 'admin') {
+              const { receipts, pendingCoords } = getMsgSeenBreakdown(msg);
+              const anySeen = receipts.length > 0 || msg.is_seen;
+              const anyPending = receipts.length === 0 || pendingCoords.length > 0;
+              if (talkFilterStatus === 'Seen') return anySeen;
+              if (talkFilterStatus === 'Unseen') return anyPending;
+            } else {
+              if (talkFilterStatus === 'Seen' && !msg.is_seen) return false;
+              if (talkFilterStatus === 'Unseen' && msg.is_seen) return false;
+            }
             return true;
           });
 
           const totalSentByAdmin = coordinatorMessages.filter((m) => m.sender_role === 'admin').length;
-          const totalSeenCount = coordinatorMessages.filter((m) => m.is_seen).length;
-          const totalUnseenAdmin = coordinatorMessages.filter((m) => m.sender_role === 'admin' && !m.is_seen).length;
+          const totalSeenCount = coordinatorMessages.filter((m) => {
+            if (m.sender_role !== 'admin') return m.is_seen;
+            const { receipts, pendingCoords } = getMsgSeenBreakdown(m);
+            return receipts.length > 0 && pendingCoords.length === 0;
+          }).length;
+          const totalUnseenAdmin = coordinatorMessages.filter((m) => {
+            if (m.sender_role !== 'admin') return false;
+            const { receipts, pendingCoords } = getMsgSeenBreakdown(m);
+            return receipts.length === 0 || pendingCoords.length > 0;
+          }).length;
           const visibleScopeMessages = coordinatorMessages.filter(
             (m) => talkFilterYear === 'All' || m.year === talkFilterYear
           );
@@ -7306,6 +7509,28 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
 
           return (
             <div className="space-y-6 animate-in fade-in duration-200">
+              {!coordinatorMessagesTableMissing && seenReceiptsSetupMissing && (
+                <div className="bg-amber-50 rounded-3xl border border-amber-200 p-5 sm:p-6 shadow-xs space-y-2.5 text-xs text-amber-900">
+                  <div className="font-bold flex items-center space-x-2 text-sm text-amber-950">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Enable Individual Coordinator Seen Receipts in Supabase</span>
+                  </div>
+                  <p className="text-amber-800">
+                    When multiple coordinators are assigned to the same Year &amp; Branch, run the updated SQL once in Supabase <strong>SQL Editor</strong> to add <code>seen_receipts</code> so every coordinator&apos;s Seen status &amp; timestamp is tracked separately.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyWithToast(TALK_MESSAGES_SQL, '📋 Updated Talking Coordinator SQL copied!', 'success');
+                    }}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy Updated Talking Coordinator SQL</span>
+                  </button>
+                </div>
+              )}
+
               {/* Missing Table Notice */}
               {coordinatorMessagesTableMissing && (
                 <div className="bg-white rounded-3xl border border-red-200 p-5 sm:p-6 shadow-xs space-y-3 text-xs text-red-800">
@@ -7558,6 +7783,9 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                   <div className="space-y-3">
                     {filteredMessages.map((msg) => {
                       const isFromAdmin = msg.sender_role === 'admin';
+                      const { receipts, pendingCoords, totalExpected } = isFromAdmin
+                        ? getMsgSeenBreakdown(msg)
+                        : { receipts: [], pendingCoords: [], totalExpected: 0 };
                       return (
                         <div
                           key={msg.id}
@@ -7593,7 +7821,23 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
 
                             <div className="flex items-center gap-2 shrink-0">
                               {isFromAdmin ? (
-                                msg.is_seen ? (
+                                receipts.length > 0 && pendingCoords.length === 0 ? (
+                                  <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    <CheckCheck className="w-3.5 h-3.5" />
+                                    <span>
+                                      {totalExpected > 1
+                                        ? `All Seen (${receipts.length}/${totalExpected})`
+                                        : `Seen by ${receipts[0].coordinator_name}${receipts[0].seen_at ? ` • ${new Date(receipts[0].seen_at).toLocaleString()}` : ''}`}
+                                    </span>
+                                  </span>
+                                ) : receipts.length > 0 ? (
+                                  <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    <CheckCheck className="w-3.5 h-3.5" />
+                                    <span>
+                                      Partial Seen ({receipts.length}/{totalExpected})
+                                    </span>
+                                  </span>
+                                ) : msg.is_seen ? (
                                   <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                                     <CheckCheck className="w-3.5 h-3.5" />
                                     <span>
@@ -7604,7 +7848,9 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                                 ) : (
                                   <span className="inline-flex items-center space-x-1 text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
                                     <AlertCircle className="w-3.5 h-3.5" />
-                                    <span>Unseen</span>
+                                    <span>
+                                      {totalExpected > 1 ? `Unseen (0/${totalExpected})` : 'Unseen'}
+                                    </span>
                                   </span>
                                 )
                               ) : msg.is_seen ? (
@@ -7638,6 +7884,35 @@ create policy "Deny anon for coordinator_messages" on public.coordinator_message
                           <p className="text-xs sm:text-sm text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
                             {msg.message}
                           </p>
+
+                          {isFromAdmin && (receipts.length > 0 || pendingCoords.length > 0) && (
+                            <div className="pt-2 border-t border-slate-200/70 flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-bold text-slate-500 mr-1">
+                                Coordinator Seen Status:
+                              </span>
+                              {receipts.map((r) => (
+                                <span
+                                  key={`seen-${msg.id}-${r.coordinator_id}`}
+                                  className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold"
+                                >
+                                  <Check className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    {r.coordinator_name}
+                                    {r.seen_at ? ` • ${new Date(r.seen_at).toLocaleString()}` : ''}
+                                  </span>
+                                </span>
+                              ))}
+                              {pendingCoords.map((c) => (
+                                <span
+                                  key={`pending-${msg.id}-${c.id}`}
+                                  className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-semibold"
+                                >
+                                  <AlertCircle className="w-3 h-3 shrink-0" />
+                                  <span>{c.name} • Unseen</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
