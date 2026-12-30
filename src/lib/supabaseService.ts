@@ -677,4 +677,5 @@ export interface CoordinatorRecord {
   initials?: string;
   mobile_number?: string;
   status: 'Active' | 'Inactive';
+  created_at?: string;
 }

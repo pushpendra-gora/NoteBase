@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/lib/supabase';
 import { safeReadJsonBody, verifyActiveAdminSession } from '@/lib/serverAuth';
 import {
+  fetchAllDriveStorageQuotas,
   loadMultiDriveState,
   normalizeDriveFolderId,
   normalizeValidWebhook,
@@ -45,6 +46,9 @@ export async function GET(req: NextRequest) {
     isActive: d.id === state.activeDriveId,
   }));
 
+  const includeQuota = req.nextUrl.searchParams.get('includeQuota') === '1';
+  const driveQuotas = includeQuota ? await fetchAllDriveStorageQuotas(state) : undefined;
+
   return NextResponse.json({
     success: true,
     configured: drives.length > 0,
@@ -52,6 +56,7 @@ export async function GET(req: NextRequest) {
     drives,
     nextEnvSlotNumber: state.nextEnvSlotNumber,
     schemaNeedsMigration: state.schemaNeedsMigration,
+    ...(driveQuotas !== undefined ? { driveQuotas } : {}),
   });
 }
 

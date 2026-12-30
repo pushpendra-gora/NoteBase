@@ -17,6 +17,21 @@ export interface PublicDriveSummary {
   isActive: boolean;
 }
 
+export interface PublicDriveStorageQuota {
+  id: string;
+  name: string;
+  source: 'env' | 'database';
+  isActive: boolean;
+  limitBytes: number | null;
+  usedBytes: number | null;
+  usageInDriveBytes: number | null;
+  usageInDriveTrashBytes: number | null;
+  freeBytes: number | null;
+  usedPercent: number | null;
+  unlimited: boolean;
+  error?: string;
+}
+
 export interface MultiDriveState {
   drives: ServerDriveEntry[];
   activeDrive: ServerDriveEntry | null;
@@ -404,4 +419,175 @@ export async function deleteFileFromGoogleDriveServer(
     needsScriptUpdate: lastNeedsUpdate,
     error: lastError,
   };
+}
+
+function parseNonNegativeInt(val: unknown): number | null {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val >= 0 ? Math.floor(val) : null;
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val.trim());
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  }
+  return null;
+}
+
+async function callDriveAppsScriptJson(
+  webhookUrl: string,
+  payload: Record<string, unknown>,
+  timeoutMs = 9_000
+): Promise<Record<string, unknown> | null> {
+  const safeWebhook = normalizeValidWebhook(webhookUrl);
+  if (!safeWebhook) return null;
+
+  const scriptSecret = (process.env.GOOGLE_DRIVE_SCRIPT_SECRET || '').trim();
+  try {
+    const res = await fetch(safeWebhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        ...payload,
+        ...(scriptSecret ? { secret: scriptSecret } : {}),
+      }),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildQuotaResult(
+  drive: ServerDriveEntry,
+  isActive: boolean,
+  usedBytes: number,
+  limitBytes: number | null,
+  usageInDriveBytes: number | null,
+  usageInDriveTrashBytes: number | null
+): PublicDriveStorageQuota {
+  const safeUsed = Math.max(0, usedBytes);
+  const unlimited = limitBytes === null || limitBytes <= 0;
+  const safeLimit = unlimited ? null : limitBytes;
+  const freeBytes = safeLimit !== null ? Math.max(0, safeLimit - safeUsed) : null;
+  const usedPercent =
+    safeLimit !== null && safeLimit > 0
+      ? Math.min(100, Math.round((safeUsed / safeLimit) * 1000) / 10)
+      : null;
+
+  return {
+    id: drive.id,
+    name: drive.name,
+    source: drive.source,
+    isActive,
+    limitBytes: safeLimit,
+    usedBytes: safeUsed,
+    usageInDriveBytes,
+    usageInDriveTrashBytes,
+    freeBytes,
+    usedPercent,
+    unlimited,
+  };
+}
+
+/**
+ * Fetches live Google Drive storage quota for a single registered Drive entry.
+ * Uses the Apps Script OAuth token -> Drive v3 about API first (works with zero script redeployment),
+ * and falls back to Apps Script `getStorageQuota` if needed.
+ */
+async function fetchSingleDriveStorageQuota(
+  drive: ServerDriveEntry,
+  activeDriveId: string | null
+): Promise<PublicDriveStorageQuota> {
+  const isActive = drive.id === activeDriveId;
+
+  const tokenRes = await callDriveAppsScriptJson(drive.webhookUrl, {
+    action: 'getTokenAndFolder',
+    ...(drive.folderId ? { folderId: drive.folderId } : {}),
+  });
+
+  const accessToken =
+    tokenRes?.success === true && typeof tokenRes.accessToken === 'string'
+      ? tokenRes.accessToken.trim()
+      : '';
+
+  if (accessToken) {
+    try {
+      const aboutRes = await fetch(
+        'https://www.googleapis.com/drive/v3/about?fields=storageQuota',
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          cache: 'no-store',
+          signal: AbortSignal.timeout(8_000),
+        }
+      );
+      if (aboutRes.ok) {
+        const aboutJson = (await aboutRes.json()) as {
+          storageQuota?: {
+            limit?: string | number;
+            usage?: string | number;
+            usageInDrive?: string | number;
+            usageInDriveTrash?: string | number;
+          };
+        };
+        const q = aboutJson?.storageQuota;
+        if (q) {
+          const usedBytes = parseNonNegativeInt(q.usage) ?? 0;
+          const limitBytes = parseNonNegativeInt(q.limit);
+          const usageInDriveBytes = parseNonNegativeInt(q.usageInDrive);
+          const usageInDriveTrashBytes = parseNonNegativeInt(q.usageInDriveTrash);
+          return buildQuotaResult(
+            drive,
+            isActive,
+            usedBytes,
+            limitBytes,
+            usageInDriveBytes,
+            usageInDriveTrashBytes
+          );
+        }
+      }
+    } catch {
+      // Fall through to Apps Script getStorageQuota fallback
+    }
+  }
+
+  const fallbackRes = await callDriveAppsScriptJson(drive.webhookUrl, {
+    action: 'getStorageQuota',
+  });
+  if (fallbackRes?.success === true) {
+    const usedBytes = parseNonNegativeInt(fallbackRes.usedBytes);
+    if (usedBytes !== null) {
+      const limitBytes = parseNonNegativeInt(fallbackRes.limitBytes);
+      return buildQuotaResult(drive, isActive, usedBytes, limitBytes, null, null);
+    }
+  }
+
+  return {
+    id: drive.id,
+    name: drive.name,
+    source: drive.source,
+    isActive,
+    limitBytes: null,
+    usedBytes: null,
+    usageInDriveBytes: null,
+    usageInDriveTrashBytes: null,
+    freeBytes: null,
+    usedPercent: null,
+    unlimited: false,
+    error: 'Unable to fetch storage quota. Verify Drive script deployment & permissions.',
+  };
+}
+
+/**
+ * Queries storage quota in parallel across all registered Google Drives.
+ */
+export async function fetchAllDriveStorageQuotas(
+  state: MultiDriveState
+): Promise<PublicDriveStorageQuota[]> {
+  if (!state.drives.length) return [];
+  return Promise.all(
+    state.drives.map((drive) => fetchSingleDriveStorageQuota(drive, state.activeDriveId))
+  );
 }

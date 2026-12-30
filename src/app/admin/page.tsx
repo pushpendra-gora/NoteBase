@@ -143,6 +143,56 @@ interface AdminMaterial {
 
 type CoordinatorItem = CoordinatorRecord;
 
+interface DriveStorageQuotaItem {
+  id: string;
+  name: string;
+  source: 'env' | 'database';
+  isActive: boolean;
+  limitBytes: number | null;
+  usedBytes: number | null;
+  usageInDriveBytes: number | null;
+  usageInDriveTrashBytes: number | null;
+  freeBytes: number | null;
+  usedPercent: number | null;
+  unlimited: boolean;
+  error?: string;
+}
+
+function formatStorageBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  const decimals = idx === 0 ? 0 : val >= 100 ? 1 : 2;
+  return `${val.toFixed(decimals)} ${units[idx]}`;
+}
+
+function formatCoordinatorCreatedDate(createdAt?: string, id?: string): string | null {
+  let dt: Date | null = null;
+  if (createdAt && typeof createdAt === 'string') {
+    const parsed = new Date(createdAt);
+    if (!Number.isNaN(parsed.getTime())) dt = parsed;
+  }
+  if (!dt && id && typeof id === 'string') {
+    const match = id.match(/^coord-(\d{13})(?:-|$)/);
+    if (match?.[1]) {
+      const parsed = new Date(Number(match[1]));
+      if (!Number.isNaN(parsed.getTime())) dt = parsed;
+    }
+  }
+  if (!dt) return null;
+  return dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
 export default function AdminPage() {
   // Authentication State
   const [authChecked, setAuthChecked] = useState(false);
@@ -305,6 +355,7 @@ export default function AdminPage() {
     coordinatorMessages: boolean;
     subjects: boolean;
     drives: boolean;
+    driveQuotas: boolean;
     status: boolean;
   }>({
     summary: false,
@@ -316,6 +367,7 @@ export default function AdminPage() {
     coordinatorMessages: false,
     subjects: false,
     drives: false,
+    driveQuotas: false,
     status: false,
   });
 
@@ -1208,6 +1260,8 @@ export default function AdminPage() {
   const [driveList, setDriveList] = useState<
     Array<{ id: string; name: string; source: 'env' | 'database'; hasCustomFolder: boolean; isActive: boolean }>
   >([]);
+  const [driveQuotas, setDriveQuotas] = useState<DriveStorageQuotaItem[]>([]);
+  const [isLoadingDriveQuotas, setIsLoadingDriveQuotas] = useState(false);
   const [nextEnvSlotNumber, setNextEnvSlotNumber] = useState<number>(2);
   const [driveSchemaNeedsMigration, setDriveSchemaNeedsMigration] = useState(false);
   const [isSwitchingDriveId, setIsSwitchingDriveId] = useState<string | null>(null);
@@ -1226,6 +1280,36 @@ export default function AdminPage() {
   const [gdriveTestResult, setGdriveTestResult] = useState<{ success: boolean; message: string; fileUrl?: string } | null>(null);
   const [showScriptCode, setShowScriptCode] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
+
+  // Sync live Google Drive storage quota (Total / Used / Free) alongside multi-drive registry
+  const syncDriveStorageQuotas = useCallback(async (force = false) => {
+    if (!isLoggedIn || typeof window === 'undefined') return;
+    if (!force && loadedResourcesRef.current.driveQuotas) return;
+    setIsLoadingDriveQuotas(true);
+    try {
+      const res = await fetch('/api/admin/config?includeQuota=1', { cache: 'no-store' });
+      if (res.status === 401) {
+        unauthorizedLogoutRef.current();
+        return;
+      }
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        loadedResourcesRef.current.drives = true;
+        loadedResourcesRef.current.driveQuotas = true;
+        setDriveServerConfigured(Boolean(data.configured));
+        setDriveList(Array.isArray(data.drives) ? data.drives : []);
+        if (typeof data.nextEnvSlotNumber === 'number') {
+          setNextEnvSlotNumber(data.nextEnvSlotNumber);
+        }
+        setDriveSchemaNeedsMigration(Boolean(data.schemaNeedsMigration));
+        setDriveQuotas(Array.isArray(data.driveQuotas) ? data.driveQuotas : []);
+      }
+    } catch {
+      // Ignore transient network error
+    } finally {
+      setIsLoadingDriveQuotas(false);
+    }
+  }, [isLoggedIn]);
 
   // Sync Google Drive multi-drive registry ONLY when Upload Material or Statistics is clicked (or Refresh)
   const syncDriveRegistry = useCallback(async (force = false) => {
@@ -1312,6 +1396,7 @@ export default function AdminPage() {
       const data = await res.json();
       if (res.ok && data?.success) {
         await syncDriveRegistry(true);
+        setDriveQuotas((prev) => prev.map((d) => ({ ...d, isActive: d.id === driveId })));
         showToast(`✅ New uploads will now go to "${driveName}"!`, 'success');
       } else {
         if (data?.schemaNeedsMigration) setDriveSchemaNeedsMigration(true);
@@ -1361,7 +1446,8 @@ export default function AdminPage() {
         setAddDriveError(null);
         setGdriveTestResult(null);
         setIsAddDriveModalOpen(false);
-        await syncDriveRegistry(true);
+        loadedResourcesRef.current.driveQuotas = false;
+        await syncDriveStorageQuotas(true);
         showToast(`✅ "${trimmedName}" added securely on server!`, 'success');
       } else {
         if (data?.schemaNeedsMigration) setDriveSchemaNeedsMigration(true);
@@ -1390,7 +1476,8 @@ export default function AdminPage() {
         });
         const data = await res.json();
         if (res.ok && data?.success) {
-          await syncDriveRegistry(true);
+          loadedResourcesRef.current.driveQuotas = false;
+          await syncDriveStorageQuotas(true);
           showToast(`Removed "${driveName}" from upload rotation.`, 'success');
         } else {
           showToast(data?.error || 'Failed to remove drive.', 'error');
@@ -1482,7 +1569,7 @@ export default function AdminPage() {
     } else if (activeNav === 'Upload Material') {
       syncDriveRegistry();
     } else if (activeNav === 'Statistics') {
-      syncDriveRegistry();
+      syncDriveStorageQuotas();
       syncAllMaterials();
       syncCoordinators();
       if (!loadedResourcesRef.current.status) {
@@ -1501,6 +1588,7 @@ export default function AdminPage() {
     syncAllMaterials,
     syncAllSubjects,
     syncDriveRegistry,
+    syncDriveStorageQuotas,
   ]);
 
   // Refresh Talking Coordinator feed when Admin returns to an active visible tab (15s cooldown saves server hits)
@@ -3263,6 +3351,7 @@ export default function AdminPage() {
 
         let saved = false;
         let lastError = '';
+        let createdAtFromServer: string | undefined;
 
         try {
           const res = await fetch('/api/coordinators', {
@@ -3273,6 +3362,9 @@ export default function AdminPage() {
           const data = await res.json();
           if (res.ok && data.success) {
             saved = true;
+            if (typeof data?.coordinator?.created_at === 'string') {
+              createdAtFromServer = data.coordinator.created_at;
+            }
           } else {
             lastError = data.error || 'Failed to save coordinator on server.';
           }
@@ -3288,7 +3380,10 @@ export default function AdminPage() {
           return;
         }
 
-        const safeNewCoord: CoordinatorItem = { ...newCoord };
+        const safeNewCoord: CoordinatorItem = {
+          ...newCoord,
+          created_at: createdAtFromServer || new Date().toISOString(),
+        };
         delete safeNewCoord.password;
         const updatedList = [safeNewCoord, ...coordinators];
         setCoordinators(updatedList);
@@ -3442,6 +3537,8 @@ export default function AdminPage() {
       setSeenReceiptsSetupMissing(false);
       setCoordinators([]);
       setDriveList([]);
+      setDriveQuotas([]);
+      setIsLoadingDriveQuotas(false);
       setDashboardSummary(null);
       if (typeof window !== 'undefined') {
         try {
@@ -3489,6 +3586,7 @@ export default function AdminPage() {
         coordinatorMessages: false,
         subjects: false,
         drives: false,
+        driveQuotas: false,
         status: false,
       };
     } finally {
@@ -5357,6 +5455,23 @@ export default function AdminPage() {
                     )}
                   </div>
 
+                  {/* Coordinator Added Date Row */}
+                  {(() => {
+                    const addedDate = formatCoordinatorCreatedDate(coord.created_at, coord.id);
+                    return (
+                      <div className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl bg-white/90 border border-slate-200/70 text-[11px]">
+                        <Calendar className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                        <span className="text-[10px] font-semibold text-slate-500 shrink-0">Added on:</span>
+                        <span
+                          className="font-semibold text-slate-700 truncate"
+                          title={coord.created_at ? new Date(coord.created_at).toLocaleString('en-IN') : (addedDate || 'Not recorded')}
+                        >
+                          {addedDate || 'Not recorded'}
+                        </span>
+                      </div>
+                    );
+                  })()}
+
                   {/* Actions Row */}
                   <div className="pt-2 border-t border-slate-100/80 flex items-center justify-end text-xs">
                     <div className="flex items-center space-x-1">
@@ -5784,7 +5899,7 @@ export default function AdminPage() {
                   onClick={() => {
                     syncDashboardSummary(true, true);
                     syncAllMaterials(true);
-                    syncDriveRegistry(true);
+                    syncDriveStorageQuotas(true);
                     syncCoordinators(true);
                     handleTestSupabaseConnection();
                   }}
@@ -5883,6 +5998,17 @@ export default function AdminPage() {
                         {(driveServerConfigured || isGoogleDriveConfigured()) ? 'Active & Synced' : 'Ready to Connect'}
                       </span>
                     </div>
+                    {(() => {
+                      const activeQuota = driveQuotas.find((d) => d.isActive) || driveQuotas[0];
+                      if (!activeQuota || activeQuota.error) return null;
+                      return (
+                        <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                          {activeQuota.unlimited
+                            ? `${formatStorageBytes(activeQuota.usedBytes)} used (Unlimited)`
+                            : `${formatStorageBytes(activeQuota.freeBytes)} free of ${formatStorageBytes(activeQuota.limitBytes)}`}
+                        </p>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div className={`w-2.5 h-2.5 rounded-full ${(driveServerConfigured || isGoogleDriveConfigured()) ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}></div>
@@ -5907,6 +6033,250 @@ export default function AdminPage() {
                 </div>
               </div>
             )}
+
+            {/* =================================================================
+                GOOGLE DRIVE STORAGE SPACE OVERVIEW (TOTAL / USED / REMAINING)
+               ================================================================= */}
+            {(() => {
+              const activeQuota = driveQuotas.find((d) => d.isActive) || driveQuotas[0] || null;
+              const finiteDrives = driveQuotas.filter(
+                (d) => !d.error && !d.unlimited && typeof d.limitBytes === 'number' && d.limitBytes > 0 && typeof d.usedBytes === 'number'
+              );
+              const combinedLimitBytes = finiteDrives.reduce((sum, d) => sum + (d.limitBytes || 0), 0);
+              const combinedUsedBytes = finiteDrives.reduce((sum, d) => sum + (d.usedBytes || 0), 0);
+              const combinedFreeBytes = Math.max(0, combinedLimitBytes - combinedUsedBytes);
+              const combinedUsedPercent =
+                combinedLimitBytes > 0
+                  ? Math.min(100, Math.round((combinedUsedBytes / combinedLimitBytes) * 1000) / 10)
+                  : null;
+
+              const getUsageTone = (pct: number | null) => {
+                if (pct === null) return { bar: 'bg-indigo-500', badge: 'bg-indigo-50 text-indigo-700 border-indigo-200', text: 'text-indigo-700' };
+                if (pct >= 90) return { bar: 'bg-red-500', badge: 'bg-red-50 text-red-700 border-red-200', text: 'text-red-700' };
+                if (pct >= 70) return { bar: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700 border-amber-200', text: 'text-amber-700' };
+                return { bar: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700 border-emerald-200', text: 'text-emerald-700' };
+              };
+
+              const activeTone = getUsageTone(activeQuota?.usedPercent ?? null);
+
+              return (
+                <div className="bg-white rounded-3xl border border-slate-100/90 p-6 sm:p-7 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                    <div className="flex items-center space-x-3">
+                      <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                        <HardDrive className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-bold text-slate-900">
+                            Google Drive Storage Space
+                          </h3>
+                          {activeQuota && !activeQuota.error && (
+                            <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${activeTone.badge}`}>
+                              {activeQuota.unlimited
+                                ? 'Unlimited Plan'
+                                : `${activeQuota.usedPercent ?? 0}% Used`}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {activeQuota
+                            ? `Active Drive: ${activeQuota.name} (${activeQuota.source === 'env' ? 'Env Variable' : 'Admin Vault'})`
+                            : 'Live total, used, and remaining storage space of your connected Google Drive'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => syncDriveStorageQuotas(true)}
+                      disabled={isLoadingDriveQuotas}
+                      className="inline-flex items-center justify-center space-x-2 px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors disabled:opacity-60 self-start sm:self-auto"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDriveQuotas ? 'animate-spin' : ''}`} />
+                      <span>{isLoadingDriveQuotas ? 'Checking Space...' : 'Refresh Space'}</span>
+                    </button>
+                  </div>
+
+                  {isLoadingDriveQuotas && driveQuotas.length === 0 ? (
+                    <div className="flex items-center justify-center space-x-2.5 py-8 text-xs font-medium text-slate-500">
+                      <RefreshCw className="w-4 h-4 animate-spin text-indigo-500" />
+                      <span>Fetching live Google Drive storage quota...</span>
+                    </div>
+                  ) : driveQuotas.length === 0 ? (
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs text-slate-600 flex items-center space-x-2.5">
+                      <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span>No Google Drive connected yet. Configure Google Drive below to view live total, used, and free space.</span>
+                    </div>
+                  ) : (
+                    <div className="space-y-5">
+                      {activeQuota && (
+                        activeQuota.error ? (
+                          <div className="p-4 rounded-2xl bg-amber-50/90 border border-amber-200 text-xs text-amber-800 flex items-start space-x-2.5">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                            <div>
+                              <p className="font-bold text-amber-900">Could not read storage quota for {activeQuota.name}</p>
+                              <p className="text-[11px] mt-0.5">{activeQuota.error}</p>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="space-y-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                              {/* Total Space */}
+                              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-4">
+                                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                                  Total Drive Space
+                                </p>
+                                <p className="text-2xl font-black text-slate-900 mt-1">
+                                  {activeQuota.unlimited ? 'Unlimited' : formatStorageBytes(activeQuota.limitBytes)}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-1">
+                                  {activeQuota.unlimited
+                                    ? 'Google Workspace / uncapped quota'
+                                    : 'Total account storage capacity'}
+                                </p>
+                              </div>
+
+                              {/* Used Space */}
+                              <div className="rounded-2xl border border-indigo-200/70 bg-indigo-50/40 p-4">
+                                <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-600">
+                                  Space Used
+                                </p>
+                                <p className="text-2xl font-black text-indigo-950 mt-1">
+                                  {formatStorageBytes(activeQuota.usedBytes)}
+                                </p>
+                                <p className="text-[11px] text-slate-600 mt-1">
+                                  {activeQuota.usageInDriveBytes !== null
+                                    ? `Drive: ${formatStorageBytes(activeQuota.usageInDriveBytes)}${
+                                        activeQuota.usageInDriveTrashBytes && activeQuota.usageInDriveTrashBytes > 0
+                                          ? ` • Trash: ${formatStorageBytes(activeQuota.usageInDriveTrashBytes)}`
+                                          : ''
+                                      }`
+                                    : 'Currently occupied across Google Drive'}
+                                </p>
+                              </div>
+
+                              {/* Remaining / Free Space */}
+                              <div className={`rounded-2xl border p-4 ${
+                                !activeQuota.unlimited && (activeQuota.usedPercent ?? 0) >= 90
+                                  ? 'border-red-200 bg-red-50/50'
+                                  : !activeQuota.unlimited && (activeQuota.usedPercent ?? 0) >= 70
+                                  ? 'border-amber-200 bg-amber-50/50'
+                                  : 'border-emerald-200/80 bg-emerald-50/40'
+                              }`}>
+                                <p className={`text-[11px] font-bold uppercase tracking-wider ${activeTone.text}`}>
+                                  Remaining Space
+                                </p>
+                                <p className="text-2xl font-black text-slate-900 mt-1">
+                                  {activeQuota.unlimited ? 'No Limit' : formatStorageBytes(activeQuota.freeBytes)}
+                                </p>
+                                <p className="text-[11px] text-slate-600 mt-1">
+                                  {activeQuota.unlimited
+                                    ? 'Available for new PDF & study uploads'
+                                    : `${Math.max(0, Math.round((100 - (activeQuota.usedPercent ?? 0)) * 10) / 10)}% free for new uploads`}
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* Storage Bar */}
+                            {!activeQuota.unlimited && (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
+                                  <span>
+                                    {formatStorageBytes(activeQuota.usedBytes)} used of {formatStorageBytes(activeQuota.limitBytes)}
+                                  </span>
+                                  <span className={activeTone.text}>
+                                    {activeQuota.usedPercent ?? 0}% used
+                                  </span>
+                                </div>
+                                <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden border border-slate-200/70">
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-500 ${activeTone.bar}`}
+                                    style={{ width: `${Math.max(2, Math.min(100, activeQuota.usedPercent ?? 0))}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      )}
+
+                      {/* Combined & Per-Drive Breakdown when multiple Google Drives are connected */}
+                      {driveQuotas.length > 1 && (
+                        <div className="pt-4 border-t border-slate-100 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-xs font-bold text-slate-800">
+                              All Connected Drives ({driveQuotas.length})
+                            </p>
+                            {finiteDrives.length > 1 && (
+                              <p className="text-xs font-semibold text-slate-600">
+                                Combined ({finiteDrives.length} Drives):{' '}
+                                <span className="font-bold text-slate-900">{formatStorageBytes(combinedUsedBytes)}</span> used /{' '}
+                                <span className="font-bold text-slate-900">{formatStorageBytes(combinedLimitBytes)}</span> total •{' '}
+                                <span className="font-bold text-emerald-700">{formatStorageBytes(combinedFreeBytes)} free</span>
+                                {combinedUsedPercent !== null ? ` (${combinedUsedPercent}%)` : ''}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {driveQuotas.map((dq) => {
+                              const tone = getUsageTone(dq.usedPercent);
+                              return (
+                                <div
+                                  key={dq.id}
+                                  className={`p-3.5 rounded-2xl border ${
+                                    dq.isActive
+                                      ? 'border-indigo-200 bg-indigo-50/25'
+                                      : 'border-slate-200/80 bg-slate-50/50'
+                                  } space-y-2`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center space-x-2 min-w-0">
+                                      <span className="text-xs font-bold text-slate-900 truncate">{dq.name}</span>
+                                      {dq.isActive && (
+                                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 shrink-0">
+                                          ACTIVE
+                                        </span>
+                                      )}
+                                    </div>
+                                    {!dq.error && (
+                                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${tone.badge}`}>
+                                        {dq.unlimited ? 'Unlimited' : `${dq.usedPercent ?? 0}%`}
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {dq.error ? (
+                                    <p className="text-[11px] text-amber-700">{dq.error}</p>
+                                  ) : (
+                                    <>
+                                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                                        <span>Total: <strong className="text-slate-900">{dq.unlimited ? 'Unlimited' : formatStorageBytes(dq.limitBytes)}</strong></span>
+                                        <span>Used: <strong className="text-slate-900">{formatStorageBytes(dq.usedBytes)}</strong></span>
+                                        <span>Free: <strong className="text-emerald-700">{dq.unlimited ? 'No Limit' : formatStorageBytes(dq.freeBytes)}</strong></span>
+                                      </div>
+                                      {!dq.unlimited && (
+                                        <div className="w-full h-2 bg-slate-200/70 rounded-full overflow-hidden">
+                                          <div
+                                            className={`h-full rounded-full ${tone.bar}`}
+                                            style={{ width: `${Math.max(2, Math.min(100, dq.usedPercent ?? 0))}%` }}
+                                          />
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* =================================================================
                 MAIN FEATURE: GOOGLE DRIVE CLOUD STORAGE CONFIGURATION

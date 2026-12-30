@@ -286,6 +286,12 @@ export async function POST(req: NextRequest) {
       await adjustMaterialCounts(client, { coordinators: 1 });
     }
 
+    const createdRow = Array.isArray(data) && data.length > 0 ? data[0] : null;
+    const resolvedCreatedAt =
+      createdRow && typeof (createdRow as { created_at?: unknown }).created_at === 'string'
+        ? (createdRow as { created_at: string }).created_at
+        : new Date().toISOString();
+
     return NextResponse.json({
       success: true,
       coordinator: {
@@ -296,6 +302,7 @@ export async function POST(req: NextRequest) {
         initials: record.initials,
         mobile_number: record.mobile_number,
         status: record.status,
+        created_at: resolvedCreatedAt,
       },
       data,
     });

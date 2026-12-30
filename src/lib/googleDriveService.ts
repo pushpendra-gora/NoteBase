@@ -90,6 +90,19 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
+    // 1b. Read Google Drive storage quota (fallback if Drive REST v3 about endpoint is unavailable)
+    if (data.action === 'getStorageQuota') {
+      var limitBytes = Number(DriveApp.getStorageLimit() || 0);
+      var usedBytes = Number(DriveApp.getStorageUsed() || 0);
+      var freeBytes = limitBytes > 0 ? Math.max(0, limitBytes - usedBytes) : 0;
+      return ContentService.createTextOutput(JSON.stringify({
+        success: true,
+        limitBytes: limitBytes,
+        usedBytes: usedBytes,
+        freeBytes: freeBytes
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
     // 2. Finalize directly-uploaded file permissions so Students can view & download
     if (data.action === 'finalizeFile') {
       if (!data.fileId || String(data.fileId).trim() === "") {
