@@ -26,7 +26,9 @@ import {
   Laptop,
   LayoutGrid,
   Sigma,
-  Atom
+  Atom,
+  Copy,
+  Check
 } from 'lucide-react';
 import { getSubjectsFor, saveSubjectsFor, deleteCustomUploadedDocument, SubjectMeta } from '../../data/notesData';
 import { BranchOption, NoteDocument, SemesterOption, YearOption, LectureItem } from '../../types';
@@ -67,6 +69,7 @@ import {
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
 import { trackStudentAnalytics } from '../../lib/analyticsClient';
+import { copyToClipboard } from '../../lib/clipboard';
 
 function getErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
@@ -123,6 +126,27 @@ function ResultsContent() {
   const isPseudoFullscreenRef = useRef(false);
   const ignoreNextPopStateRef = useRef(0);
   const downloadSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [copiedLectureId, setCopiedLectureId] = useState<string | null>(null);
+  const copiedLectureTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const handleCopyLectureLink = async (lec: LectureItem) => {
+    const shareUrl = buildYouTubeWatchUrl(
+      extractYouTubeVideoId(lec.link),
+      extractYouTubePlaylistId(lec.link),
+      lec.link
+    );
+    if (!shareUrl) return;
+    const copied = await copyToClipboard(shareUrl);
+    if (!copied) return;
+    setCopiedLectureId(lec.id);
+    if (copiedLectureTimerRef.current) {
+      clearTimeout(copiedLectureTimerRef.current);
+    }
+    copiedLectureTimerRef.current = setTimeout(() => {
+      copiedLectureTimerRef.current = null;
+      setCopiedLectureId((curr) => (curr === lec.id ? null : curr));
+    }, 2000);
+  };
 
   const triggerDownloadSuccessToast = () => {
     setDownloadSuccess(true);
@@ -139,6 +163,9 @@ function ResultsContent() {
     return () => {
       if (downloadSuccessTimerRef.current) {
         clearTimeout(downloadSuccessTimerRef.current);
+      }
+      if (copiedLectureTimerRef.current) {
+        clearTimeout(copiedLectureTimerRef.current);
       }
     };
   }, []);
@@ -2342,20 +2369,42 @@ function ResultsContent() {
                       </div>
                     </div>
 
-                    {/* Right: Watch / In-App Play Button */}
-                    <div className="flex items-center justify-end space-x-2.5 shrink-0 w-full sm:w-auto pt-2.5 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                    {/* Right: Copy Link + Watch / In-App Play Button */}
+                    <div className="flex items-center justify-end gap-2 sm:gap-2.5 shrink-0 w-full sm:w-auto pt-2.5 sm:pt-0 border-t sm:border-t-0 border-slate-100">
                       {lec.link ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openLectureModal(lec);
-                          }}
-                          className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs sm:text-sm font-semibold transition-all shadow-sm hover:shadow cursor-pointer"
-                        >
-                          <Play className="w-4 h-4 fill-current" />
-                          <span>{isPlaylist ? 'Open Playlist' : 'Watch in App'}</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopyLectureLink(lec);
+                            }}
+                            title="Copy YouTube Link"
+                            className={`flex-1 sm:flex-none inline-flex items-center justify-center space-x-1.5 px-4 py-2.5 rounded-2xl border text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+                              copiedLectureId === lec.id
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : 'bg-slate-50 hover:bg-slate-100 border-slate-200/80 text-slate-700 hover:text-slate-900'
+                            }`}
+                          >
+                            {copiedLectureId === lec.id ? (
+                              <Check className="w-4 h-4 shrink-0" />
+                            ) : (
+                              <Copy className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>{copiedLectureId === lec.id ? 'Copied!' : 'Copy Link'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openLectureModal(lec);
+                            }}
+                            className="flex-1 sm:flex-none sm:w-auto inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-2xl bg-[#3b49df] hover:bg-[#323fc0] text-white text-xs sm:text-sm font-semibold transition-all shadow-sm hover:shadow cursor-pointer"
+                          >
+                            <Play className="w-4 h-4 fill-current" />
+                            <span>{isPlaylist ? 'Open Playlist' : 'Watch in App'}</span>
+                          </button>
+                        </>
                       ) : (
                         <span className="px-4 py-2.5 rounded-2xl bg-slate-100 text-slate-500 text-xs font-semibold">
                           Link coming soon
