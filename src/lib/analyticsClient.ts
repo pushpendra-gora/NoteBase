@@ -182,7 +182,7 @@ export function trackStudentAnalytics(payload: StudentAnalyticsPayload): void {
     keepalive: true,
   })
     .then((res) => {
-      if (!res.ok && res.status >= 500) {
+      if (!res.ok && (res.status === 429 || res.status >= 500)) {
         enqueuePendingEvent(eventRecord);
       } else {
         void flushPendingStudentAnalytics();

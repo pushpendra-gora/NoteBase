@@ -295,7 +295,7 @@ create table if not exists public.auth_rate_limits (
 );
 
 
--- 5F. Student Portal Analytics Table (Tracks portal loads & filter search counts over time)
+-- 5F. Student Portal Analytics Table (Legacy raw fallback + backfill source)
 create table if not exists public.student_analytics (
   id text primary key,
   event_type text not null,
@@ -315,6 +315,413 @@ alter table public.student_analytics add column if not exists platform text not 
 create index if not exists idx_student_analytics_created_at on public.student_analytics(created_at desc);
 create index if not exists idx_student_analytics_type_time on public.student_analytics(event_type, created_at desc);
 create index if not exists idx_student_analytics_filter on public.student_analytics(filter_key, created_at desc);
+
+
+-- 5G. Student Portal Analytics Fast Counts Table (30-min bucketed counts + filter text labels + last_event_at)
+-- Stores pre-aggregated event counts so dashboard loads read tiny summary buckets instead of scanning raw events,
+-- while still storing exact filter labels (year, branch, semester, material_type, filter_key, platform) and last_event_at.
+create table if not exists public.student_analytics_counts (
+  bucket_start timestamp with time zone not null,
+  event_type text not null,
+  platform text not null default 'web',
+  year text not null default '',
+  branch text not null default '',
+  semester text not null default '',
+  material_type text not null default '',
+  filter_key text not null default '',
+  event_count bigint not null default 0,
+  last_event_at timestamp with time zone not null default timezone('utc'::text, now()),
+  primary key (bucket_start, event_type, platform, year, branch, semester, material_type)
+);
+
+create index if not exists idx_student_analytics_counts_bucket on public.student_analytics_counts(bucket_start desc);
+create index if not exists idx_student_analytics_counts_type_bucket on public.student_analytics_counts(event_type, bucket_start desc);
+create index if not exists idx_student_analytics_counts_filter on public.student_analytics_counts(filter_key, bucket_start desc);
+
+-- One-time idempotent backfill from existing raw student_analytics rows (only when student_analytics_counts is empty)
+do $$
+begin
+  if exists (
+    select 1 from information_schema.tables
+    where table_schema = 'public' and table_name = 'student_analytics'
+  ) and not exists (
+    select 1 from public.student_analytics_counts limit 1
+  ) then
+    insert into public.student_analytics_counts (
+      bucket_start,
+      event_type,
+      platform,
+      year,
+      branch,
+      semester,
+      material_type,
+      filter_key,
+      event_count,
+      last_event_at
+    )
+    select
+      date_trunc('hour', created_at) + (case when extract(minute from created_at) >= 30 then interval '30 minutes' else interval '0 minutes' end) as bucket_start,
+      event_type,
+      coalesce(nullif(platform, ''), 'web') as platform,
+      coalesce(year, '') as year,
+      coalesce(branch, '') as branch,
+      coalesce(semester, '') as semester,
+      coalesce(material_type, '') as material_type,
+      max(
+        coalesce(
+          nullif(filter_key, ''),
+          case
+            when event_type = 'filter_search' and coalesce(year, '') <> '' and coalesce(branch, '') <> '' and coalesce(semester, '') <> ''
+            then year || ' · ' || branch || ' · ' || semester
+            else ''
+          end
+        )
+      ) as filter_key,
+      count(*)::bigint as event_count,
+      max(created_at) as last_event_at
+    from public.student_analytics
+    where event_type in ('portal_load', 'filter_search')
+    group by 1, 2, 3, 4, 5, 6, 7
+    on conflict (bucket_start, event_type, platform, year, branch, semester, material_type) do update
+      set event_count = public.student_analytics_counts.event_count + excluded.event_count,
+          last_event_at = greatest(public.student_analytics_counts.last_event_at, excluded.last_event_at);
+  end if;
+end $$;
+
+-- Atomic count increment RPC for POST /api/analytics (race-free under concurrent traffic)
+create or replace function public.record_student_analytics_events(p_events jsonb)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  item jsonb;
+  v_count integer := 0;
+  v_delta bigint;
+  v_bucket timestamp with time zone;
+  v_last timestamp with time zone;
+begin
+  if p_events is null or jsonb_typeof(p_events) <> 'array' then
+    return 0;
+  end if;
+
+  for item in select * from jsonb_array_elements(p_events)
+  loop
+    v_delta := greatest(1, coalesce((item->>'eventCount')::bigint, 1));
+    v_bucket := (item->>'bucketStart')::timestamp with time zone;
+    v_last := coalesce((item->>'lastEventAt')::timestamp with time zone, v_bucket);
+
+    insert into public.student_analytics_counts (
+      bucket_start,
+      event_type,
+      platform,
+      year,
+      branch,
+      semester,
+      material_type,
+      filter_key,
+      event_count,
+      last_event_at
+    )
+    values (
+      v_bucket,
+      coalesce(item->>'eventType', ''),
+      coalesce(nullif(item->>'platform', ''), 'web'),
+      coalesce(item->>'year', ''),
+      coalesce(item->>'branch', ''),
+      coalesce(item->>'semester', ''),
+      coalesce(item->>'materialType', ''),
+      coalesce(item->>'filterKey', ''),
+      v_delta,
+      v_last
+    )
+    on conflict (bucket_start, event_type, platform, year, branch, semester, material_type) do update
+      set event_count = public.student_analytics_counts.event_count + excluded.event_count,
+          filter_key = case when excluded.filter_key <> '' then excluded.filter_key else public.student_analytics_counts.filter_key end,
+          last_event_at = greatest(public.student_analytics_counts.last_event_at, excluded.last_event_at);
+
+    v_count := v_count + v_delta::integer;
+  end loop;
+
+  return v_count;
+end;
+$$;
+
+-- Fast DB-side aggregation RPC for GET /api/analytics (single round-trip, zero raw-row pagination)
+create or replace function public.get_student_analytics_summary(
+  p_start timestamp with time zone,
+  p_end timestamp with time zone,
+  p_range text default 'week',
+  p_tz_offset_min integer default -330
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_all_loads bigint := 0;
+  v_all_searches bigint := 0;
+  v_range_loads bigint := 0;
+  v_range_searches bigint := 0;
+  v_hourly boolean := (p_range in ('today', 'date')) or (
+    p_range = 'custom'
+    and p_start is not null
+    and p_end is not null
+    and (p_end - p_start) <= interval '25 hours'
+  );
+  v_filter_stats jsonb := '[]'::jsonb;
+  v_by_year jsonb := '[]'::jsonb;
+  v_by_branch jsonb := '[]'::jsonb;
+  v_by_semester jsonb := '[]'::jsonb;
+  v_by_material jsonb := '[]'::jsonb;
+  v_by_platform_loads jsonb := '[]'::jsonb;
+  v_by_platform_searches jsonb := '[]'::jsonb;
+  v_timeline jsonb := '[]'::jsonb;
+begin
+  select
+    coalesce(sum(event_count) filter (where event_type = 'portal_load'), 0),
+    coalesce(sum(event_count) filter (where event_type = 'filter_search'), 0)
+  into v_all_loads, v_all_searches
+  from public.student_analytics_counts;
+
+  select
+    coalesce(sum(event_count) filter (where event_type = 'portal_load'), 0),
+    coalesce(sum(event_count) filter (where event_type = 'filter_search'), 0)
+  into v_range_loads, v_range_searches
+  from public.student_analytics_counts
+  where (p_start is null or bucket_start >= p_start)
+    and (p_end is null or bucket_start <= p_end);
+
+  with scoped as (
+    select *
+    from public.student_analytics_counts
+    where event_type = 'filter_search'
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+  ),
+  per_mat as (
+    select
+      coalesce(nullif(filter_key, ''), year || ' · ' || branch || ' · ' || semester) as fk,
+      year,
+      branch,
+      semester,
+      material_type,
+      sum(event_count)::bigint as mat_count,
+      max(last_event_at) as last_at
+    from scoped
+    where year <> '' and branch <> '' and semester <> ''
+    group by 1, 2, 3, 4, 5
+  ),
+  per_filter as (
+    select
+      fk,
+      year,
+      branch,
+      semester,
+      sum(mat_count)::bigint as total_count,
+      max(last_at) as last_searched_at,
+      coalesce(
+        jsonb_object_agg(material_type, mat_count) filter (where material_type <> ''),
+        '{}'::jsonb
+      ) as material_types
+    from per_mat
+    group by 1, 2, 3, 4
+  )
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'filterKey', fk,
+        'year', year,
+        'branch', branch,
+        'semester', semester,
+        'count', total_count,
+        'sharePercent', case when v_range_searches > 0 then round((total_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end,
+        'lastSearchedAt', to_char(timezone('UTC', last_searched_at), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'materialTypes', material_types
+      )
+      order by total_count desc, last_searched_at desc
+    ),
+    '[]'::jsonb
+  )
+  into v_filter_stats
+  from per_filter;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'name', dim_name,
+        'count', dim_count,
+        'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end
+      )
+      order by dim_count desc, dim_name asc
+    ),
+    '[]'::jsonb
+  )
+  into v_by_year
+  from (
+    select year as dim_name, sum(event_count)::bigint as dim_count
+    from public.student_analytics_counts
+    where event_type = 'filter_search' and year <> ''
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by year
+  ) t;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'name', dim_name,
+        'count', dim_count,
+        'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end
+      )
+      order by dim_count desc, dim_name asc
+    ),
+    '[]'::jsonb
+  )
+  into v_by_branch
+  from (
+    select branch as dim_name, sum(event_count)::bigint as dim_count
+    from public.student_analytics_counts
+    where event_type = 'filter_search' and branch <> ''
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by branch
+  ) t;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'name', dim_name,
+        'count', dim_count,
+        'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end
+      )
+      order by dim_count desc, dim_name asc
+    ),
+    '[]'::jsonb
+  )
+  into v_by_semester
+  from (
+    select semester as dim_name, sum(event_count)::bigint as dim_count
+    from public.student_analytics_counts
+    where event_type = 'filter_search' and semester <> ''
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by semester
+  ) t;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'name', dim_name,
+        'count', dim_count,
+        'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end
+      )
+      order by dim_count desc, dim_name asc
+    ),
+    '[]'::jsonb
+  )
+  into v_by_material
+  from (
+    select material_type as dim_name, sum(event_count)::bigint as dim_count
+    from public.student_analytics_counts
+    where event_type = 'filter_search' and material_type <> ''
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by material_type
+  ) t;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'name', dim_name,
+        'count', dim_count,
+        'sharePercent', case when v_range_loads > 0 then round((dim_count::numeric / v_range_loads::numeric) * 100, 1) else 0 end
+      )
+      order by dim_count desc
+    ),
+    '[]'::jsonb
+  )
+  into v_by_platform_loads
+  from (
+    select coalesce(nullif(platform, ''), 'web') as dim_name, sum(event_count)::bigint as dim_count
+    from public.student_analytics_counts
+    where event_type = 'portal_load'
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by 1
+  ) t;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'name', dim_name,
+        'count', dim_count,
+        'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end
+      )
+      order by dim_count desc
+    ),
+    '[]'::jsonb
+  )
+  into v_by_platform_searches
+  from (
+    select coalesce(nullif(platform, ''), 'web') as dim_name, sum(event_count)::bigint as dim_count
+    from public.student_analytics_counts
+    where event_type = 'filter_search'
+      and (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by 1
+  ) t;
+
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'key', bucket_key,
+        'portalLoads', portal_loads,
+        'filterSearches', filter_searches
+      )
+      order by bucket_key asc
+    ),
+    '[]'::jsonb
+  )
+  into v_timeline
+  from (
+    select
+      case
+        when v_hourly then to_char(timezone('UTC', bucket_start - (p_tz_offset_min * interval '1 minute')), 'HH24')
+        when p_range = 'year' then to_char(timezone('UTC', bucket_start - (p_tz_offset_min * interval '1 minute')), 'YYYY-MM')
+        else to_char(timezone('UTC', bucket_start - (p_tz_offset_min * interval '1 minute')), 'YYYY-MM-DD')
+      end as bucket_key,
+      coalesce(sum(event_count) filter (where event_type = 'portal_load'), 0)::bigint as portal_loads,
+      coalesce(sum(event_count) filter (where event_type = 'filter_search'), 0)::bigint as filter_searches
+    from public.student_analytics_counts
+    where (p_start is null or bucket_start >= p_start)
+      and (p_end is null or bucket_start <= p_end)
+    group by 1
+  ) t;
+
+  return jsonb_build_object(
+    'portalLoads', v_range_loads,
+    'filterSearches', v_range_searches,
+    'allTimePortalLoads', v_all_loads,
+    'allTimeFilterSearches', v_all_searches,
+    'filterStats', v_filter_stats,
+    'byYear', v_by_year,
+    'byBranch', v_by_branch,
+    'bySemester', v_by_semester,
+    'byMaterialType', v_by_material,
+    'byPlatformLoads', v_by_platform_loads,
+    'byPlatformSearches', v_by_platform_searches,
+    'timeline', v_timeline
+  );
+end;
+$$;
+
+revoke all on function public.record_student_analytics_events(jsonb) from public, anon, authenticated;
+grant execute on function public.record_student_analytics_events(jsonb) to service_role;
+revoke all on function public.get_student_analytics_summary(timestamp with time zone, timestamp with time zone, text, integer) from public, anon, authenticated;
+grant execute on function public.get_student_analytics_summary(timestamp with time zone, timestamp with time zone, text, integer) to service_role;
 
 
 -- =====================================================================
@@ -339,6 +746,7 @@ alter table public.coordinator_login_logs enable row level security;
 alter table public.coordinator_messages enable row level security;
 alter table public.auth_rate_limits enable row level security;
 alter table public.student_analytics enable row level security;
+alter table public.student_analytics_counts enable row level security;
 
 -- Drop any legacy permissive policies
 drop policy if exists "Allow all for notes" on public.notes;
@@ -436,6 +844,7 @@ drop policy if exists "Allow all for student_analytics" on public.student_analyt
 drop policy if exists "Allow select for student_analytics" on public.student_analytics;
 drop policy if exists "Allow insert for student_analytics" on public.student_analytics;
 drop policy if exists "Deny anon for student_analytics" on public.student_analytics;
+drop policy if exists "Deny anon for student_analytics_counts" on public.student_analytics_counts;
 
 -- 6A. Strictly deny all access to staff, credential, audit, issue, and rate-limit tables for anon/authenticated
 create policy "Deny anon for admin_credentials" on public.admin_credentials for all to anon, authenticated using (false) with check (false);
@@ -446,6 +855,7 @@ create policy "Deny anon for coordinator_login_logs" on public.coordinator_login
 create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for auth_rate_limits" on public.auth_rate_limits for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for student_analytics" on public.student_analytics for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for student_analytics_counts" on public.student_analytics_counts for all to anon, authenticated using (false) with check (false);
 
 -- 6B. Public read-only SELECT on student curriculum tables (all writes strictly via service_role on server)
 create policy "Public read for notes" on public.notes for select to anon, authenticated using (true);

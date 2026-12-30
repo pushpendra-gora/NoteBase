@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -45,6 +45,8 @@ interface TimelineBucket {
 interface AnalyticsApiResponse {
   success: boolean;
   tableMissing?: boolean;
+  usingFastCounters?: boolean;
+  counterSetupMissing?: boolean;
   error?: string;
   range?: string;
   startDate?: string;
@@ -62,6 +64,8 @@ interface AnalyticsApiResponse {
   bySemester?: DimensionBreakdown[];
   byMaterialType?: DimensionBreakdown[];
   byPlatform?: DimensionBreakdown[];
+  byPlatformLoads?: DimensionBreakdown[];
+  byPlatformSearches?: DimensionBreakdown[];
   timeline?: TimelineBucket[];
 }
 
@@ -77,14 +81,195 @@ const STUDENT_ANALYTICS_SQL = `create table if not exists public.student_analyti
   created_at timestamp with time zone default timezone('utc'::text, now()) not null
 );
 
-create index if not exists idx_student_analytics_created_at on public.student_analytics(created_at desc);
-create index if not exists idx_student_analytics_type_time on public.student_analytics(event_type, created_at desc);
-create index if not exists idx_student_analytics_filter on public.student_analytics(filter_key, created_at desc);
-
 alter table public.student_analytics enable row level security;
 drop policy if exists "Allow all for student_analytics" on public.student_analytics;
 drop policy if exists "Deny anon for student_analytics" on public.student_analytics;
-create policy "Deny anon for student_analytics" on public.student_analytics for all to anon, authenticated using (false) with check (false);`;
+create policy "Deny anon for student_analytics" on public.student_analytics for all to anon, authenticated using (false) with check (false);
+
+create table if not exists public.student_analytics_counts (
+  bucket_start timestamp with time zone not null,
+  event_type text not null,
+  platform text not null default 'web',
+  year text not null default '',
+  branch text not null default '',
+  semester text not null default '',
+  material_type text not null default '',
+  filter_key text not null default '',
+  event_count bigint not null default 0,
+  last_event_at timestamp with time zone not null default timezone('utc'::text, now()),
+  primary key (bucket_start, event_type, platform, year, branch, semester, material_type)
+);
+
+create index if not exists idx_student_analytics_counts_bucket on public.student_analytics_counts(bucket_start desc);
+create index if not exists idx_student_analytics_counts_type_bucket on public.student_analytics_counts(event_type, bucket_start desc);
+create index if not exists idx_student_analytics_counts_filter on public.student_analytics_counts(filter_key, bucket_start desc);
+
+alter table public.student_analytics_counts enable row level security;
+drop policy if exists "Deny anon for student_analytics_counts" on public.student_analytics_counts;
+create policy "Deny anon for student_analytics_counts" on public.student_analytics_counts for all to anon, authenticated using (false) with check (false);
+
+do $$
+begin
+  if exists (
+    select 1 from information_schema.tables
+    where table_schema = 'public' and table_name = 'student_analytics'
+  ) and not exists (
+    select 1 from public.student_analytics_counts limit 1
+  ) then
+    insert into public.student_analytics_counts (
+      bucket_start, event_type, platform, year, branch, semester, material_type, filter_key, event_count, last_event_at
+    )
+    select
+      date_trunc('hour', created_at) + (case when extract(minute from created_at) >= 30 then interval '30 minutes' else interval '0 minutes' end),
+      event_type,
+      coalesce(nullif(platform, ''), 'web'),
+      coalesce(year, ''),
+      coalesce(branch, ''),
+      coalesce(semester, ''),
+      coalesce(material_type, ''),
+      max(coalesce(nullif(filter_key, ''), case when event_type = 'filter_search' and coalesce(year, '') <> '' and coalesce(branch, '') <> '' and coalesce(semester, '') <> '' then year || ' · ' || branch || ' · ' || semester else '' end)),
+      count(*)::bigint,
+      max(created_at)
+    from public.student_analytics
+    where event_type in ('portal_load', 'filter_search')
+    group by 1, 2, 3, 4, 5, 6, 7
+    on conflict (bucket_start, event_type, platform, year, branch, semester, material_type) do update
+      set event_count = public.student_analytics_counts.event_count + excluded.event_count,
+          last_event_at = greatest(public.student_analytics_counts.last_event_at, excluded.last_event_at);
+  end if;
+end $$;
+
+create or replace function public.record_student_analytics_events(p_events jsonb)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  item jsonb;
+  v_count integer := 0;
+  v_delta bigint;
+  v_bucket timestamp with time zone;
+  v_last timestamp with time zone;
+begin
+  if p_events is null or jsonb_typeof(p_events) <> 'array' then
+    return 0;
+  end if;
+  for item in select * from jsonb_array_elements(p_events)
+  loop
+    v_delta := greatest(1, coalesce((item->>'eventCount')::bigint, 1));
+    v_bucket := (item->>'bucketStart')::timestamp with time zone;
+    v_last := coalesce((item->>'lastEventAt')::timestamp with time zone, v_bucket);
+    insert into public.student_analytics_counts (
+      bucket_start, event_type, platform, year, branch, semester, material_type, filter_key, event_count, last_event_at
+    )
+    values (
+      v_bucket,
+      coalesce(item->>'eventType', ''),
+      coalesce(nullif(item->>'platform', ''), 'web'),
+      coalesce(item->>'year', ''),
+      coalesce(item->>'branch', ''),
+      coalesce(item->>'semester', ''),
+      coalesce(item->>'materialType', ''),
+      coalesce(item->>'filterKey', ''),
+      v_delta,
+      v_last
+    )
+    on conflict (bucket_start, event_type, platform, year, branch, semester, material_type) do update
+      set event_count = public.student_analytics_counts.event_count + excluded.event_count,
+          filter_key = case when excluded.filter_key <> '' then excluded.filter_key else public.student_analytics_counts.filter_key end,
+          last_event_at = greatest(public.student_analytics_counts.last_event_at, excluded.last_event_at);
+    v_count := v_count + v_delta::integer;
+  end loop;
+  return v_count;
+end;
+$$;
+
+create or replace function public.get_student_analytics_summary(
+  p_start timestamp with time zone,
+  p_end timestamp with time zone,
+  p_range text default 'week',
+  p_tz_offset_min integer default -330
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_all_loads bigint := 0;
+  v_all_searches bigint := 0;
+  v_range_loads bigint := 0;
+  v_range_searches bigint := 0;
+  v_hourly boolean := (p_range in ('today', 'date')) or (p_range = 'custom' and p_start is not null and p_end is not null and (p_end - p_start) <= interval '25 hours');
+  v_filter_stats jsonb := '[]'::jsonb;
+  v_by_year jsonb := '[]'::jsonb;
+  v_by_branch jsonb := '[]'::jsonb;
+  v_by_semester jsonb := '[]'::jsonb;
+  v_by_material jsonb := '[]'::jsonb;
+  v_by_platform_loads jsonb := '[]'::jsonb;
+  v_by_platform_searches jsonb := '[]'::jsonb;
+  v_timeline jsonb := '[]'::jsonb;
+begin
+  select coalesce(sum(event_count) filter (where event_type = 'portal_load'), 0), coalesce(sum(event_count) filter (where event_type = 'filter_search'), 0)
+  into v_all_loads, v_all_searches from public.student_analytics_counts;
+
+  select coalesce(sum(event_count) filter (where event_type = 'portal_load'), 0), coalesce(sum(event_count) filter (where event_type = 'filter_search'), 0)
+  into v_range_loads, v_range_searches from public.student_analytics_counts
+  where (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end);
+
+  with scoped as (
+    select * from public.student_analytics_counts
+    where event_type = 'filter_search' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end)
+  ),
+  per_mat as (
+    select coalesce(nullif(filter_key, ''), year || ' · ' || branch || ' · ' || semester) as fk, year, branch, semester, material_type, sum(event_count)::bigint as mat_count, max(last_event_at) as last_at
+    from scoped where year <> '' and branch <> '' and semester <> '' group by 1, 2, 3, 4, 5
+  ),
+  per_filter as (
+    select fk, year, branch, semester, sum(mat_count)::bigint as total_count, max(last_at) as last_searched_at, coalesce(jsonb_object_agg(material_type, mat_count) filter (where material_type <> ''), '{}'::jsonb) as material_types
+    from per_mat group by 1, 2, 3, 4
+  )
+  select coalesce(jsonb_agg(jsonb_build_object('filterKey', fk, 'year', year, 'branch', branch, 'semester', semester, 'count', total_count, 'sharePercent', case when v_range_searches > 0 then round((total_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end, 'lastSearchedAt', to_char(timezone('UTC', last_searched_at), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 'materialTypes', material_types) order by total_count desc, last_searched_at desc), '[]'::jsonb)
+  into v_filter_stats from per_filter;
+
+  select coalesce(jsonb_agg(jsonb_build_object('name', dim_name, 'count', dim_count, 'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end) order by dim_count desc, dim_name asc), '[]'::jsonb)
+  into v_by_year from (select year as dim_name, sum(event_count)::bigint as dim_count from public.student_analytics_counts where event_type = 'filter_search' and year <> '' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end) group by year) t;
+
+  select coalesce(jsonb_agg(jsonb_build_object('name', dim_name, 'count', dim_count, 'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end) order by dim_count desc, dim_name asc), '[]'::jsonb)
+  into v_by_branch from (select branch as dim_name, sum(event_count)::bigint as dim_count from public.student_analytics_counts where event_type = 'filter_search' and branch <> '' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end) group by branch) t;
+
+  select coalesce(jsonb_agg(jsonb_build_object('name', dim_name, 'count', dim_count, 'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end) order by dim_count desc, dim_name asc), '[]'::jsonb)
+  into v_by_semester from (select semester as dim_name, sum(event_count)::bigint as dim_count from public.student_analytics_counts where event_type = 'filter_search' and semester <> '' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end) group by semester) t;
+
+  select coalesce(jsonb_agg(jsonb_build_object('name', dim_name, 'count', dim_count, 'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end) order by dim_count desc, dim_name asc), '[]'::jsonb)
+  into v_by_material from (select material_type as dim_name, sum(event_count)::bigint as dim_count from public.student_analytics_counts where event_type = 'filter_search' and material_type <> '' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end) group by material_type) t;
+
+  select coalesce(jsonb_agg(jsonb_build_object('name', dim_name, 'count', dim_count, 'sharePercent', case when v_range_loads > 0 then round((dim_count::numeric / v_range_loads::numeric) * 100, 1) else 0 end) order by dim_count desc), '[]'::jsonb)
+  into v_by_platform_loads from (select coalesce(nullif(platform, ''), 'web') as dim_name, sum(event_count)::bigint as dim_count from public.student_analytics_counts where event_type = 'portal_load' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end) group by 1) t;
+
+  select coalesce(jsonb_agg(jsonb_build_object('name', dim_name, 'count', dim_count, 'sharePercent', case when v_range_searches > 0 then round((dim_count::numeric / v_range_searches::numeric) * 100, 1) else 0 end) order by dim_count desc), '[]'::jsonb)
+  into v_by_platform_searches from (select coalesce(nullif(platform, ''), 'web') as dim_name, sum(event_count)::bigint as dim_count from public.student_analytics_counts where event_type = 'filter_search' and (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end) group by 1) t;
+
+  select coalesce(jsonb_agg(jsonb_build_object('key', bucket_key, 'portalLoads', portal_loads, 'filterSearches', filter_searches) order by bucket_key asc), '[]'::jsonb)
+  into v_timeline from (
+    select
+      case when v_hourly then to_char(timezone('UTC', bucket_start - (p_tz_offset_min * interval '1 minute')), 'HH24') when p_range = 'year' then to_char(timezone('UTC', bucket_start - (p_tz_offset_min * interval '1 minute')), 'YYYY-MM') else to_char(timezone('UTC', bucket_start - (p_tz_offset_min * interval '1 minute')), 'YYYY-MM-DD') end as bucket_key,
+      coalesce(sum(event_count) filter (where event_type = 'portal_load'), 0)::bigint as portal_loads,
+      coalesce(sum(event_count) filter (where event_type = 'filter_search'), 0)::bigint as filter_searches
+    from public.student_analytics_counts
+    where (p_start is null or bucket_start >= p_start) and (p_end is null or bucket_start <= p_end)
+    group by 1
+  ) t;
+
+  return jsonb_build_object('portalLoads', v_range_loads, 'filterSearches', v_range_searches, 'allTimePortalLoads', v_all_loads, 'allTimeFilterSearches', v_all_searches, 'filterStats', v_filter_stats, 'byYear', v_by_year, 'byBranch', v_by_branch, 'bySemester', v_by_semester, 'byMaterialType', v_by_material, 'byPlatformLoads', v_by_platform_loads, 'byPlatformSearches', v_by_platform_searches, 'timeline', v_timeline);
+end;
+$$;
+
+revoke all on function public.record_student_analytics_events(jsonb) from public, anon, authenticated;
+grant execute on function public.record_student_analytics_events(jsonb) to service_role;
+revoke all on function public.get_student_analytics_summary(timestamp with time zone, timestamp with time zone, text, integer) from public, anon, authenticated;
+grant execute on function public.get_student_analytics_summary(timestamp with time zone, timestamp with time zone, text, integer) to service_role;`;
 
 function getTodayLocalYmd(): string {
   const now = new Date();
@@ -130,8 +315,17 @@ export default function AdminStudentAnalyticsPanel({
   const [tableMissing, setTableMissing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [data, setData] = useState<AnalyticsApiResponse | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const loadAnalytics = useCallback(async () => {
+    const reqId = ++requestSeqRef.current;
+    try {
+      abortControllerRef.current?.abort();
+    } catch {}
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     setIsLoading(true);
     setErrorMsg(null);
     try {
@@ -152,12 +346,15 @@ export default function AdminStudentAnalyticsPanel({
       const res = await fetch(`/api/analytics?${params.toString()}`, {
         cache: 'no-store',
         credentials: 'same-origin',
+        signal: controller.signal,
       });
+      if (reqId !== requestSeqRef.current) return;
       if (res.status === 401) {
         onUnauthorized();
         return;
       }
       const json = (await res.json().catch(() => null)) as AnalyticsApiResponse | null;
+      if (reqId !== requestSeqRef.current) return;
       if (res.ok && json?.success) {
         setTableMissing(false);
         setData(json);
@@ -165,10 +362,14 @@ export default function AdminStudentAnalyticsPanel({
         setTableMissing(Boolean(json?.tableMissing));
         setErrorMsg(json?.error || 'Could not load student portal analytics.');
       }
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+      if (reqId !== requestSeqRef.current) return;
       setErrorMsg('Unable to reach server to load student analytics.');
     } finally {
-      setIsLoading(false);
+      if (reqId === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [
     rangeMode,
@@ -183,6 +384,11 @@ export default function AdminStudentAnalyticsPanel({
 
   useEffect(() => {
     void loadAnalytics();
+    return () => {
+      try {
+        abortControllerRef.current?.abort();
+      } catch {}
+    };
   }, [loadAnalytics]);
 
   const filterStats = useMemo(() => {
@@ -207,13 +413,23 @@ export default function AdminStudentAnalyticsPanel({
     return m;
   }, [timeline]);
 
-  const platformCounts = useMemo(() => {
+  const buildPlatformCountMap = (items?: DimensionBreakdown[]) => {
     const map: Record<string, number> = { web: 0, windows: 0, android: 0 };
-    for (const p of data?.byPlatform || []) {
+    for (const p of items || []) {
       map[p.name] = p.count;
     }
     return map;
-  }, [data?.byPlatform]);
+  };
+
+  const loadPlatformCounts = useMemo(
+    () => buildPlatformCountMap(data?.byPlatformLoads ?? data?.byPlatform),
+    [data?.byPlatformLoads, data?.byPlatform]
+  );
+
+  const searchPlatformCounts = useMemo(
+    () => buildPlatformCountMap(data?.byPlatformSearches),
+    [data?.byPlatformSearches]
+  );
 
   const handlePruneRange = () => {
     if (!pruneFromDate || !pruneToDate) {
@@ -278,6 +494,11 @@ export default function AdminStudentAnalyticsPanel({
                 <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
                   Supabase Persisted
                 </span>
+                {data?.usingFastCounters && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    Fast DB Counts
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {data?.startDate && data?.endDate
@@ -410,6 +631,26 @@ export default function AdminStudentAnalyticsPanel({
           </div>
         )}
 
+        {!tableMissing && data?.counterSetupMissing && (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-2 text-xs text-amber-900">
+            <div className="font-bold flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>Enable Fast Count Storage in Supabase</span>
+            </div>
+            <p className="text-amber-800">
+              Analytics is currently falling back to raw event rows. Run the upgraded SQL once in Supabase <strong>SQL Editor</strong> so portal loads and filter searches store pre-aggregated counts directly (preserving all existing counts) for instant loading.
+            </p>
+            <button
+              type="button"
+              onClick={() => onCopySql(STUDENT_ANALYTICS_SQL)}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy Fast Count SQL</span>
+            </button>
+          </div>
+        )}
+
         {tableMissing && (
           <div className="p-4 rounded-2xl bg-red-50 border border-red-200 space-y-2.5 text-xs text-red-800">
             <div className="font-bold flex items-center space-x-2">
@@ -438,8 +679,8 @@ export default function AdminStudentAnalyticsPanel({
         )}
       </div>
 
-      {/* 4 KPI Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+      {/* 3 Primary KPI Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white rounded-3xl border border-slate-100 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-500">Student Portal Loads</span>
@@ -492,35 +733,58 @@ export default function AdminStudentAnalyticsPanel({
             </div>
           )}
         </div>
+      </div>
 
-        <div className="bg-white rounded-3xl border border-slate-100 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-500">Platform Breakdown</span>
-            <div className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-              <Globe className="w-4 h-4" />
+      {/* Separate Platform Breakdown Boxes: Portal Loads vs Filter Searches */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {[
+          {
+            title: 'Platform Breakdown — Portal Loads',
+            counts: loadPlatformCounts,
+            icon: <Globe className="w-4 h-4" />,
+            iconClass: 'bg-emerald-50 text-emerald-600',
+            footer: `Website & app loads only (Total: ${(data?.portalLoads ?? 0).toLocaleString()})`,
+          },
+          {
+            title: 'Platform Breakdown — Filter Searches',
+            counts: searchPlatformCounts,
+            icon: <Filter className="w-4 h-4" />,
+            iconClass: 'bg-purple-50 text-purple-600',
+            footer: `Unique Filter Combos: ${(data?.uniqueFiltersCount ?? 0).toLocaleString()}`,
+          },
+        ].map((card) => (
+          <div
+            key={card.title}
+            className="bg-white rounded-3xl border border-slate-100 p-5 shadow-[0_2px_14px_rgba(0,0,0,0.02)] space-y-2.5"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-500">{card.title}</span>
+              <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${card.iconClass}`}>
+                {card.icon}
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2 pt-1 text-center">
+              <div className="rounded-xl bg-slate-50 p-2 border border-slate-100">
+                <Globe className="w-3.5 h-3.5 text-indigo-600 mx-auto mb-0.5" />
+                <div className="text-sm font-black text-slate-800">{card.counts.web.toLocaleString()}</div>
+                <div className="text-[10px] text-slate-400 font-semibold">Web</div>
+              </div>
+              <div className="rounded-xl bg-slate-50 p-2 border border-slate-100">
+                <Monitor className="w-3.5 h-3.5 text-blue-600 mx-auto mb-0.5" />
+                <div className="text-sm font-black text-slate-800">{card.counts.windows.toLocaleString()}</div>
+                <div className="text-[10px] text-slate-400 font-semibold">Windows</div>
+              </div>
+              <div className="rounded-xl bg-slate-50 p-2 border border-slate-100">
+                <Smartphone className="w-3.5 h-3.5 text-emerald-600 mx-auto mb-0.5" />
+                <div className="text-sm font-black text-slate-800">{card.counts.android.toLocaleString()}</div>
+                <div className="text-[10px] text-slate-400 font-semibold">Android</div>
+              </div>
+            </div>
+            <div className="text-[11px] font-semibold text-slate-400">
+              {card.footer}
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-1.5 pt-1 text-center">
-            <div className="rounded-xl bg-slate-50 p-1.5 border border-slate-100">
-              <Globe className="w-3.5 h-3.5 text-indigo-600 mx-auto mb-0.5" />
-              <div className="text-xs font-black text-slate-800">{platformCounts.web}</div>
-              <div className="text-[10px] text-slate-400 font-semibold">Web</div>
-            </div>
-            <div className="rounded-xl bg-slate-50 p-1.5 border border-slate-100">
-              <Monitor className="w-3.5 h-3.5 text-blue-600 mx-auto mb-0.5" />
-              <div className="text-xs font-black text-slate-800">{platformCounts.windows}</div>
-              <div className="text-[10px] text-slate-400 font-semibold">Windows</div>
-            </div>
-            <div className="rounded-xl bg-slate-50 p-1.5 border border-slate-100">
-              <Smartphone className="w-3.5 h-3.5 text-emerald-600 mx-auto mb-0.5" />
-              <div className="text-xs font-black text-slate-800">{platformCounts.android}</div>
-              <div className="text-[10px] text-slate-400 font-semibold">Android</div>
-            </div>
-          </div>
-          <div className="text-[11px] font-semibold text-slate-400">
-            Unique Filter Combos: {data?.uniqueFiltersCount ?? 0}
-          </div>
-        </div>
+        ))}
       </div>
 
       {/* Activity Timeline Chart */}
