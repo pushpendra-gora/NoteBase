@@ -27,7 +27,7 @@ import PortalAboutMenu from '../components/PortalAboutMenu';
 import NoteBaseLogoToggle from '../components/NoteBaseLogoToggle';
 import PortalLegalFooter from '../components/PortalLegalFooter';
 import { isDeviceOffline } from '../lib/offlineCache';
-import { trackStudentAnalytics } from '../lib/analyticsClient';
+import { markHardSearchNavigation, trackStudentAnalytics } from '../lib/analyticsClient';
 
 export default function NoteBaseHome() {
   const router = useRouter();
@@ -275,6 +275,7 @@ export default function NoteBaseHome() {
     const isOffline = isDeviceOffline();
 
     if (isOffline) {
+      markHardSearchNavigation();
       window.location.assign(targetUrl);
       return;
     }

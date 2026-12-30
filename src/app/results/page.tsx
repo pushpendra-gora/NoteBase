@@ -66,10 +66,7 @@ import {
 } from '../../lib/youtube';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
-import {
-  trackStudentAnalytics,
-  wasFilterSearchRecentlyTracked,
-} from '../../lib/analyticsClient';
+import { trackStudentAnalytics } from '../../lib/analyticsClient';
 
 function getErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
@@ -540,18 +537,10 @@ function ResultsContent() {
   }, [isAndroidApp]);
 
   useEffect(() => {
-    if (!year || !branch || !semester || !type) return;
-    if (!wasFilterSearchRecentlyTracked(year, branch, semester, type)) {
-      trackStudentAnalytics({ eventType: 'portal_load' });
-      trackStudentAnalytics({
-        eventType: 'filter_search',
-        year,
-        branch,
-        semester,
-        materialType: type,
-      });
-    }
-  }, [year, branch, semester, type]);
+    // Only record an actual page load here (SPA navigation from `/` is deduped in runtime;
+    // filter searches are tracked strictly when clicking Search on `/`).
+    trackStudentAnalytics({ eventType: 'portal_load' });
+  }, []);
 
   useEffect(() => {
     setHasMounted(true);

@@ -20,9 +20,10 @@ interface QueuedAnalyticsEvent extends StudentAnalyticsPayload {
 }
 
 const PENDING_ANALYTICS_KEY = 'notebase_pending_analytics_v1';
+const HARD_SEARCH_NAV_KEY = 'nb_hard_search_nav_at';
 const MAX_PENDING_ANALYTICS = 40;
 
-let lastPortalLoadTrackedAt = 0;
+let hasTrackedPortalLoadInRuntime = false;
 let lastFilterSearchTrackedKey = '';
 let lastFilterSearchTrackedAt = 0;
 let flushInFlight = false;
@@ -96,13 +97,30 @@ export async function flushPendingStudentAnalytics(): Promise<void> {
   }
 }
 
+export function markHardSearchNavigation(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.setItem(HARD_SEARCH_NAV_KEY, String(Date.now()));
+  } catch {}
+}
+
+function consumeHardSearchNavigation(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw = sessionStorage.getItem(HARD_SEARCH_NAV_KEY);
+    if (!raw) return false;
+    sessionStorage.removeItem(HARD_SEARCH_NAV_KEY);
+    const ts = Number(raw);
+    return Number.isFinite(ts) && Date.now() - ts < 15_000;
+  } catch {
+    return false;
+  }
+}
+
 export function markRecentFilterSearch(year: string, branch: string, semester: string, materialType?: string): void {
   const key = `${year}|${branch}|${semester}|${materialType || ''}`;
   lastFilterSearchTrackedKey = key;
   lastFilterSearchTrackedAt = Date.now();
-  try {
-    sessionStorage.setItem('nb_last_filter_track', JSON.stringify({ key, at: lastFilterSearchTrackedAt }));
-  } catch {}
 }
 
 export function wasFilterSearchRecentlyTracked(
@@ -112,46 +130,19 @@ export function wasFilterSearchRecentlyTracked(
   materialType?: string
 ): boolean {
   const key = `${year}|${branch}|${semester}|${materialType || ''}`;
-  const now = Date.now();
-  if (lastFilterSearchTrackedKey === key && now - lastFilterSearchTrackedAt < 10_000) {
-    return true;
-  }
-  try {
-    const raw = sessionStorage.getItem('nb_last_filter_track');
-    if (raw) {
-      const parsed = JSON.parse(raw) as { key?: string; at?: number };
-      if (parsed?.key === key && typeof parsed.at === 'number' && now - parsed.at < 10_000) {
-        return true;
-      }
-    }
-  } catch {}
-  return false;
-}
-
-export function markPortalLoadSessionTracked(): void {
-  lastPortalLoadTrackedAt = Date.now();
-  try {
-    sessionStorage.setItem('nb_portal_load_at', String(lastPortalLoadTrackedAt));
-  } catch {}
-}
-
-export function wasPortalLoadRecentlyTracked(): boolean {
-  const now = Date.now();
-  if (now - lastPortalLoadTrackedAt < 5_000) return true;
-  try {
-    const raw = sessionStorage.getItem('nb_portal_load_at');
-    const at = raw ? Number(raw) : 0;
-    if (Number.isFinite(at) && now - at < 5_000) return true;
-  } catch {}
-  return false;
+  return lastFilterSearchTrackedKey === key && Date.now() - lastFilterSearchTrackedAt < 2_000;
 }
 
 export function trackStudentAnalytics(payload: StudentAnalyticsPayload): void {
   if (typeof window === 'undefined') return;
 
   if (payload.eventType === 'portal_load') {
-    if (wasPortalLoadRecentlyTracked()) return;
-    markPortalLoadSessionTracked();
+    if (hasTrackedPortalLoadInRuntime) return;
+    if (consumeHardSearchNavigation()) {
+      hasTrackedPortalLoadInRuntime = true;
+      return;
+    }
+    hasTrackedPortalLoadInRuntime = true;
   } else if (payload.eventType === 'filter_search') {
     if (!payload.year || !payload.branch || !payload.semester) return;
     if (wasFilterSearchRecentlyTracked(payload.year, payload.branch, payload.semester, payload.materialType)) {
