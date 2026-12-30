@@ -128,6 +128,11 @@ export async function initDesktopBridgeFromHashAsync(): Promise<DesktopCacheBrid
     params.delete('nbDesktopCode');
     params.delete('nbDesktopToken');
     params.delete('nbDesktopPortal');
+    if (Number.isInteger(port) && port > 0 && port <= 65535 && /^[a-fA-F0-9]{16,128}$/.test(code)) {
+      try {
+        sessionStorage.setItem('notebase_desktop_platform_flag', '1');
+      } catch {}
+    }
     const nextHash = params.toString();
     const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ''}`;
     window.history.replaceState(window.history.state, '', cleanUrl);

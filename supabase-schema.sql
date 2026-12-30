@@ -295,6 +295,28 @@ create table if not exists public.auth_rate_limits (
 );
 
 
+-- 5F. Student Portal Analytics Table (Tracks portal loads & filter search counts over time)
+create table if not exists public.student_analytics (
+  id text primary key,
+  event_type text not null,
+  year text not null default '',
+  branch text not null default '',
+  semester text not null default '',
+  material_type text not null default '',
+  filter_key text not null default '',
+  platform text not null default 'web',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table public.student_analytics add column if not exists material_type text not null default '';
+alter table public.student_analytics add column if not exists filter_key text not null default '';
+alter table public.student_analytics add column if not exists platform text not null default 'web';
+
+create index if not exists idx_student_analytics_created_at on public.student_analytics(created_at desc);
+create index if not exists idx_student_analytics_type_time on public.student_analytics(event_type, created_at desc);
+create index if not exists idx_student_analytics_filter on public.student_analytics(filter_key, created_at desc);
+
+
 -- =====================================================================
 -- 6. STRICT PRODUCTION ROW LEVEL SECURITY (RLS) POLICIES
 -- Sensitive staff/audit/issue/rate-limit tables are completely blocked for
@@ -316,6 +338,7 @@ alter table public.student_issues enable row level security;
 alter table public.coordinator_login_logs enable row level security;
 alter table public.coordinator_messages enable row level security;
 alter table public.auth_rate_limits enable row level security;
+alter table public.student_analytics enable row level security;
 
 -- Drop any legacy permissive policies
 drop policy if exists "Allow all for notes" on public.notes;
@@ -409,6 +432,11 @@ drop policy if exists "Allow update for auth_rate_limits" on public.auth_rate_li
 drop policy if exists "Allow delete for auth_rate_limits" on public.auth_rate_limits;
 drop policy if exists "Deny anon for auth_rate_limits" on public.auth_rate_limits;
 
+drop policy if exists "Allow all for student_analytics" on public.student_analytics;
+drop policy if exists "Allow select for student_analytics" on public.student_analytics;
+drop policy if exists "Allow insert for student_analytics" on public.student_analytics;
+drop policy if exists "Deny anon for student_analytics" on public.student_analytics;
+
 -- 6A. Strictly deny all access to staff, credential, audit, issue, and rate-limit tables for anon/authenticated
 create policy "Deny anon for admin_credentials" on public.admin_credentials for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for coordinators" on public.coordinators for all to anon, authenticated using (false) with check (false);
@@ -417,6 +445,7 @@ create policy "Deny anon for student_issues" on public.student_issues for all to
 create policy "Deny anon for coordinator_login_logs" on public.coordinator_login_logs for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for coordinator_messages" on public.coordinator_messages for all to anon, authenticated using (false) with check (false);
 create policy "Deny anon for auth_rate_limits" on public.auth_rate_limits for all to anon, authenticated using (false) with check (false);
+create policy "Deny anon for student_analytics" on public.student_analytics for all to anon, authenticated using (false) with check (false);
 
 -- 6B. Public read-only SELECT on student curriculum tables (all writes strictly via service_role on server)
 create policy "Public read for notes" on public.notes for select to anon, authenticated using (true);

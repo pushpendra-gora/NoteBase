@@ -66,6 +66,10 @@ import {
 } from '../../lib/youtube';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
 import NoteBaseLogoToggle from '../../components/NoteBaseLogoToggle';
+import {
+  trackStudentAnalytics,
+  wasFilterSearchRecentlyTracked,
+} from '../../lib/analyticsClient';
 
 function getErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
@@ -534,6 +538,20 @@ function ResultsContent() {
       window.removeEventListener('notebase-bridge-ready', onReady);
     };
   }, [isAndroidApp]);
+
+  useEffect(() => {
+    if (!year || !branch || !semester || !type) return;
+    if (!wasFilterSearchRecentlyTracked(year, branch, semester, type)) {
+      trackStudentAnalytics({ eventType: 'portal_load' });
+      trackStudentAnalytics({
+        eventType: 'filter_search',
+        year,
+        branch,
+        semester,
+        materialType: type,
+      });
+    }
+  }, [year, branch, semester, type]);
 
   useEffect(() => {
     setHasMounted(true);

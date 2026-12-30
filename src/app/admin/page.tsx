@@ -52,7 +52,8 @@ import {
   Send,
   MessageSquare,
   CheckCheck,
-  Phone
+  Phone,
+  TrendingUp
 } from 'lucide-react';
 import { 
   getSubjectsFor, 
@@ -118,6 +119,7 @@ import { addNoteBaseLogoWatermark } from '../../lib/pdfWatermark';
 import { normalizeSafeExternalUrl, openSafeExternalUrl } from '../../lib/urlSafety';
 import { NoteBaseWindow, isAndroidBridgeReady, removeOfflineFileBlob, unmarkDocCachedOffline } from '../../lib/offlineCache';
 import PdfPreviewModal from '../../components/PdfPreviewModal';
+import AdminStudentAnalyticsPanel from '../../components/AdminStudentAnalyticsPanel';
 import UploadProgressBar, { UploadProgressInfo } from '../../components/UploadProgressBar';
 import PortalAboutMenu from '../../components/PortalAboutMenu';
 import AdminIssuesPanel from '../../components/AdminIssuesPanel';
@@ -174,13 +176,13 @@ export default function AdminPage() {
 
   // Active Navigation Tab State & Mobile Drawer Toggle
   const [activeNav, setActiveNav] = useState<
-    'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'Talking Coordinator' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Settings'
+    'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'Talking Coordinator' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Student Analytics' | 'Settings'
   >('Dashboard');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [portalLinksOpen, setPortalLinksOpen] = useState(false);
 
   const selectAdminNav = (
-    nav: 'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'Talking Coordinator' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Settings'
+    nav: 'Dashboard' | 'Coordinators' | 'Coordinator Login Logs' | 'Issues' | 'Student Issues' | 'Talking Coordinator' | 'All Materials' | 'Upload Material' | 'Add Subject' | 'Manage by Year' | 'Manage by Branch' | 'Statistics' | 'Student Analytics' | 'Settings'
   ) => {
     setActiveNav(nav);
     setIsMobileSidebarOpen(false);
@@ -3998,6 +4000,20 @@ export default function AdminPage() {
               <span>Statistics</span>
             </button>
 
+            {/* 7B. Student Analytics */}
+            <button
+              type="button"
+              onClick={() => selectAdminNav('Student Analytics')}
+              className={`w-full flex items-center space-x-3.5 px-4 py-3 rounded-2xl transition-all cursor-pointer text-left ${
+                activeNav === 'Student Analytics'
+                  ? 'bg-[#3b49df] text-white font-bold shadow-md shadow-indigo-100'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <TrendingUp className="w-4 h-4" />
+              <span>Student Analytics</span>
+            </button>
+
             {/* 8. Quick Portal Links (Student & Coordinator URLs) */}
             <div className="pt-1 space-y-1.5">
               <button
@@ -4122,6 +4138,7 @@ export default function AdminPage() {
                 {activeNav === 'Student Issues' && 'Students Issues'}
                 {activeNav === 'Upload Material' && 'Upload Material'}
                 {activeNav === 'Statistics' && 'Cloud Storage & Statistics'}
+                {activeNav === 'Student Analytics' && 'Student Portal Analytics'}
                 {activeNav === 'Manage by Year' && 'Manage by Academic Year'}
                 {activeNav === 'Manage by Branch' && 'Manage by Branch & Group'}
                 {activeNav === 'Add Subject' && 'Subjects Curriculum Management'}
@@ -4133,6 +4150,7 @@ export default function AdminPage() {
                   activeNav !== 'Student Issues' &&
                   activeNav !== 'Upload Material' &&
                   activeNav !== 'Statistics' &&
+                  activeNav !== 'Student Analytics' &&
                   activeNav !== 'Manage by Year' &&
                   activeNav !== 'Manage by Branch' &&
                   activeNav !== 'Add Subject' &&
@@ -4147,6 +4165,7 @@ export default function AdminPage() {
                 {activeNav === 'Student Issues' && 'Review, resolve, and manage issues reported by students'}
                 {activeNav === 'Upload Material' && 'Publish Notes, PYQs, and Video Lectures to any Year & Branch'}
                 {activeNav === 'Statistics' && 'Google Drive storage integration, Supabase database sync & platform metrics'}
+                {activeNav === 'Student Analytics' && 'Track student portal loads and most-searched filters across dates, weeks, months & custom ranges'}
                 {activeNav === 'Manage by Year' && 'Year-wise breakdown of branches, coordinators, subjects, and labs'}
                 {activeNav === 'Manage by Branch' && 'Branch & group-wise breakdown across academic years, coordinators, subjects, and labs'}
                 {activeNav === 'Add Subject' && 'Add, rename, or remove subjects across years, branches, and semesters'}
@@ -4159,6 +4178,7 @@ export default function AdminPage() {
                   activeNav !== 'Student Issues' &&
                   activeNav !== 'Upload Material' &&
                   activeNav !== 'Statistics' &&
+                  activeNav !== 'Student Analytics' &&
                   activeNav !== 'Manage by Year' &&
                   activeNav !== 'Manage by Branch' &&
                   activeNav !== 'Add Subject' &&
@@ -6919,6 +6939,20 @@ export default function AdminPage() {
             </div>
           );
         })()}
+
+        {/* =================================================================
+            VIEW 8B: STUDENT PORTAL ANALYTICS VIEW
+           ================================================================= */}
+        {activeNav === 'Student Analytics' && (
+          <AdminStudentAnalyticsPanel
+            onUnauthorized={() => unauthorizedLogoutRef.current()}
+            onCopySql={(sql) => {
+              void copyWithToast(sql, 'Student analytics table SQL copied to clipboard!', 'success');
+            }}
+            onShowToast={showToast}
+            onConfirmDelete={setDeleteConfirm}
+          />
+        )}
 
         {/* =================================================================
             VIEW 9: COORDINATOR ISSUES MANAGEMENT VIEW

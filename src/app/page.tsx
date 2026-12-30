@@ -27,6 +27,7 @@ import PortalAboutMenu from '../components/PortalAboutMenu';
 import NoteBaseLogoToggle from '../components/NoteBaseLogoToggle';
 import PortalLegalFooter from '../components/PortalLegalFooter';
 import { isDeviceOffline } from '../lib/offlineCache';
+import { trackStudentAnalytics } from '../lib/analyticsClient';
 
 export default function NoteBaseHome() {
   const router = useRouter();
@@ -41,6 +42,7 @@ export default function NoteBaseHome() {
   const searchTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    trackStudentAnalytics({ eventType: 'portal_load' });
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setYearOpen(false);
@@ -245,6 +247,13 @@ export default function NoteBaseHome() {
       return;
     }
     setIsSearching(true);
+    trackStudentAnalytics({
+      eventType: 'filter_search',
+      year: selectedYear,
+      branch: selectedBranch,
+      semester: selectedSemester,
+      materialType: selectedType,
+    });
     const query = new URLSearchParams({
       year: selectedYear,
       branch: selectedBranch,
