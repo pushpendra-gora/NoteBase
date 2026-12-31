@@ -5,12 +5,16 @@ import Image from 'next/image';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
+  FileText,
   Info,
   Loader2,
   MessageSquareWarning,
   MoreVertical,
   Send,
+  ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '../data/notesData';
@@ -437,45 +441,108 @@ export default function PortalAboutMenu({
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-3xl max-w-sm w-full my-auto p-6 shadow-2xl border border-slate-100 space-y-5 animate-in zoom-in-95 duration-150"
+              className="bg-white rounded-3xl max-w-md w-full my-auto p-5 sm:p-6 shadow-2xl border border-slate-100 space-y-4 max-h-[90dvh] overflow-y-auto animate-in zoom-in-95 duration-150"
             >
+              {/* Modal Header */}
               <div className="flex items-center justify-between border-b border-slate-100 pb-3.5">
-                <div className="flex items-center space-x-2.5">
-                  <NoteBaseLogoToggle className="p-0.5 hover:scale-105">
-                    <Image src="/logo.png?v=4" alt="NoteBase Logo" width={32} height={32} className="w-8 h-8 object-contain" />
+                <div className="flex items-center space-x-3">
+                  <NoteBaseLogoToggle className="p-1 rounded-2xl bg-slate-50 border border-slate-100 hover:scale-105">
+                    <Image src="/logo.png?v=4" alt="NoteBase Logo" width={34} height={34} className="w-8 h-8 object-contain" />
                   </NoteBaseLogoToggle>
                   <div>
-                    <h2 className="text-base font-extrabold text-slate-900">About NoteBase</h2>
-                    <p className="text-[11px] text-slate-400 font-medium">Student Notes &amp; Study Portal</p>
+                    <div className="flex items-center space-x-2">
+                      <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
+                        About NoteBase
+                      </h2>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-100">
+                        Study Hub
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 font-medium mt-0.5">
+                      Smart Academic Notes, PYQs &amp; Lectures Portal
+                    </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setAboutOpen(false)}
                   aria-label="Close About"
-                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center transition-colors cursor-pointer"
+                  className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center transition-colors cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="space-y-3 text-center">
-                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed bg-slate-50 p-4 rounded-2xl border border-slate-100">
-                  All college notes, previous year question papers (PYQs), and video lectures are available here in one place, organized by Year, Branch, and Semester.
+              {/* Overview Banner */}
+              <div className="rounded-2xl bg-slate-50/90 border border-slate-200/70 p-4 space-y-1.5">
+                <p className="text-xs sm:text-sm font-bold text-slate-800">
+                  Everything You Need for College Exams — In One Place
                 </p>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  NoteBase brings together organized subject notes, previous year question papers (PYQs), lab manuals, and curated video lectures — cleanly structured by Year, Branch, and Semester for fast access anytime.
+                </p>
+              </div>
 
-                <div className="p-3.5 rounded-2xl bg-indigo-50/80 border border-indigo-100">
-                  <p className="text-[11px] uppercase tracking-wider font-bold text-indigo-500">Created With Care</p>
-                  <p className="text-sm font-extrabold text-indigo-900 mt-0.5">
-                    Made by Pushpendra Gora
+              {/* Key Highlights */}
+              <div className="grid grid-cols-2 gap-2.5 text-left">
+                <div className="rounded-2xl border border-slate-100 bg-white p-3 shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-1">
+                  <div className="w-7 h-7 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                    <BookOpen className="w-3.5 h-3.5" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-800">Notes &amp; Lab Manuals</p>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Semester-wise study material &amp; practical files
                   </p>
                 </div>
+
+                <div className="rounded-2xl border border-slate-100 bg-white p-3 shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-1">
+                  <div className="w-7 h-7 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center">
+                    <FileText className="w-3.5 h-3.5" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-800">PYQs &amp; Lectures</p>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Past exam papers &amp; curated video playlists
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-100 bg-white p-3 shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-1">
+                  <div className="w-7 h-7 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+                    <Sparkles className="w-3.5 h-3.5" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-800">Smart Reader</p>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Reading themes, study tools &amp; offline caching
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-100 bg-white p-3 shadow-[0_1px_4px_rgba(0,0,0,0.02)] space-y-1">
+                  <div className="w-7 h-7 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                  </div>
+                  <p className="text-xs font-bold text-slate-800">Student-First</p>
+                  <p className="text-[11px] text-slate-500 leading-snug">
+                    Zero ads, direct access — Web, Windows &amp; Android
+                  </p>
+                </div>
+              </div>
+
+              {/* Creator Card */}
+              <div className="p-4 rounded-2xl bg-gradient-to-br from-indigo-50/90 via-indigo-50/50 to-purple-50/80 border border-indigo-100/90 text-center space-y-1">
+                <p className="text-[10px] uppercase tracking-widest font-bold text-indigo-500">
+                  Designed &amp; Built With Care
+                </p>
+                <p className="text-sm sm:text-base font-extrabold text-indigo-950">
+                  Pushpendra Gora
+                </p>
+                <p className="text-[11px] text-indigo-700/80 font-medium">
+                  Crafted to make exam preparation simpler, faster, and stress-free.
+                </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => setAboutOpen(false)}
-                className="w-full py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold transition-colors cursor-pointer"
+                className="w-full py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white text-xs sm:text-sm font-bold transition-all cursor-pointer"
               >
                 Close
               </button>
