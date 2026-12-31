@@ -6,15 +6,20 @@ import {
   AlertCircle,
   Calendar,
   Copy,
+  Download,
   Filter,
   Globe,
+  Loader2,
   Monitor,
   RefreshCw,
   Search,
   Smartphone,
   Trash2,
   TrendingUp,
+  X,
 } from 'lucide-react';
+import { generateStudentAnalyticsPdfBlob } from '../lib/analyticsPdfExport';
+import { triggerBlobDownload } from '../lib/zipExport';
 
 type AnalyticsRangeMode = 'today' | 'date' | 'week' | 'month' | 'year' | 'custom' | 'all';
 
@@ -235,6 +240,22 @@ function getCurrentLocalYm(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function shiftLocalYmd(daysDelta: number): string {
+  const dt = new Date();
+  dt.setDate(dt.getDate() + daysDelta);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getMonthStartLocalYmd(): string {
+  const dt = new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}-01`;
+}
+
 export default function AdminStudentAnalyticsPanel({
   onUnauthorized,
   onCopySql,
@@ -266,6 +287,12 @@ export default function AdminStudentAnalyticsPanel({
   const [tableMissing, setTableMissing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [data, setData] = useState<AnalyticsApiResponse | null>(null);
+  const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
+  const [pdfAllTime, setPdfAllTime] = useState(false);
+  const [pdfFromDate, setPdfFromDate] = useState<string>(() => shiftLocalYmd(-6));
+  const [pdfToDate, setPdfToDate] = useState<string>(() => getTodayLocalYmd());
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -418,6 +445,114 @@ export default function AdminStudentAnalyticsPanel({
     });
   };
 
+  const openPdfDownloadModal = () => {
+    setPdfError(null);
+    if (rangeMode === 'all') {
+      setPdfAllTime(true);
+      setPdfFromDate(shiftLocalYmd(-29));
+      setPdfToDate(getTodayLocalYmd());
+    } else if (data?.startDate && data?.endDate) {
+      setPdfAllTime(false);
+      setPdfFromDate(data.startDate);
+      setPdfToDate(data.endDate);
+    } else {
+      setPdfAllTime(false);
+      setPdfFromDate(shiftLocalYmd(-6));
+      setPdfToDate(getTodayLocalYmd());
+    }
+    setIsPdfModalOpen(true);
+  };
+
+  const handleDownloadAnalyticsPdf = async () => {
+    if (isDownloadingPdf) return;
+    if (!pdfAllTime) {
+      if (!pdfFromDate || !pdfToDate) {
+        setPdfError('Please select both From Date and To Date.');
+        return;
+      }
+      if (pdfFromDate > pdfToDate) {
+        setPdfError('From Date cannot be after To Date.');
+        return;
+      }
+    }
+
+    setIsDownloadingPdf(true);
+    setPdfError(null);
+    try {
+      const tzOffset = new Date().getTimezoneOffset();
+      const params = new URLSearchParams({
+        range: pdfAllTime ? 'all' : 'custom',
+        tzOffset: String(tzOffset),
+      });
+      if (!pdfAllTime) {
+        params.set('from', pdfFromDate);
+        params.set('to', pdfToDate);
+      }
+
+      const res = await fetch(`/api/analytics?${params.toString()}`, {
+        cache: 'no-store',
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        setIsPdfModalOpen(false);
+        onUnauthorized();
+        return;
+      }
+      const json = (await res.json().catch(() => null)) as AnalyticsApiResponse | null;
+      if (!res.ok || !json?.success) {
+        setPdfError(json?.error || 'Could not fetch analytics for the selected date range.');
+        return;
+      }
+
+      const sDate = json.startDate || pdfFromDate;
+      const eDate = json.endDate || pdfToDate;
+      const rangeLabel = pdfAllTime
+        ? 'All Time'
+        : sDate === eDate
+        ? `Single Day (${sDate})`
+        : 'Custom Date Range';
+
+      const pdfBlob = await generateStudentAnalyticsPdfBlob({
+        rangeLabel,
+        startDate: pdfAllTime ? undefined : sDate,
+        endDate: pdfAllTime ? undefined : eDate,
+        hourlyGranularity: Boolean(json.hourlyGranularity),
+        portalLoads: Number(json.portalLoads) || 0,
+        filterSearches: Number(json.filterSearches) || 0,
+        uniqueFiltersCount: Number(json.uniqueFiltersCount) || 0,
+        allTimePortalLoads: Number(json.allTimePortalLoads) || 0,
+        allTimeFilterSearches: Number(json.allTimeFilterSearches) || 0,
+        mostSearchedFilter: json.mostSearchedFilter || null,
+        filterStats: Array.isArray(json.filterStats) ? json.filterStats : [],
+        byYear: Array.isArray(json.byYear) ? json.byYear : [],
+        byBranch: Array.isArray(json.byBranch) ? json.byBranch : [],
+        bySemester: Array.isArray(json.bySemester) ? json.bySemester : [],
+        byMaterialType: Array.isArray(json.byMaterialType) ? json.byMaterialType : [],
+        byPlatformLoads: Array.isArray(json.byPlatformLoads)
+          ? json.byPlatformLoads
+          : Array.isArray(json.byPlatform)
+          ? json.byPlatform
+          : [],
+        byPlatformSearches: Array.isArray(json.byPlatformSearches) ? json.byPlatformSearches : [],
+        timeline: Array.isArray(json.timeline) ? json.timeline : [],
+      });
+
+      const fileName = pdfAllTime
+        ? `NoteBase-Student-Analytics-All-Time-${getTodayLocalYmd()}.pdf`
+        : sDate === eDate
+        ? `NoteBase-Student-Analytics-${sDate}.pdf`
+        : `NoteBase-Student-Analytics-${sDate}-to-${eDate}.pdf`;
+
+      triggerBlobDownload(pdfBlob, fileName);
+      onShowToast('Student analytics PDF report downloaded!', 'success');
+      setIsPdfModalOpen(false);
+    } catch {
+      setPdfError('Failed to generate PDF report. Please try again.');
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
+
   const rangeButtons: Array<{ id: AnalyticsRangeMode; label: string }> = [
     { id: 'today', label: 'Today' },
     { id: 'date', label: 'By Date' },
@@ -461,15 +596,26 @@ export default function AdminStudentAnalyticsPanel({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadAnalytics()}
-            disabled={isLoading}
-            className="self-start sm:self-auto inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={openPdfDownloadModal}
+              disabled={tableMissing}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-[#3b49df] hover:bg-indigo-700 active:scale-95 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadAnalytics()}
+              disabled={isLoading}
+              className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
 
         {/* Range Mode Selector Pills */}
@@ -950,6 +1096,199 @@ export default function AdminStudentAnalyticsPanel({
           <span>Delete Analytics in Range</span>
         </button>
       </div>
+
+      {/* Download Analytics PDF Date-Range Modal */}
+      {isPdfModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => {
+            if (!isDownloadingPdf) setIsPdfModalOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-3xl border border-slate-200/90 shadow-2xl p-6 space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center space-x-3">
+                <div className="w-10 h-10 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                  <Download className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900">
+                    Download Analytics PDF
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Select the date range to export complete Student Analytics
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDownloadingPdf}
+                onClick={() => setIsPdfModalOpen(false)}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-50"
+                title="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quick Presets */}
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400 block">
+                Quick Range Presets
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  {
+                    label: 'Today',
+                    apply: () => {
+                      const today = getTodayLocalYmd();
+                      setPdfAllTime(false);
+                      setPdfFromDate(today);
+                      setPdfToDate(today);
+                      setPdfError(null);
+                    },
+                  },
+                  {
+                    label: 'Last 7 Days',
+                    apply: () => {
+                      setPdfAllTime(false);
+                      setPdfFromDate(shiftLocalYmd(-6));
+                      setPdfToDate(getTodayLocalYmd());
+                      setPdfError(null);
+                    },
+                  },
+                  {
+                    label: 'Last 30 Days',
+                    apply: () => {
+                      setPdfAllTime(false);
+                      setPdfFromDate(shiftLocalYmd(-29));
+                      setPdfToDate(getTodayLocalYmd());
+                      setPdfError(null);
+                    },
+                  },
+                  {
+                    label: 'This Month',
+                    apply: () => {
+                      setPdfAllTime(false);
+                      setPdfFromDate(getMonthStartLocalYmd());
+                      setPdfToDate(getTodayLocalYmd());
+                      setPdfError(null);
+                    },
+                  },
+                  {
+                    label: 'All Time',
+                    apply: () => {
+                      setPdfAllTime(true);
+                      setPdfError(null);
+                    },
+                  },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    disabled={isDownloadingPdf}
+                    onClick={preset.apply}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition-colors cursor-pointer ${
+                      preset.label === 'All Time' && pdfAllTime
+                        ? 'bg-[#3b49df] text-white border-[#3b49df]'
+                        : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Explicit Date Range Inputs */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-700 block">From Date</label>
+                <input
+                  type="date"
+                  value={pdfFromDate}
+                  disabled={isDownloadingPdf}
+                  onChange={(e) => {
+                    setPdfAllTime(false);
+                    setPdfFromDate(e.target.value);
+                    setPdfError(null);
+                  }}
+                  className={`w-full h-10 px-3 rounded-xl border text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                    pdfAllTime
+                      ? 'border-slate-200 bg-slate-100 text-slate-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-800'
+                  }`}
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-700 block">To Date</label>
+                <input
+                  type="date"
+                  value={pdfToDate}
+                  disabled={isDownloadingPdf}
+                  onChange={(e) => {
+                    setPdfAllTime(false);
+                    setPdfToDate(e.target.value);
+                    setPdfError(null);
+                  }}
+                  className={`w-full h-10 px-3 rounded-xl border text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
+                    pdfAllTime
+                      ? 'border-slate-200 bg-slate-100 text-slate-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-800'
+                  }`}
+                />
+              </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-100 text-[11px] text-indigo-900 leading-relaxed">
+              <strong>Included in PDF:</strong>{' '}
+              {pdfAllTime
+                ? 'Complete All-Time historical data — '
+                : `Full analytics from ${pdfFromDate || '...'} to ${pdfToDate || '...'} — `}
+              Portal Loads, Filter Searches, Platform Breakdown (Web / Windows / Android), Timeline, Year / Branch / Semester / Material Type stats, and all ranked filter combinations.
+            </div>
+
+            {pdfError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{pdfError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={isDownloadingPdf}
+                onClick={() => setIsPdfModalOpen(false)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDownloadingPdf}
+                onClick={() => void handleDownloadAnalyticsPdf()}
+                className="inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl bg-[#3b49df] hover:bg-indigo-700 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60"
+              >
+                {isDownloadingPdf ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Generating PDF...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download PDF Report</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
