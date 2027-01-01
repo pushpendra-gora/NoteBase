@@ -77,9 +77,7 @@ public class MainActivity extends AppCompatActivity {
 
     private static final String BASE_ORIGIN = "https://notebase-sigma.vercel.app";
     private static final String APP_URL = BuildConfig.START_URL;
-    private static final boolean IS_COORDINATOR_APP = BuildConfig.IS_COORDINATOR;
     private static final boolean IS_ADMIN_APP = BuildConfig.IS_ADMIN;
-    private static final boolean IS_STAFF_APP = IS_COORDINATOR_APP || IS_ADMIN_APP;
 
     private FrameLayout contentContainer;
     private WebView webView;
@@ -233,7 +231,7 @@ public class MainActivity extends AppCompatActivity {
     @SuppressLint("SetJavaScriptEnabled")
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (IS_STAFF_APP) {
+        if (IS_ADMIN_APP) {
             getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
         }
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
@@ -871,7 +869,6 @@ public class MainActivity extends AppCompatActivity {
                 String lowerPath = path.toLowerCase(Locale.US);
                 return (path.startsWith("/pushpendra-gora/NoteBase/releases/") && lowerPath.endsWith(".apk"))
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Student.apk".equals(path)
-                        || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Coordinator.apk".equals(path)
                         || "/pushpendra-gora/NoteBase/raw/main/NoteBase-Admin.apk".equals(path);
             }
             return false;
@@ -919,11 +916,11 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isHomeUrl(String url) {
-        return isRootPortalUrl(url, IS_COORDINATOR_APP, IS_ADMIN_APP);
+        return isRootPortalUrl(url, IS_ADMIN_APP);
     }
 
-    public static boolean isRootPortalUrl(String url, boolean isCoordinator) {
-        return isRootPortalUrl(url, isCoordinator, false);
+    public static boolean isRootPortalUrl(String url, boolean isAdmin) {
+        return isRootPortalUrl(url, false, isAdmin);
     }
 
     public static boolean isRootPortalUrl(String url, boolean isCoordinator, boolean isAdmin) {
@@ -968,8 +965,8 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        // If Student app is on /results (or subpage), jump directly back to the Home filter page in 1 press
-        if (!IS_STAFF_APP && currentUrl != null && currentUrl.contains("/results")) {
+        // If Student/Coordinator app is on /results (or subpage), jump directly back to the Home filter page in 1 press
+        if (!IS_ADMIN_APP && currentUrl != null && currentUrl.contains("/results")) {
             android.webkit.WebBackForwardList list = webView.copyBackForwardList();
             int currentIdx = list.getCurrentIndex();
             for (int i = currentIdx - 1; i >= 0; i--) {
@@ -998,9 +995,7 @@ public class MainActivity extends AppCompatActivity {
             lastBackPressTime = now;
             String exitMsg = IS_ADMIN_APP
                     ? "Press back again to exit NoteBase Admin"
-                    : IS_COORDINATOR_APP
-                            ? "Press back again to exit NoteBase Coordinator"
-                            : "Press back again to exit NoteBase";
+                    : "Press back again to exit NoteBase";
             Toast.makeText(MainActivity.this, exitMsg, Toast.LENGTH_SHORT).show();
         }
     }
@@ -1088,7 +1083,7 @@ public class MainActivity extends AppCompatActivity {
         try {
             getSharedPreferences("notebase_prefs", MODE_PRIVATE).edit().putBoolean("app_dark_mode", dark).apply();
         } catch (Exception ignored) {}
-        int surfaceColor = dark ? android.graphics.Color.BLACK : (IS_STAFF_APP ? 0xFFFFFFFF : 0xFFF3EFFB);
+        int surfaceColor = dark ? android.graphics.Color.BLACK : (IS_ADMIN_APP ? 0xFFFFFFFF : 0xFFF3EFFB);
         if (windowRoot != null) windowRoot.setBackgroundColor(surfaceColor);
         if (contentContainer != null) contentContainer.setBackgroundColor(surfaceColor);
         if (offlineErrorLayout != null) offlineErrorLayout.setBackgroundColor(surfaceColor);

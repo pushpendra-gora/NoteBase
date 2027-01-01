@@ -2,12 +2,14 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Image from 'next/image';
+import { useRouter } from 'next/navigation';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   BookOpen,
   CheckCircle2,
   FileText,
+  GraduationCap,
   Info,
   Loader2,
   MessageSquareWarning,
@@ -24,16 +26,23 @@ import { useModalBackHandler } from '../lib/modalBackStack';
 interface PortalAboutMenuProps {
   onOpenMenu?: () => void;
   enableStudentIssue?: boolean;
+  portalSwitch?: {
+    label: string;
+    href: string;
+    variant: 'coordinator' | 'student';
+  };
 }
 
 /**
- * Shared top-right 3-dot menu + About NoteBase modal (and optional Student Issue modal)
- * used across Student, Coordinator, and Admin portals.
+ * Shared top-right 3-dot menu + About NoteBase modal (and optional Student Issue / portal switch)
+ * used across Student and Coordinator portals.
  */
 export default function PortalAboutMenu({
   onOpenMenu,
   enableStudentIssue = false,
+  portalSwitch,
 }: PortalAboutMenuProps) {
+  const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [issueOpen, setIssueOpen] = useState(false);
@@ -197,7 +206,24 @@ export default function PortalAboutMenu({
         </button>
 
         {menuOpen && (
-          <div className="absolute right-0 mt-2 w-44 bg-white rounded-2xl border border-slate-100 shadow-[0_12px_30px_rgba(0,0,0,0.12)] p-1.5 z-50 space-y-0.5 animate-in fade-in zoom-in-95 duration-150">
+          <div className="absolute right-0 mt-2 w-48 bg-white rounded-2xl border border-slate-100 shadow-[0_12px_30px_rgba(0,0,0,0.12)] p-1.5 z-50 space-y-0.5 animate-in fade-in zoom-in-95 duration-150">
+            {portalSwitch && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  router.push(portalSwitch.href);
+                }}
+                className="w-full text-left px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 transition-colors flex items-center space-x-2.5 cursor-pointer"
+              >
+                {portalSwitch.variant === 'coordinator' ? (
+                  <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0" />
+                ) : (
+                  <GraduationCap className="w-4 h-4 text-emerald-600 shrink-0" />
+                )}
+                <span>{portalSwitch.label}</span>
+              </button>
+            )}
             {enableStudentIssue && (
               <button
                 type="button"

@@ -10,15 +10,11 @@ export interface GitHubReleaseApkInfo {
   downloadUrl: string;
   assetName: string;
   sourceLabel: string;
-  coordinatorDownloadUrl?: string;
-  coordinatorFileSize?: string;
-  coordinatorVersion?: string;
 }
 
 const GITHUB_OWNER = (process.env.GITHUB_REPO_OWNER || 'pushpendra-gora').trim();
 const GITHUB_REPO = (process.env.GITHUB_REPO_NAME || 'NoteBase').trim();
 const FALLBACK_STUDENT_SIZE_BYTES = 1636866;
-const FALLBACK_COORDINATOR_SIZE_BYTES = 1636862;
 const FALLBACK_RELEASE_DATE_ISO = '2026-12-30T10:00:00Z';
 
 interface GitHubAsset {
@@ -75,18 +71,14 @@ function isSafeGitHubDownloadUrl(rawUrl?: string | null): string | null {
   }
 }
 
-function readLocalStudentVersionFallback(): { studentVersion: string; coordinatorVersion: string } {
+function readLocalStudentVersionFallback(): string {
   try {
     const gradlePath = path.join(process.cwd(), 'android-app', 'app', 'build.gradle');
     const raw = fs.readFileSync(gradlePath, 'utf8');
     const studentMatch = raw.match(/student\s*\{[\s\S]*?versionName\s+["']([^"']+)["']/);
-    const coordMatch = raw.match(/coordinator\s*\{[\s\S]*?versionName\s+["']([^"']+)["']/);
-    return {
-      studentVersion: studentMatch?.[1] ? `v${studentMatch[1].replace(/^v/i, '')}` : 'v1.1.0',
-      coordinatorVersion: coordMatch?.[1] ? `v${coordMatch[1].replace(/^v/i, '')}` : 'v1.0.0',
-    };
+    return studentMatch?.[1] ? `v${studentMatch[1].replace(/^v/i, '')}` : 'v1.1.0';
   } catch {
-    return { studentVersion: 'v1.1.0', coordinatorVersion: 'v1.0.0' };
+    return 'v1.1.0';
   }
 }
 
@@ -111,27 +103,14 @@ function pickStudentAsset(assets: GitHubAsset[]): GitHubAsset | null {
   if (apkAssets.length === 0) return null;
   return (
     apkAssets.find((a) => a.name!.toLowerCase().includes('student')) ||
-    apkAssets.find((a) => !a.name!.toLowerCase().includes('coordinator')) ||
+    apkAssets.find((a) => !a.name!.toLowerCase().includes('admin')) ||
     apkAssets[0]
   );
 }
 
-function pickCoordinatorAsset(assets: GitHubAsset[]): GitHubAsset | null {
-  return (
-    assets.find(
-      (a) =>
-        typeof a?.name === 'string' &&
-        a.name.toLowerCase().endsWith('.apk') &&
-        a.name.toLowerCase().includes('coordinator') &&
-        isSafeGitHubDownloadUrl(a.browser_download_url)
-    ) || null
-  );
-}
-
 export async function getLatestApkRelease(): Promise<GitHubReleaseApkInfo> {
-  const localVersions = readLocalStudentVersionFallback();
+  const localVersion = readLocalStudentVersionFallback();
   const localStudentStat = readLocalApkStats('NoteBase-Student.apk');
-  const localCoordStat = readLocalApkStats('NoteBase-Coordinator.apk');
 
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
@@ -156,15 +135,12 @@ export async function getLatestApkRelease(): Promise<GitHubReleaseApkInfo> {
       const release = (await res.json()) as GitHubReleaseResponse;
       const assets = Array.isArray(release.assets) ? release.assets : [];
       const studentAsset = pickStudentAsset(assets);
-      const coordAsset = pickCoordinatorAsset(assets);
       const safeStudentUrl = isSafeGitHubDownloadUrl(studentAsset?.browser_download_url);
 
       if (studentAsset && safeStudentUrl) {
-        const rawTag = (release.tag_name || release.name || localVersions.studentVersion).trim();
+        const rawTag = (release.tag_name || release.name || localVersion).trim();
         const normalizedVersion = rawTag.startsWith('v') || rawTag.startsWith('V') ? rawTag : `v${rawTag}`;
         const rawDate = release.published_at || studentAsset.updated_at || release.created_at || FALLBACK_RELEASE_DATE_ISO;
-        const safeCoordUrl = isSafeGitHubDownloadUrl(coordAsset?.browser_download_url);
-        const fallbackCoordUrl = `https://github.com/${encodeURIComponent(GITHUB_OWNER)}/${encodeURIComponent(GITHUB_REPO)}/raw/main/NoteBase-Coordinator.apk`;
 
         return {
           appName: 'NoteBase',
@@ -175,11 +151,6 @@ export async function getLatestApkRelease(): Promise<GitHubReleaseApkInfo> {
           downloadUrl: safeStudentUrl,
           assetName: studentAsset.name || 'NoteBase-Student.apk',
           sourceLabel: 'Official GitHub Release',
-          coordinatorDownloadUrl: safeCoordUrl || fallbackCoordUrl,
-          coordinatorFileSize: safeCoordUrl
-            ? formatBytesCompact(coordAsset?.size ?? localCoordStat.sizeBytes ?? FALLBACK_COORDINATOR_SIZE_BYTES)
-            : formatBytesCompact(localCoordStat.sizeBytes ?? FALLBACK_COORDINATOR_SIZE_BYTES),
-          coordinatorVersion: safeCoordUrl ? localVersions.coordinatorVersion || normalizedVersion : localVersions.coordinatorVersion,
         };
       }
     }
@@ -190,14 +161,11 @@ export async function getLatestApkRelease(): Promise<GitHubReleaseApkInfo> {
   return {
     appName: 'NoteBase',
     tagline: 'Handwritten Notes, PYQs & Lectures — Fast & Offline Ready',
-    version: localVersions.studentVersion,
+    version: localVersion,
     releaseDate: formatReleaseDate(FALLBACK_RELEASE_DATE_ISO),
     fileSize: formatBytesCompact(localStudentStat.sizeBytes ?? FALLBACK_STUDENT_SIZE_BYTES),
     downloadUrl: `https://github.com/${encodeURIComponent(GITHUB_OWNER)}/${encodeURIComponent(GITHUB_REPO)}/raw/main/NoteBase-Student.apk`,
     assetName: 'NoteBase-Student.apk',
     sourceLabel: 'Latest GitHub Build',
-    coordinatorDownloadUrl: `https://github.com/${encodeURIComponent(GITHUB_OWNER)}/${encodeURIComponent(GITHUB_REPO)}/raw/main/NoteBase-Coordinator.apk`,
-    coordinatorFileSize: formatBytesCompact(localCoordStat.sizeBytes ?? FALLBACK_COORDINATOR_SIZE_BYTES),
-    coordinatorVersion: localVersions.coordinatorVersion,
   };
 }

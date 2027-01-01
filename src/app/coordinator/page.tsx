@@ -192,6 +192,11 @@ export default function CoordinatorLoginPage() {
           
           {/* Top-Right 3-Dot Menu */}
           <PortalAboutMenu
+            portalSwitch={{
+              label: 'Student Portal',
+              href: '/',
+              variant: 'student',
+            }}
             onOpenMenu={() => {
               setYearOpen(false);
               setBranchOpen(false);

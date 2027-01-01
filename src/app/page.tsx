@@ -316,6 +316,11 @@ export default function NoteBaseHome() {
           {/* Top-Right 3-Dot Menu */}
           <PortalAboutMenu
             enableStudentIssue
+            portalSwitch={{
+              label: 'Coordinator Panel',
+              href: '/coordinator',
+              variant: 'coordinator',
+            }}
             onOpenMenu={() => {
               setYearOpen(false);
               setBranchOpen(false);

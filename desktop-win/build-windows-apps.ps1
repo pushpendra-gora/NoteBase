@@ -25,7 +25,6 @@ New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
 $portals = @(
   @{ Define = 'PORTAL_STUDENT'; AppName = 'NoteBase-Student.exe'; SetupName = 'NoteBase-Student-Setup.exe' },
-  @{ Define = 'PORTAL_COORDINATOR'; AppName = 'NoteBase-Coordinator.exe'; SetupName = 'NoteBase-Coordinator-Setup.exe' },
   @{ Define = 'PORTAL_ADMIN'; AppName = 'NoteBase-Admin.exe'; SetupName = 'NoteBase-Admin-Setup.exe' }
 )
 

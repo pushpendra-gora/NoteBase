@@ -128,23 +128,6 @@ export default async function DownloadApkPage() {
             <DownloadPlatformHint />
           </div>
         </section>
-
-        {/* Subtle Secondary Coordinator APK Link */}
-        {release.coordinatorDownloadUrl && (
-          <div className="mt-4 text-center">
-            <a
-              href={release.coordinatorDownloadUrl}
-              download="NoteBase-Coordinator.apk"
-              rel="noopener noreferrer"
-              className="inline-flex items-center space-x-1.5 text-xs font-semibold text-slate-500 hover:text-slate-900 transition-colors px-3 py-1.5 rounded-xl hover:bg-white/60"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>
-                Coordinator App ({release.coordinatorVersion} • {release.coordinatorFileSize})
-              </span>
-            </a>
-          </div>
-        )}
       </div>
     </main>
   );

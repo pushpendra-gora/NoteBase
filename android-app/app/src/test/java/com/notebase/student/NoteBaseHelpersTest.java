@@ -119,21 +119,20 @@ public class NoteBaseHelpersTest {
     }
 
     @Test
-    public void isRootPortalUrl_distinguishesStudentAndCoordinatorRootsAndRejectsEvilHosts() {
+    public void isRootPortalUrl_distinguishesStudentAndAdminRootsAndRejectsEvilHosts() {
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", false));
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app", false));
         assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/results?year=1st", false));
         assertFalse(MainActivity.isRootPortalUrl("https://evil.com/", false));
 
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator", true));
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/login", true));
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/dashboard?branch=CSE", true));
-        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", true));
-        assertFalse(MainActivity.isRootPortalUrl("https://evil.com/coordinator", true));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator", true, false));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator/dashboard?branch=CSE", true, false));
+        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/coordinator", false));
+        assertFalse(MainActivity.isRootPortalUrl("https://evil.com/coordinator", true, false));
 
-        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/admin", false, true));
+        assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/admin", true));
         assertTrue(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/admin/dashboard", false, true));
-        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", false, true));
+        assertFalse(MainActivity.isRootPortalUrl("https://notebase-sigma.vercel.app/", true));
         assertFalse(MainActivity.isRootPortalUrl("https://evil.com/admin", false, true));
     }
 

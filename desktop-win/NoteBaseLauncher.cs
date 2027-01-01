@@ -15,19 +15,14 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
-#if PORTAL_COORDINATOR
-[assembly: AssemblyTitle("NoteBase Coordinator")]
-[assembly: AssemblyDescription("NoteBase Coordinator Desktop Portal")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-#elif PORTAL_ADMIN
+#if PORTAL_ADMIN
 [assembly: AssemblyTitle("NoteBase Admin")]
 [assembly: AssemblyDescription("NoteBase Administrator Desktop Portal")]
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
 #else
 [assembly: AssemblyTitle("NoteBase")]
-[assembly: AssemblyDescription("NoteBase Student Study Notes & PDF Reader")]
+[assembly: AssemblyDescription("NoteBase Student & Coordinator Desktop Portal")]
 [assembly: AssemblyVersion("1.1.0.0")]
 [assembly: AssemblyFileVersion("1.1.0.0")]
 #endif
@@ -40,12 +35,7 @@ namespace NoteBaseDesktop
 {
     internal static class PortalConfig
     {
-#if PORTAL_COORDINATOR
-        public const string PortalKey = "Coordinator";
-        public const string AppTitle = "NoteBase Coordinator";
-        public const string PortalUrl = "https://notebase-sigma.vercel.app/coordinator";
-        public const string WindowClass = "NoteBaseCoordinatorApp";
-#elif PORTAL_ADMIN
+#if PORTAL_ADMIN
         public const string PortalKey = "Admin";
         public const string AppTitle = "NoteBase Admin";
         public const string PortalUrl = "https://notebase-sigma.vercel.app/admin";

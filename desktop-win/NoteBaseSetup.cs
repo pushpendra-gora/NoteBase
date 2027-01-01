@@ -11,12 +11,7 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-#if PORTAL_COORDINATOR
-[assembly: AssemblyTitle("NoteBase Coordinator Setup")]
-[assembly: AssemblyDescription("Installer for NoteBase Coordinator Desktop App")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-#elif PORTAL_ADMIN
+#if PORTAL_ADMIN
 [assembly: AssemblyTitle("NoteBase Admin Setup")]
 [assembly: AssemblyDescription("Installer for NoteBase Admin Desktop App")]
 [assembly: AssemblyVersion("1.0.0.0")]
@@ -36,16 +31,7 @@ namespace NoteBaseSetup
 {
     internal static class SetupMeta
     {
-#if PORTAL_COORDINATOR
-        public const string PortalKey = "Coordinator";
-        public const string AppTitle = "NoteBase Coordinator";
-        public const string Subtitle = "Branch Coordinator Upload & Management Desktop App";
-        public const string PortalUrl = "https://notebase-sigma.vercel.app/coordinator";
-        public const string AppExeName = "NoteBase-Coordinator.exe";
-        public const string ShortcutName = "NoteBase Coordinator.lnk";
-        public const string UninstallKeyName = "NoteBaseCoordinatorDesktop";
-        public const string Version = "1.0.0";
-#elif PORTAL_ADMIN
+#if PORTAL_ADMIN
         public const string PortalKey = "Admin";
         public const string AppTitle = "NoteBase Admin";
         public const string Subtitle = "Administrator Portal Desktop App";
@@ -57,7 +43,7 @@ namespace NoteBaseSetup
 #else
         public const string PortalKey = "Student";
         public const string AppTitle = "NoteBase";
-        public const string Subtitle = "Student Notes, PYQs, Slides & Lectures Desktop App";
+        public const string Subtitle = "Student & Coordinator Desktop App";
         public const string PortalUrl = "https://notebase-sigma.vercel.app/";
         public const string AppExeName = "NoteBase-Student.exe";
         public const string ShortcutName = "NoteBase.lnk";
