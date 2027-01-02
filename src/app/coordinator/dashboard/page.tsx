@@ -1776,7 +1776,6 @@ function DashboardContent() {
     ? files.filter((f) => f.type === 'Lab Manual').length
     : dashboardCounts.labManuals;
   const totalFilesCount = notesCount + pyqsCount + labManualsCount;
-  const storageUsedMB = (totalFilesCount * 6.8).toFixed(0);
 
   // Filtered files in Manage Material card
   const filteredFiles = useMemo(() => {
@@ -4757,21 +4756,6 @@ function DashboardContent() {
                 <span className="text-slate-500">Lab Manuals Volume:</span>
                 <span className="font-bold text-emerald-600">{labManualsCount} files (~{(labManualsCount * 6.8).toFixed(1)} MB)</span>
               </div>
-              <div className="flex justify-between items-center py-2 border-b border-slate-50">
-                <span className="text-slate-500">Current Total:</span>
-                <span className="font-extrabold text-slate-900">{storageUsedMB} MB of 10,000 MB (10 GB)</span>
-              </div>
-            </div>
-
-            {/* Storage Progress Bar */}
-            <div className="space-y-1.5">
-              <div className="w-full h-3 bg-slate-100 rounded-full overflow-hidden">
-                <div 
-                  className="h-full bg-gradient-to-r from-indigo-500 to-amber-500 rounded-full"
-                  style={{ width: `${Math.min(100, Math.max(3, parseFloat(storageUsedMB) / 100))}%` }}
-                />
-              </div>
-              <p className="text-[11px] text-slate-400 text-right">97.2% Cloud Capacity Available</p>
             </div>
 
             <div className="flex justify-end pt-2">
