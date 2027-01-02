@@ -33,6 +33,16 @@ function isMissingMobileColumnError(error: unknown): boolean {
   );
 }
 
+function isMissingCreatedAtColumnError(error: unknown): boolean {
+  const errObj = error as { message?: unknown; details?: unknown; code?: unknown } | null;
+  const msg = String(errObj?.message || errObj?.details || '').toLowerCase();
+  const code = String(errObj?.code || '');
+  return (
+    msg.includes('created_at') &&
+    (code === '42703' || code === 'PGRST204' || msg.includes('does not exist') || msg.includes('schema cache'))
+  );
+}
+
 /**
  * GET /api/coordinators
  * Fetches all coordinators directly from Supabase (Admin only, never exposes passwords)
@@ -61,6 +71,49 @@ export async function GET(req: NextRequest) {
         .order('created_at', { ascending: false })
         .order('id', { ascending: true })
     );
+
+    if (error && isMissingCreatedAtColumnError(error)) {
+      const noCreatedFallback = await fetchAllRowsPaginated<{
+        id: string;
+        name: string;
+        branch: string;
+        year: string;
+        initials: string;
+        mobile_number?: string;
+        status: string;
+      }>(() =>
+        client
+          .from('coordinators')
+          .select('id, name, branch, year, initials, mobile_number, status')
+          .order('id', { ascending: false })
+      );
+      if (!noCreatedFallback.error) {
+        data = noCreatedFallback.data.map((row) => ({
+          ...row,
+          mobile_number: row.mobile_number ?? '',
+          created_at: '',
+        }));
+        error = null;
+      } else if (isMissingMobileColumnError(noCreatedFallback.error)) {
+        const minimalFallback = await fetchAllRowsPaginated<{
+          id: string;
+          name: string;
+          branch: string;
+          year: string;
+          initials: string;
+          status: string;
+        }>(() =>
+          client
+            .from('coordinators')
+            .select('id, name, branch, year, initials, status')
+            .order('id', { ascending: false })
+        );
+        data = minimalFallback.data.map((row) => ({ ...row, mobile_number: '', created_at: '' }));
+        error = minimalFallback.error;
+      } else {
+        error = noCreatedFallback.error;
+      }
+    }
 
     if (error && isMissingMobileColumnError(error)) {
       const fallback = await fetchAllRowsPaginated<{
@@ -243,12 +296,22 @@ export async function POST(req: NextRequest) {
     }
 
     const SAFE_COLUMNS = 'id, name, branch, year, initials, mobile_number, status, created_at';
+    const LEGACY_SAFE_COLUMNS = 'id, name, branch, year, initials, mobile_number, status';
 
     // Attempt upsert on primary key `id`
     let { data, error } = await client
       .from('coordinators')
       .upsert(record, { onConflict: 'id' })
       .select(SAFE_COLUMNS);
+
+    if (error && isMissingCreatedAtColumnError(error)) {
+      const legacyUpsert = await client
+        .from('coordinators')
+        .upsert(record, { onConflict: 'id' })
+        .select(LEGACY_SAFE_COLUMNS);
+      data = legacyUpsert.data as typeof data;
+      error = legacyUpsert.error;
+    }
 
     // If upsert fails on genuine new record, try direct insert
     if (error && !existingCoord && !isMissingMobileColumnError(error)) {
@@ -259,6 +322,17 @@ export async function POST(req: NextRequest) {
       if (!insertResult.error) {
         data = insertResult.data;
         error = null;
+      } else if (isMissingCreatedAtColumnError(insertResult.error)) {
+        const legacyInsert = await client
+          .from('coordinators')
+          .insert(record)
+          .select(LEGACY_SAFE_COLUMNS);
+        if (!legacyInsert.error) {
+          data = legacyInsert.data as typeof data;
+          error = null;
+        } else {
+          error = legacyInsert.error;
+        }
       } else {
         error = insertResult.error;
       }

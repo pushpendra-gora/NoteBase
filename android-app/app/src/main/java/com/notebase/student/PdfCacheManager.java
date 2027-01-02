@@ -1333,7 +1333,8 @@ public class PdfCacheManager {
                 || lower.endsWith(".xlsx")
                 || lower.endsWith(".xls")
                 || lower.endsWith(".csv")
-                || lower.endsWith(".txt");
+                || lower.endsWith(".txt")
+                || lower.endsWith(".zip");
         if (!hasKnownExt) {
             String ext = inferExtensionFromMime(mimeType);
             if (lower.endsWith(".bin") && name.length() > 4) {
@@ -1360,6 +1361,7 @@ public class PdfCacheManager {
         if ("application/vnd.ms-excel".equals(m)) return ".xls";
         if ("text/csv".equals(m) || "application/csv".equals(m) || "text/x-csv".equals(m)) return ".csv";
         if ("text/plain".equals(m)) return ".txt";
+        if ("application/zip".equals(m) || "application/x-zip-compressed".equals(m)) return ".zip";
         return ".pdf";
     }
 
@@ -1379,6 +1381,7 @@ public class PdfCacheManager {
             if (lower.endsWith(".xls")) return "application/vnd.ms-excel";
             if (lower.endsWith(".csv")) return "text/csv";
             if (lower.endsWith(".txt")) return "text/plain";
+            if (lower.endsWith(".zip")) return "application/zip";
             if (lower.endsWith(".pdf")) return "application/pdf";
         }
         if (explicitFallback != null && !explicitFallback.trim().isEmpty()) {

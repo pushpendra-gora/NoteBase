@@ -158,9 +158,45 @@ export function createZipBlob(entries: ZipEntryInput[]): Blob {
 
 /**
  * Triggers a single clean file download from a generated Blob.
+ * In Android APK WebView, routes through NoteBaseAndroid.saveBase64ToDownloads
+ * because WebView DownloadListener blocks `blob:` URLs.
  */
+import {
+  NoteBaseWindow,
+  isAndroidBridgeReady,
+  isAndroidStudentApp,
+} from './offlineCache';
+
 export function triggerBlobDownload(blob: Blob, fileName: string): void {
   if (typeof window === 'undefined') return;
+
+  if (isAndroidStudentApp() && isAndroidBridgeReady()) {
+    const bridge = (window as NoteBaseWindow).NoteBaseAndroid;
+    if (bridge?.saveBase64ToDownloads) {
+      if (blob.size > 35 * 1024 * 1024) {
+        alert('Export exceeds 35 MB Android offline save limit. Select fewer files or use Web/Desktop.');
+        return;
+      }
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        try {
+          const result = typeof reader.result === 'string' ? reader.result : '';
+          const commaIdx = result.indexOf(',');
+          const base64Data = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+          if (base64Data) {
+            bridge.saveBase64ToDownloads!(
+              base64Data,
+              fileName,
+              blob.type || 'application/octet-stream'
+            );
+          }
+        } catch {}
+      };
+      reader.readAsDataURL(blob);
+      return;
+    }
+  }
+
   const blobUrl = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = blobUrl;

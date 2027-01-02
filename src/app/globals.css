@@ -328,6 +328,7 @@ html.dark .bg-indigo-50\/70,
 html.dark .bg-indigo-50\/60,
 html.dark .bg-indigo-50\/40,
 html.dark .bg-indigo-50\/30,
+html.dark .bg-indigo-50\/25,
 html.dark .bg-indigo-50\/20,
 html.dark .bg-indigo-100,
 html.dark .bg-indigo-100\/80 {
@@ -357,6 +358,7 @@ html.dark .bg-emerald-50,
 html.dark .bg-emerald-50\/80,
 html.dark .bg-emerald-50\/70,
 html.dark .bg-emerald-50\/60,
+html.dark .bg-emerald-50\/40,
 html.dark .bg-emerald-50\/30,
 html.dark .bg-emerald-100,
 html.dark .bg-emerald-100\/80 {
@@ -379,6 +381,7 @@ html.dark .text-emerald-600 {
 
 html.dark .bg-amber-50,
 html.dark .bg-amber-50\/90,
+html.dark .bg-amber-50\/50,
 html.dark .bg-amber-100 {
   background-color: rgba(245, 158, 11, 0.14) !important;
 }
@@ -398,6 +401,7 @@ html.dark .text-amber-600 {
 
 html.dark .bg-red-50,
 html.dark .bg-red-50\/90,
+html.dark .bg-red-50\/50,
 html.dark .bg-red-100,
 html.dark .bg-rose-50,
 html.dark .bg-rose-100 {

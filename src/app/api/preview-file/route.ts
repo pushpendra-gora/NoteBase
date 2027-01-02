@@ -407,9 +407,6 @@ export async function GET(req: NextRequest) {
           }
 
           const isPdfSignature = headAsciiStart.startsWith('%PDF-');
-          if (expectedCategory === 'pdf' && !isPdfSignature) {
-            break;
-          }
           const isPng = merged.byteLength >= 8 && merged[0] === 0x89 && merged[1] === 0x50 && merged[2] === 0x4e && merged[3] === 0x47;
           const isJpg = merged.byteLength >= 3 && merged[0] === 0xff && merged[1] === 0xd8 && merged[2] === 0xff;
           const isGif = headAsciiStart.startsWith('GIF87a') || headAsciiStart.startsWith('GIF89a');
@@ -423,12 +420,21 @@ export async function GET(req: NextRequest) {
             merged[9] === 0x45 &&
             merged[10] === 0x42 &&
             merged[11] === 0x50;
-          if (expectedCategory === 'image' && !isPng && !isJpg && !isGif && !isWebp) {
-            break;
-          }
           const isZipPkg = merged.byteLength >= 4 && merged[0] === 0x50 && merged[1] === 0x4b && merged[2] === 0x03 && merged[3] === 0x04;
           const isOlePkg = merged.byteLength >= 8 && merged[0] === 0xd0 && merged[1] === 0xcf && merged[2] === 0x11 && merged[3] === 0xe0;
           const isWorkspaceDocPdfExport = Boolean(workspaceExportUrl?.includes('docs.google.com/document/d/') && isPdfSignature);
+          const isRtfOrXml = headStr.trimStart().startsWith('{\\rtf') || headStr.trimStart().toLowerCase().startsWith('<?xml');
+
+          // When no extension or ?expected= signal exists on legacy rows, infer safely from magic bytes instead of forcing PDF-only
+          const explicitPdfExpected = dbExt === 'pdf' || queryExpected === 'pdf';
+          if (expectedCategory === 'pdf' && !isPdfSignature) {
+            if (explicitPdfExpected || !(isPng || isJpg || isGif || isWebp || isZipPkg || isOlePkg || isRtfOrXml)) {
+              break;
+            }
+          }
+          if (expectedCategory === 'image' && !isPng && !isJpg && !isGif && !isWebp) {
+            break;
+          }
           if (expectedCategory === 'pptx' && !isZipPkg && !isOlePkg) {
             break;
           }
@@ -462,6 +468,14 @@ export async function GET(req: NextRequest) {
               : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
           } else if (expectedCategory !== 'text' && expectedCategory !== 'html' && isPdfSignature) {
             finalCt = 'application/pdf';
+          } else if (isPng) {
+            finalCt = 'image/png';
+          } else if (isJpg) {
+            finalCt = 'image/jpeg';
+          } else if (isGif) {
+            finalCt = 'image/gif';
+          } else if (isWebp) {
+            finalCt = 'image/webp';
           } else if (finalCt === 'application/octet-stream' || finalCt === 'binary/octet-stream') {
             if (expectedCategory === 'html') finalCt = 'text/html; charset=utf-8';
             else if (expectedCategory === 'text') finalCt = isUtf16Bom ? 'text/plain' : 'text/plain; charset=utf-8';

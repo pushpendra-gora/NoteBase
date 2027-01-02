@@ -148,6 +148,9 @@ function DashboardContent() {
     branch: BranchOption;
   } | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [authCheckError, setAuthCheckError] = useState<string | null>(null);
+  const verifiedSessionRef = useRef(verifiedSession);
+  verifiedSessionRef.current = verifiedSession;
   const uploadedWatermarkedBlobsRef = useRef<Map<string, { blob: Blob; mime: string; title: string }>>(new Map());
   const openingPreviewIdRef = useRef<string | null>(null);
   const coordLoggingOutRef = useRef(false);
@@ -192,8 +195,12 @@ function DashboardContent() {
 
   const verifyServerSession = useCallback(async (isMountedCheck?: () => boolean) => {
     try {
+      setAuthCheckError(null);
       const res = await fetch('/api/coordinator/auth', { cache: 'no-store' });
       if (!res.ok && res.status !== 401) {
+        if (!verifiedSessionRef.current && (!isMountedCheck || isMountedCheck())) {
+          setAuthCheckError(`Server verification returned status ${res.status}. Please retry.`);
+        }
         return;
       }
       const data = await res.json().catch(() => null);
@@ -242,7 +249,9 @@ function DashboardContent() {
         router.replace('/coordinator/dashboard');
       }
     } catch {
-      // Preserve session on transient network blips; middleware/polling will catch true expiry
+      if (!verifiedSessionRef.current && (!isMountedCheck || isMountedCheck())) {
+        setAuthCheckError('Unable to reach server. Check your internet connection and retry.');
+      }
     }
   }, [router, performCoordinatorLogout]);
 
@@ -739,6 +748,7 @@ function DashboardContent() {
   const [uploadSemester, setUploadSemester] = useState<string>('');
   const [uploadSubject, setUploadSubject] = useState<string>('');
   const [uploadFileName, setUploadFileName] = useState('');
+  const lastAutoUploadNameRef = useRef<string>('');
   const [uploadOwner, setUploadOwner] = useState('Department Faculty');
   const [selectedFileObj, setSelectedFileObj] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
@@ -1812,7 +1822,14 @@ function DashboardContent() {
       return;
     }
     setSelectedFileObj(file);
-    setUploadFileName(file.name);
+    const nextAutoTitle = isPdfFile(file.name, file.type)
+      ? file.name.replace(/\.pdf$/i, '')
+      : file.name;
+    const currentTrimmed = uploadFileName.trim();
+    if (!currentTrimmed || currentTrimmed === lastAutoUploadNameRef.current) {
+      setUploadFileName(nextAutoTitle);
+      lastAutoUploadNameRef.current = nextAutoTitle;
+    }
     showToast(`Selected file: "${file.name}"`);
   };
 
@@ -2100,6 +2117,7 @@ function DashboardContent() {
         [countKey]: prev[countKey] + 1,
       }));
       setUploadFileName('');
+      lastAutoUploadNameRef.current = '';
       setUploadSubject('');
       setUploadOwner('Department Faculty');
       setSelectedFileObj(null);
@@ -2754,8 +2772,39 @@ function DashboardContent() {
 
   if (!authChecked || !verifiedSession) {
     return (
-      <div className="h-[100dvh] w-full bg-[#f8fafc] flex items-center justify-center text-slate-500 text-sm font-semibold">
-        Verifying coordinator session...
+      <div className="h-[100dvh] w-full bg-[#f8fafc] flex flex-col items-center justify-center p-6 text-center space-y-4">
+        {authCheckError ? (
+          <div className="max-w-sm w-full bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
+            <div className="w-11 h-11 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
+              <AlertCircle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-sm font-extrabold text-slate-900">Session Verification Paused</h2>
+              <p className="text-xs text-slate-500">{authCheckError}</p>
+            </div>
+            <div className="flex items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => void verifyServerSession()}
+                className="px-4 py-2 rounded-xl bg-[#3b49df] hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => router.replace('/coordinator')}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Coordinator Login
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center space-x-2 text-slate-500 text-sm font-semibold">
+            <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+            <span>Verifying coordinator session...</span>
+          </div>
+        )}
       </div>
     );
   }

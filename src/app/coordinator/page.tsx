@@ -51,6 +51,16 @@ export default function CoordinatorLoginPage() {
       const params = new URLSearchParams(window.location.search);
       if (params.get('timeout') === '1') {
         setErrorMsg('Session expired after 1 hour of inactivity. Please login again.');
+      } else {
+        // Resume directly to Coordinator Dashboard if already signed in
+        void fetch('/api/coordinator/auth', { cache: 'no-store' })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((data) => {
+            if (data?.authenticated && data?.coordinator?.year && data?.coordinator?.branch) {
+              router.replace('/coordinator/dashboard');
+            }
+          })
+          .catch(() => {});
       }
       const handlePageShow = () => {
         setLoginSuccess(false);
@@ -59,7 +69,7 @@ export default function CoordinatorLoginPage() {
       window.addEventListener('pageshow', handlePageShow);
       return () => window.removeEventListener('pageshow', handlePageShow);
     }
-  }, []);
+  }, [router]);
 
   // Close dropdowns on outside tap/click (pointerdown for iOS Safari reliability)
   useEffect(() => {

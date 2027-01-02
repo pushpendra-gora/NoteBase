@@ -14,6 +14,7 @@ import {
   getCoordinatorSession,
   hashPasswordAsync,
   isLatestPasswordHashFormat,
+  isMissingSessionColumnError,
   isSafeCredentialInput,
   isStrongPassword,
   recordPersistentFailedAttempt,
@@ -82,11 +83,18 @@ export async function PUT(req: NextRequest) {
     revokeSessionToken(session.jti, session.exp);
     const clearClient = getSupabaseClient();
     if (clearClient) {
-      await clearClient
+      const { error: clearErr } = await clearClient
         .from('coordinators')
         .update({ active_session_id: null, session_expires_at: null })
         .eq('id', session.id)
         .eq('active_session_id', session.jti);
+      if (clearErr && isMissingSessionColumnError(clearErr)) {
+        await clearClient
+          .from('coordinators')
+          .update({ active_session_id: null })
+          .eq('id', session.id)
+          .eq('active_session_id', session.jti);
+      }
     }
     const maxExpiredRes = NextResponse.json(
       { authenticated: false, expired: true },
@@ -114,7 +122,7 @@ export async function PUT(req: NextRequest) {
 
   const client = getSupabaseClient();
   if (client) {
-    const { data: touchedRows, error: touchErr } = await client
+    let { data: touchedRows, error: touchErr } = await client
       .from('coordinators')
       .update({
         session_expires_at: new Date(
@@ -124,6 +132,16 @@ export async function PUT(req: NextRequest) {
       .eq('id', session.id)
       .eq('active_session_id', session.jti)
       .select('id');
+    if (touchErr && isMissingSessionColumnError(touchErr)) {
+      const legacyTouch = await client
+        .from('coordinators')
+        .select('id')
+        .eq('id', session.id)
+        .eq('active_session_id', session.jti)
+        .limit(1);
+      touchedRows = legacyTouch.data;
+      touchErr = legacyTouch.error;
+    }
     if (touchErr) {
       return NextResponse.json(
         { authenticated: false, error: 'Failed to refresh session.' },
@@ -156,11 +174,19 @@ export async function DELETE(req: NextRequest) {
   if (session?.id && session?.jti) {
     const client = getSupabaseClient();
     if (client) {
-      const { error: logoutErr } = await client
+      let { error: logoutErr } = await client
         .from('coordinators')
         .update({ active_session_id: null, session_expires_at: null })
         .eq('id', session.id)
         .eq('active_session_id', session.jti);
+      if (logoutErr && isMissingSessionColumnError(logoutErr)) {
+        const legacyLogout = await client
+          .from('coordinators')
+          .update({ active_session_id: null })
+          .eq('id', session.id)
+          .eq('active_session_id', session.jti);
+        logoutErr = legacyLogout.error;
+      }
       if (logoutErr) {
         const errRes = NextResponse.json(
           { success: false, error: 'Failed to log out cleanly.' },
@@ -324,7 +350,7 @@ export async function POST(req: NextRequest) {
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
 
-    const { data: sessionUpdatedRows, error: sessionErr } = await client
+    let { data: sessionUpdatedRows, error: sessionErr } = await client
       .from('coordinators')
       .update({
         active_session_id: newSessionId,
@@ -332,6 +358,15 @@ export async function POST(req: NextRequest) {
       })
       .eq('id', matchingCoord.id)
       .select('id');
+    if (sessionErr && isMissingSessionColumnError(sessionErr)) {
+      const legacySession = await client
+        .from('coordinators')
+        .update({ active_session_id: newSessionId })
+        .eq('id', matchingCoord.id)
+        .select('id');
+      sessionUpdatedRows = legacySession.data;
+      sessionErr = legacySession.error;
+    }
     if (sessionErr || !sessionUpdatedRows || sessionUpdatedRows.length === 0) {
       console.error('Coordinator session persistence error:', sessionErr?.message || 'Coordinator row not found');
       return NextResponse.json(
@@ -543,19 +578,30 @@ export async function PATCH(req: NextRequest) {
       Date.now() + COORDINATOR_IDLE_TIMEOUT_SECONDS * 1000
     ).toISOString();
 
-    let atomicUpdateQuery = client
-      .from('coordinators')
-      .update({
-        ...updatePayload,
-        active_session_id: rotatedSessionId,
-        session_expires_at: rotatedExpiresAt,
-      })
-      .eq('id', session.id);
-    if (session.jti) {
-      atomicUpdateQuery = atomicUpdateQuery.eq('active_session_id', session.jti);
-    }
+    const patchFields: Record<string, string> = {
+      ...updatePayload,
+      active_session_id: rotatedSessionId,
+      session_expires_at: rotatedExpiresAt,
+    };
+    const runCoordinatorProfileUpdate = (fields: Record<string, string>) => {
+      let query = client
+        .from('coordinators')
+        .update(fields)
+        .eq('id', session.id);
+      if (session.jti) {
+        query = query.eq('active_session_id', session.jti);
+      }
+      return query.select('id, name, initials');
+    };
 
-    const { data: updatedRows, error: updateErr } = await atomicUpdateQuery.select('id, name, initials');
+    let { data: updatedRows, error: updateErr } = await runCoordinatorProfileUpdate(patchFields);
+    if (updateErr && isMissingSessionColumnError(updateErr)) {
+      const legacyFields = { ...patchFields };
+      delete legacyFields.session_expires_at;
+      const legacyPatch = await runCoordinatorProfileUpdate(legacyFields);
+      updatedRows = legacyPatch.data;
+      updateErr = legacyPatch.error;
+    }
 
     if (updateErr) {
       console.error('Coordinator profile update error:', updateErr.message);

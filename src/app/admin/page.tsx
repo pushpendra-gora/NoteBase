@@ -1262,6 +1262,7 @@ export default function AdminPage() {
   >([]);
   const [driveQuotas, setDriveQuotas] = useState<DriveStorageQuotaItem[]>([]);
   const [isLoadingDriveQuotas, setIsLoadingDriveQuotas] = useState(false);
+  const [driveQuotaError, setDriveQuotaError] = useState<string | null>(null);
   const [nextEnvSlotNumber, setNextEnvSlotNumber] = useState<number>(2);
   const [driveSchemaNeedsMigration, setDriveSchemaNeedsMigration] = useState(false);
   const [isSwitchingDriveId, setIsSwitchingDriveId] = useState<string | null>(null);
@@ -1286,13 +1287,14 @@ export default function AdminPage() {
     if (!isLoggedIn || typeof window === 'undefined') return;
     if (!force && loadedResourcesRef.current.driveQuotas) return;
     setIsLoadingDriveQuotas(true);
+    setDriveQuotaError(null);
     try {
       const res = await fetch('/api/admin/config?includeQuota=1', { cache: 'no-store' });
       if (res.status === 401) {
         unauthorizedLogoutRef.current();
         return;
       }
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (res.ok && data?.success) {
         loadedResourcesRef.current.drives = true;
         loadedResourcesRef.current.driveQuotas = true;
@@ -1303,9 +1305,11 @@ export default function AdminPage() {
         }
         setDriveSchemaNeedsMigration(Boolean(data.schemaNeedsMigration));
         setDriveQuotas(Array.isArray(data.driveQuotas) ? data.driveQuotas : []);
+      } else {
+        setDriveQuotaError(data?.error || `Failed to load Google Drive storage info (HTTP ${res.status}).`);
       }
     } catch {
-      // Ignore transient network error
+      setDriveQuotaError('Network error while fetching Google Drive storage space.');
     } finally {
       setIsLoadingDriveQuotas(false);
     }
@@ -2800,14 +2804,22 @@ export default function AdminPage() {
     }
   };
 
-  // Checkbox helpers
-  const isAllSelected = filteredMaterials.length > 0 && filteredMaterials.every(m => selectedMaterialIds.includes(m.id));
+  // Checkbox helpers (capped at 80 files to protect server preview/ZIP relay rate limit)
+  const MAX_BULK_SELECT_COUNT = 80;
+  const maxSelectableInView = Math.min(filteredMaterials.length, MAX_BULK_SELECT_COUNT);
+  const isAllSelected =
+    maxSelectableInView > 0 &&
+    filteredMaterials.slice(0, MAX_BULK_SELECT_COUNT).every((m) => selectedMaterialIds.includes(m.id));
 
   const toggleSelectAll = () => {
-    if (isAllSelected) {
+    if (isAllSelected || selectedMaterialIds.length >= MAX_BULK_SELECT_COUNT) {
       setSelectedMaterialIds([]);
     } else {
-      setSelectedMaterialIds(filteredMaterials.map(m => m.id));
+      const cappedIds = filteredMaterials.slice(0, MAX_BULK_SELECT_COUNT).map((m) => m.id);
+      setSelectedMaterialIds(cappedIds);
+      if (filteredMaterials.length > MAX_BULK_SELECT_COUNT) {
+        showToast(`Selected first ${MAX_BULK_SELECT_COUNT} files (maximum ${MAX_BULK_SELECT_COUNT} allowed at once).`, 'info');
+      }
     }
   };
 
@@ -2815,6 +2827,10 @@ export default function AdminPage() {
     if (selectedMaterialIds.includes(id)) {
       setSelectedMaterialIds(selectedMaterialIds.filter(item => item !== id));
     } else {
+      if (selectedMaterialIds.length >= MAX_BULK_SELECT_COUNT) {
+        showToast(`Maximum ${MAX_BULK_SELECT_COUNT} files can be selected at once.`, 'info');
+        return;
+      }
       setSelectedMaterialIds([...selectedMaterialIds, id]);
     }
   };
@@ -2992,7 +3008,9 @@ export default function AdminPage() {
         let failReason = 'Download failed';
 
         try {
-          const res = await fetch(`/api/preview-file?docId=${encodeURIComponent(m.id)}`, {
+          const detectedCat = detectPreviewFileCategory(m.fileName, m.file_url, m.file_path);
+          const expectedParam = detectedCat !== 'pdf' ? `&expected=${encodeURIComponent(detectedCat)}` : '';
+          const res = await fetch(`/api/preview-file?docId=${encodeURIComponent(m.id)}${expectedParam}`, {
             method: 'GET',
             cache: 'no-store',
           });
@@ -3538,6 +3556,7 @@ export default function AdminPage() {
       setCoordinators([]);
       setDriveList([]);
       setDriveQuotas([]);
+      setDriveQuotaError(null);
       setIsLoadingDriveQuotas(false);
       setDashboardSummary(null);
       if (typeof window !== 'undefined') {
@@ -5147,8 +5166,10 @@ export default function AdminPage() {
                           <input 
                             type="checkbox" 
                             checked={isSelected}
+                            disabled={!isSelected && selectedMaterialIds.length >= MAX_BULK_SELECT_COUNT}
+                            title={!isSelected && selectedMaterialIds.length >= MAX_BULK_SELECT_COUNT ? `Maximum ${MAX_BULK_SELECT_COUNT} files can be selected at once` : undefined}
                             onChange={() => toggleSelectOne(m.id)}
-                            className="rounded border-slate-300 text-indigo-600 cursor-pointer w-4 h-4" 
+                            className="rounded border-slate-300 text-indigo-600 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed w-4 h-4" 
                           />
                         </td>
                         <td className="py-3.5 px-3 font-semibold text-slate-800">
@@ -5324,7 +5345,7 @@ export default function AdminPage() {
                   />
                   <span>Select All</span>
                 </div>
-                <span className="text-slate-400">({selectedMaterialIds.length} selected)</span>
+                <span className="text-slate-400">({selectedMaterialIds.length}/{MAX_BULK_SELECT_COUNT} selected)</span>
                 <div className="flex items-center space-x-2">
                   <button
                     type="button"
@@ -6102,6 +6123,20 @@ export default function AdminPage() {
                     <div className="flex items-center justify-center space-x-2.5 py-8 text-xs font-medium text-slate-500">
                       <RefreshCw className="w-4 h-4 animate-spin text-indigo-500" />
                       <span>Fetching live Google Drive storage quota...</span>
+                    </div>
+                  ) : driveQuotaError && driveQuotas.length === 0 ? (
+                    <div className="p-4 rounded-2xl bg-red-50/90 border border-red-200 text-xs text-red-800 flex items-center justify-between gap-3">
+                      <div className="flex items-center space-x-2.5">
+                        <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                        <span>{driveQuotaError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => syncDriveStorageQuotas(true)}
+                        className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Retry
+                      </button>
                     </div>
                   ) : driveQuotas.length === 0 ? (
                     <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs text-slate-600 flex items-center space-x-2.5">

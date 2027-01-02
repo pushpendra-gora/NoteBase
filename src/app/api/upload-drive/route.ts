@@ -795,8 +795,19 @@ export async function POST(req: NextRequest) {
                   const localExLen = ctSlice[28] | (ctSlice[29] << 8);
                   const payloadStart = 30 + localFnLen + localExLen;
                   const payloadEnd = payloadStart + ctEntry.compressedSize;
+                  let compressedPayload: Uint8Array | null = null;
                   if (payloadEnd <= ctSlice.length) {
-                    const compressedPayload = ctSlice.subarray(payloadStart, payloadEnd);
+                    compressedPayload = ctSlice.subarray(payloadStart, payloadEnd);
+                  } else if (
+                    typeof driveSize === 'number' &&
+                    ctEntry.localHeaderOffset + payloadEnd <= driveSize
+                  ) {
+                    compressedPayload = await fetchDriveRange(
+                      ctEntry.localHeaderOffset + payloadStart,
+                      ctEntry.localHeaderOffset + payloadEnd - 1
+                    );
+                  }
+                  if (compressedPayload && compressedPayload.length === ctEntry.compressedSize) {
                     try {
                       const rawXmlBytes =
                         ctEntry.method === 0

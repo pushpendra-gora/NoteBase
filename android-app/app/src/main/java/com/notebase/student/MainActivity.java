@@ -916,7 +916,22 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isHomeUrl(String url) {
-        return isRootPortalUrl(url, IS_ADMIN_APP);
+        if (IS_ADMIN_APP) {
+            return isRootPortalUrl(url, false, true);
+        }
+        if (isRootPortalUrl(url, false, false)) {
+            return true;
+        }
+        if (isTrustedAppUrl(url)) {
+            try {
+                URI parsed = URI.create(url.trim());
+                String path = parsed.getPath() != null ? parsed.getPath().replaceAll("/+$", "") : "";
+                return "/coordinator/dashboard".equals(path);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        return false;
     }
 
     public static boolean isRootPortalUrl(String url, boolean isAdmin) {
@@ -1882,10 +1897,14 @@ public class MainActivity extends AppCompatActivity {
             if (pdfCacheManager == null || base64Data == null || base64Data.isEmpty()) {
                 return false;
             }
-            if (base64Data.length() > 22 * 1024 * 1024) return false;
+            if (base64Data.length() > 52 * 1024 * 1024) return false;
             String normalizedMime = mimeType != null ? mimeType.split(";")[0].trim().toLowerCase(Locale.US) : "";
             if ("application/vnd.android.package-archive".equals(normalizedMime)) return false;
             if (!normalizedMime.isEmpty() && !"application/pdf".equals(normalizedMime)
+                    && !"application/zip".equals(normalizedMime)
+                    && !"application/x-zip-compressed".equals(normalizedMime)
+                    && !"text/html".equals(normalizedMime)
+                    && !"application/xhtml+xml".equals(normalizedMime)
                     && !"text/plain".equals(normalizedMime)
                     && !"text/csv".equals(normalizedMime)
                     && !normalizedMime.startsWith("image/")
@@ -1898,8 +1917,7 @@ public class MainActivity extends AppCompatActivity {
             final String safeName = PdfCacheManager.sanitizeDownloadFilename(filename, mimeType);
             final String lowerSafeName = safeName.toLowerCase(Locale.US);
             if (lowerSafeName.endsWith(".apk") || lowerSafeName.endsWith(".exe") || lowerSafeName.endsWith(".dll")
-                    || lowerSafeName.endsWith(".svg") || lowerSafeName.endsWith(".jar") || lowerSafeName.endsWith(".js")
-                    || lowerSafeName.endsWith(".html") || lowerSafeName.endsWith(".htm")) {
+                    || lowerSafeName.endsWith(".svg") || lowerSafeName.endsWith(".jar") || lowerSafeName.endsWith(".js")) {
                 return false;
             }
             if (!hasLegacyWritePermission()) {

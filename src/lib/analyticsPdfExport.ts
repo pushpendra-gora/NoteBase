@@ -201,8 +201,8 @@ export async function generateStudentAnalyticsPdfBlob(
     }
   };
 
-  const drawSectionHeading = (title: string, subtitle?: string) => {
-    ensureSpace(subtitle ? 36 : 26);
+  const drawSectionHeading = (title: string, subtitle?: string, minContentHeight = 0) => {
+    ensureSpace((subtitle ? 36 : 26) + minContentHeight);
     page.drawText(safePdfText(title), {
       x: MARGIN_X,
       y: cursorY - 12,
@@ -385,10 +385,9 @@ export async function generateStudentAnalyticsPdfBlob(
   cursorY -= bannerH + 16;
 
   // 3. Platform Breakdown (Side by Side)
-  drawSectionHeading('Platform Breakdown', 'Portal loads vs filter searches across Web, Windows EXE, and Android APK');
+  drawSectionHeading('Platform Breakdown', 'Portal loads vs filter searches across Web, Windows EXE, and Android APK', 82);
   const platBoxW = (CONTENT_W - 12) / 2;
   const platBoxH = 68;
-  ensureSpace(platBoxH + 14);
 
   const loadsPlat = platformMap(report.byPlatformLoads);
   const searchPlat = platformMap(report.byPlatformSearches);
@@ -473,7 +472,7 @@ export async function generateStudentAnalyticsPdfBlob(
   cursorY -= platBoxH + 18;
 
   // 4. Dimension Breakdowns (2x2 Grid of Tables: Year, Branch, Semester, Material Type)
-  drawSectionHeading('Search Dimension Breakdowns', 'Distribution across Academic Year, Branch, Semester, and Material Type');
+  drawSectionHeading('Search Dimension Breakdowns', 'Distribution across Academic Year, Branch, Semester, and Material Type', 90);
 
   const drawBreakdownBlock = (
     title: string,
@@ -588,7 +587,8 @@ export async function generateStudentAnalyticsPdfBlob(
   // 5. Activity Timeline Table
   drawSectionHeading(
     'Activity Timeline',
-    report.hourlyGranularity ? 'Hourly breakdown (local time)' : 'Daily / Monthly portal loads and filter searches'
+    report.hourlyGranularity ? 'Hourly breakdown (local time)' : 'Daily / Monthly portal loads and filter searches',
+    report.timeline.length > 0 ? 40 : 24
   );
 
   const drawTimelineHeader = () => {
@@ -673,7 +673,8 @@ export async function generateStudentAnalyticsPdfBlob(
   // 6. Complete Ranked Filters Table
   drawSectionHeading(
     `All Searched Filters Ranked (${formatNum(report.filterStats.length)} Combinations)`,
-    'Complete list of Year | Branch | Semester filter combinations ranked by search count'
+    'Complete list of Year | Branch | Semester filter combinations ranked by search count',
+    report.filterStats.length > 0 ? 46 : 24
   );
 
   const colX = {

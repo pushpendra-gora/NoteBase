@@ -853,12 +853,23 @@ export async function verifyActiveCoordinatorSession(req: NextRequest): Promise<
   if (!client) return null;
 
   try {
-    const { data, error } = await client
+    let { data, error } = await client
       .from('coordinators')
       .select('id, name, year, branch, status, active_session_id, session_expires_at')
       .eq('id', payload.id)
       .limit(1)
       .maybeSingle();
+
+    if (error && isMissingSessionColumnError(error)) {
+      const legacy = await client
+        .from('coordinators')
+        .select('id, name, year, branch, status, active_session_id')
+        .eq('id', payload.id)
+        .limit(1)
+        .maybeSingle();
+      data = legacy.data ? { ...legacy.data, session_expires_at: null } : null;
+      error = legacy.error;
+    }
 
     if (error || !data || data.status === 'Inactive') return null;
     if (!data.active_session_id || data.active_session_id !== payload.jti) {

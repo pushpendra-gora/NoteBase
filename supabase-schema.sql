@@ -182,6 +182,7 @@ alter table public.coordinators add column if not exists mobile_number text defa
 alter table public.coordinators add column if not exists status text not null default 'Active';
 alter table public.coordinators add column if not exists active_session_id text;
 alter table public.coordinators add column if not exists session_expires_at timestamp with time zone;
+alter table public.coordinators add column if not exists created_at timestamp with time zone default timezone('utc'::text, now()) not null;
 
 create index if not exists idx_coordinators_lookup on public.coordinators(year, branch);
 

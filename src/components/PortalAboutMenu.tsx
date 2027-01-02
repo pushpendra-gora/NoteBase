@@ -22,6 +22,7 @@ import {
 import { FIRST_YEAR_GROUPS, STANDARD_BRANCHES, YEARS } from '../data/notesData';
 import NoteBaseLogoToggle from './NoteBaseLogoToggle';
 import { useModalBackHandler } from '../lib/modalBackStack';
+import { isDeviceOffline } from '../lib/offlineCache';
 
 interface PortalAboutMenuProps {
   onOpenMenu?: () => void;
@@ -46,6 +47,7 @@ export default function PortalAboutMenu({
   const [menuOpen, setMenuOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [issueOpen, setIssueOpen] = useState(false);
+  const [offlineSwitchNotice, setOfflineSwitchNotice] = useState('');
   const [mounted, setMounted] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -192,6 +194,7 @@ export default function PortalAboutMenu({
         <button
           type="button"
           onClick={() => {
+            setOfflineSwitchNotice('');
             setMenuOpen((prev) => {
               const next = !prev;
               if (next) onOpenMenu?.();
@@ -211,6 +214,11 @@ export default function PortalAboutMenu({
               <button
                 type="button"
                 onClick={() => {
+                  if (portalSwitch.variant === 'coordinator' && isDeviceOffline()) {
+                    setOfflineSwitchNotice('You are offline. Connect to the internet to open Coordinator Panel.');
+                    return;
+                  }
+                  setOfflineSwitchNotice('');
                   setMenuOpen(false);
                   router.push(portalSwitch.href);
                 }}
@@ -223,6 +231,11 @@ export default function PortalAboutMenu({
                 )}
                 <span>{portalSwitch.label}</span>
               </button>
+            )}
+            {offlineSwitchNotice && (
+              <div className="mx-1.5 my-1 px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-medium text-amber-800 leading-snug">
+                {offlineSwitchNotice}
+              </div>
             )}
             {enableStudentIssue && (
               <button

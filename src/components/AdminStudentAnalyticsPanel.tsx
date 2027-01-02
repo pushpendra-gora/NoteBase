@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { generateStudentAnalyticsPdfBlob } from '../lib/analyticsPdfExport';
 import { triggerBlobDownload } from '../lib/zipExport';
+import { useModalBackHandler } from '../lib/modalBackStack';
 
 type AnalyticsRangeMode = 'today' | 'date' | 'week' | 'month' | 'year' | 'custom' | 'all';
 
@@ -293,7 +294,21 @@ export default function AdminStudentAnalyticsPanel({
   const [pdfToDate, setPdfToDate] = useState<string>(() => getTodayLocalYmd());
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const isDownloadingPdfRef = useRef(false);
+  isDownloadingPdfRef.current = isDownloadingPdf;
   const requestSeqRef = useRef(0);
+
+  useModalBackHandler(
+    isPdfModalOpen,
+    () => {
+      if (!isDownloadingPdfRef.current) setIsPdfModalOpen(false);
+    },
+    {
+      modalKey: 'student-analytics-pdf-modal',
+      pushHistory: true,
+      canClose: () => !isDownloadingPdfRef.current,
+    }
+  );
   const abortControllerRef = useRef<AbortController | null>(null);
 
   const loadAnalytics = useCallback(async () => {
@@ -1100,13 +1115,13 @@ export default function AdminStudentAnalyticsPanel({
       {/* Download Analytics PDF Date-Range Modal */}
       {isPdfModalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center pt-[max(env(safe-area-inset-top),1rem)] pb-[max(env(safe-area-inset-bottom),1rem)] px-4 overflow-y-auto animate-in fade-in duration-150"
           onClick={() => {
             if (!isDownloadingPdf) setIsPdfModalOpen(false);
           }}
         >
           <div
-            className="w-full max-w-md bg-white rounded-3xl border border-slate-200/90 shadow-2xl p-6 space-y-5"
+            className="w-full max-w-md my-auto max-h-[90dvh] overflow-y-auto bg-white rounded-3xl border border-slate-200/90 shadow-2xl p-6 space-y-5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3">
